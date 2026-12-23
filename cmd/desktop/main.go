@@ -93,14 +93,12 @@ func settingsMenuLabel(lang string) string {
 	return getDesktopLocale(lang).SettingsMenu
 }
 
-func installMacSettingsMenu(lang string, win *mygo.Window, app *AppCoordinator) *mygo.MenuItem {
+func installMacSettingsMenu(lang string, app *AppCoordinator) *mygo.MenuItem {
 	settings := &mygo.MenuItem{
 		Label: settingsMenuLabel(lang), Accelerator: "Cmd+,",
 		Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
 			app.EmitShowWindow("settings_menu")
-			if page := win.Page(); page != nil {
-				_, _ = page.Eval("window.dispatchEvent(new Event('lapwing:settings'))")
-			}
+			app.EvalInPage("window.dispatchEvent(new Event('lapwing:settings'))")
 		},
 	}
 	mygo.App.SetMenu(mygo.NewMenu([]*mygo.MenuItem{
@@ -114,7 +112,7 @@ func installMacSettingsMenu(lang string, win *mygo.Window, app *AppCoordinator) 
 	return settings
 }
 
-func buildTrayMenu(currentLang, endpointURL, port string, win *mygo.Window, onLangChange func(string), app *AppCoordinator) *mygo.Menu {
+func buildTrayMenu(currentLang, endpointURL, port string, onLangChange func(string), app *AppCoordinator) *mygo.Menu {
 	t := getDesktopLocale(currentLang)
 
 	langSubmenu := make([]*mygo.MenuItem, 0, len(trayLanguages))
@@ -291,45 +289,58 @@ func main() {
 			devToolsMode = mygo.DevToolsEnabled
 		}
 
-		win := mygo.NewWindow(mygo.WindowOptions{
-			Title:         "OpenLapwing",
-			URL:           dashboardURL,
-			Width:         1320,
-			Height:        860,
-			MinWidth:      1000,
-			MinHeight:     650,
-			TitleBarStyle: mygo.TitleBarDefault,
-			Page: mygo.PageOptions{
-				DevTools: devToolsMode,
-			},
-		})
-		if devToolsMode != mygo.DevToolsEnabled && win.Page() != nil {
-			// Suppress browser context menu on non-editable areas without a text selection.
-			win.Page().OnContextMenu(func(e *mygo.ContextMenuEvent) {
-				if !e.Editable && strings.TrimSpace(e.SelectionText) == "" {
-					e.PreventDefault()
+		// windowFactory is the single creation path for the main window, used at
+		// startup, after a dock activation and when the tray reopens the window
+		// after its webview was released while hidden.
+		app.SetWindowFactory(func(bounds mygo.Rectangle, restore bool) *mygo.Window {
+			opts := mygo.WindowOptions{
+				Title:         "OpenLapwing",
+				URL:           dashboardURL,
+				Width:         1320,
+				Height:        860,
+				MinWidth:      1000,
+				MinHeight:     650,
+				TitleBarStyle: mygo.TitleBarDefault,
+				Page: mygo.PageOptions{
+					DevTools: devToolsMode,
+				},
+			}
+			if restore {
+				opts.Width, opts.Height = bounds.Width, bounds.Height
+				opts.X, opts.Y = bounds.X, bounds.Y
+			}
+			win := mygo.NewWindow(opts)
+			if devToolsMode != mygo.DevToolsEnabled && win.Page() != nil {
+				// Suppress browser context menu on non-editable areas without a text selection.
+				win.Page().OnContextMenu(func(e *mygo.ContextMenuEvent) {
+					if !e.Editable && strings.TrimSpace(e.SelectionText) == "" {
+						e.PreventDefault()
+					}
+				})
+			}
+			if len(appIcon) > 0 {
+				_ = win.SetIcon(appIcon)
+			}
+			win.OnClose(func(e *mygo.CloseEvent) {
+				if app.IsQuitting() {
+					return
 				}
-			})
-		}
-		if len(appIcon) > 0 {
-			_ = win.SetIcon(appIcon)
-		}
-		app.SetWindow(win)
-
-		win.OnClose(func(e *mygo.CloseEvent) {
-			if app.IsQuitting() {
-				return
-			}
-			// Route window close through EmitQuit when minimize-to-tray is disabled to avoid
-			// racing native window teardown against gateway shutdown.
-			if gw.Server != nil && !gw.Server.ConfigSnapshot().IsMinimizeToTrayEnabled() {
+				// Route window close through EmitQuit when minimize-to-tray is disabled to avoid
+				// racing native window teardown against gateway shutdown.
+				if !app.MinimizeToTrayEnabled() {
+					e.PreventDefault()
+					app.EmitQuit("window_x_close_app")
+					return
+				}
 				e.PreventDefault()
-				app.EmitQuit("window_x_close_app")
-				return
-			}
-			e.PreventDefault()
-			app.Bus().Emit(EventHideWindow, "window_x_click")
+				app.Bus().Emit(EventHideWindow, "window_x_click")
+			})
+			return win
 		})
+
+		if win := app.ensureWindow(); win != nil {
+			win.Show()
+		}
 
 		iconBytes := generateTrayIcon()
 
@@ -337,11 +348,23 @@ func main() {
 
 		var settingsMenu *mygo.MenuItem
 		if runtime.GOOS == "darwin" {
-			settingsMenu = installMacSettingsMenu(currentLang, win, app)
+			settingsMenu = installMacSettingsMenu(currentLang, app)
 		}
 
 		var tray *mygo.Tray
 		var updateTray func(lang string)
+
+		// onLangChange must not capture the window: it may have been released
+		// while hidden and recreated since, so it always targets the current one.
+		onLangChange := func(selectedLang string) {
+			if selectedLang == currentLang {
+				return
+			}
+			_ = config.SaveUISettings(config.UISettings{Language: selectedLang})
+			updateTray(selectedLang)
+			app.EvalInPage(fmt.Sprintf("window.__setLanguage && window.__setLanguage('%s')", selectedLang))
+		}
+
 		updateTray = func(lang string) {
 			currentLang = lang
 			if settingsMenu != nil {
@@ -350,33 +373,11 @@ func main() {
 			t := getDesktopLocale(lang)
 			if tray != nil {
 				tray.SetToolTip(fmt.Sprintf(t.ToolTip, endpointURL))
-				tray.SetMenu(buildTrayMenu(lang, endpointURL, uiPort, win, func(selectedLang string) {
-					if selectedLang == currentLang {
-						return
-					}
-					_ = config.SaveUISettings(config.UISettings{Language: selectedLang})
-					if gw.Server != nil {
-					}
-					updateTray(selectedLang)
-					if win != nil && win.Page() != nil {
-						_, _ = win.Page().Eval(fmt.Sprintf("window.__setLanguage && window.__setLanguage('%s')", selectedLang))
-					}
-				}, app))
+				tray.SetMenu(buildTrayMenu(lang, endpointURL, uiPort, onLangChange, app))
 			}
 		}
 
-		initialMenu := buildTrayMenu(currentLang, endpointURL, uiPort, win, func(selectedLang string) {
-			if selectedLang == currentLang {
-				return
-			}
-			_ = config.SaveUISettings(config.UISettings{Language: selectedLang})
-			if gw.Server != nil {
-			}
-			updateTray(selectedLang)
-			if win != nil && win.Page() != nil {
-				_, _ = win.Page().Eval(fmt.Sprintf("window.__setLanguage && window.__setLanguage('%s')", selectedLang))
-			}
-		}, app)
+		initialMenu := buildTrayMenu(currentLang, endpointURL, uiPort, onLangChange, app)
 
 		initTexts := getDesktopLocale(currentLang)
 		// On macOS the title is drawn next to the status-bar icon, so keep the
