@@ -12,9 +12,9 @@
 with lossless cross-protocol translation, custom routing chains, prompt-cache sticky affinity, automatic failover, and one-click takeover & safe restore.
 
 [![Website](https://img.shields.io/badge/website-openlapwing.org-0071e3)](https://openlapwing.org)
-[![Release](https://img.shields.io/github/v/release/open-free-llm-api/openlapwing?color=165bf8&label=release)](https://github.com/open-free-llm-api/openlapwing/releases)
-[![Downloads](https://img.shields.io/github/downloads/open-free-llm-api/openlapwing/total?color=10b981&label=downloads)](https://github.com/open-free-llm-api/openlapwing/releases)
-[![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-111111)](https://github.com/open-free-llm-api/openlapwing/releases)
+[![Release](https://img.shields.io/github/v/release/openlapwing/openlapwing?color=165bf8&label=release)](https://github.com/openlapwing/openlapwing/releases)
+[![Downloads](https://img.shields.io/github/downloads/openlapwing/openlapwing/total?color=10b981&label=downloads)](https://github.com/openlapwing/openlapwing/releases)
+[![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-111111)](https://github.com/openlapwing/openlapwing/releases)
 [![Go](https://img.shields.io/badge/Go-1.27+-00ADD8?logo=go&logoColor=white)](go.mod)
 [![React](https://img.shields.io/badge/React%2019-TypeScript-61DAFB?logo=react&logoColor=black)](web/package.json)
 [![License](https://img.shields.io/badge/license-MIT-111111)](LICENSE)
@@ -141,19 +141,19 @@ Scenario setup guides on **[openlapwing.org](https://openlapwing.org)**:
 
 ### Prebuilt Releases
 
-All prebuilt desktop packages and headless CLI binaries are published automatically on **[GitHub Releases](https://github.com/open-free-llm-api/openlapwing/releases/latest)** (including [`checksums.sha256`](https://github.com/open-free-llm-api/openlapwing/releases/latest/download/checksums.sha256)).
+All prebuilt desktop packages and headless CLI binaries are published automatically on **[GitHub Releases](https://github.com/openlapwing/openlapwing/releases/latest)** (including [`checksums.sha256`](https://github.com/openlapwing/openlapwing/releases/latest/download/checksums.sha256)).
 
 Full guides: **[Installation Guide](docs/install.md)** · **[Usage Guide](docs/usage.md)**
 
 | Platform | Desktop App (Window + System Tray) | Headless CLI Server |
 | :--- | :--- | :--- |
-| **macOS** (Apple Silicon & Intel Universal) | [`openlapwing-desktop-macos.dmg`](https://github.com/open-free-llm-api/openlapwing/releases/latest/download/openlapwing-desktop-macos.dmg) | [`openlapwing-cli-macos`](https://github.com/open-free-llm-api/openlapwing/releases/latest/download/openlapwing-cli-macos) (Universal) |
-| **Windows** (`x86_64`) | [`openlapwing-desktop-windows-x64.exe`](https://github.com/open-free-llm-api/openlapwing/releases/latest/download/openlapwing-desktop-windows-x64.exe) | [`openlapwing-cli-windows-x64.exe`](https://github.com/open-free-llm-api/openlapwing/releases/latest/download/openlapwing-cli-windows-x64.exe) |
-| **Linux** (`x86_64`) | [`openlapwing-desktop-linux-x64.deb`](https://github.com/open-free-llm-api/openlapwing/releases/latest/download/openlapwing-desktop-linux-x64.deb) / [`openlapwing-desktop-linux-x64.AppImage`](https://github.com/open-free-llm-api/openlapwing/releases/latest/download/openlapwing-desktop-linux-x64.AppImage) | [`openlapwing-cli-linux-x64`](https://github.com/open-free-llm-api/openlapwing/releases/latest/download/openlapwing-cli-linux-x64) |
+| **macOS** (Apple Silicon & Intel Universal) | [`openlapwing-desktop-macos.dmg`](https://github.com/openlapwing/openlapwing/releases/latest/download/openlapwing-desktop-macos.dmg) | [`openlapwing-cli-macos`](https://github.com/openlapwing/openlapwing/releases/latest/download/openlapwing-cli-macos) (Universal) |
+| **Windows** (`x86_64`) | [`openlapwing-desktop-windows-x64.exe`](https://github.com/openlapwing/openlapwing/releases/latest/download/openlapwing-desktop-windows-x64.exe) | [`openlapwing-cli-windows-x64.exe`](https://github.com/openlapwing/openlapwing/releases/latest/download/openlapwing-cli-windows-x64.exe) |
+| **Linux** (`x86_64`) | [`openlapwing-desktop-linux-x64.deb`](https://github.com/openlapwing/openlapwing/releases/latest/download/openlapwing-desktop-linux-x64.deb) / [`openlapwing-desktop-linux-x64.AppImage`](https://github.com/openlapwing/openlapwing/releases/latest/download/openlapwing-desktop-linux-x64.AppImage) | [`openlapwing-cli-linux-x64`](https://github.com/openlapwing/openlapwing/releases/latest/download/openlapwing-cli-linux-x64) |
 
 #### macOS
 
-1. Download [`openlapwing-desktop-macos.dmg`](https://github.com/open-free-llm-api/openlapwing/releases/latest/download/openlapwing-desktop-macos.dmg) (Universal binary supporting both Apple Silicon and Intel Macs).
+1. Download [`openlapwing-desktop-macos.dmg`](https://github.com/openlapwing/openlapwing/releases/latest/download/openlapwing-desktop-macos.dmg) (Universal binary supporting both Apple Silicon and Intel Macs).
 2. Open the DMG and drag `OpenLapwing.app` into `/Applications`.
 3. **Remove the macOS Gatekeeper quarantine flag before first launch** (required because open-source builds are ad-hoc signed and not yet Apple-notarized):
 
@@ -164,7 +164,7 @@ xattr -dr com.apple.quarantine /Applications/OpenLapwing.app
 > **Headless CLI on macOS**:
 > ```bash
 > # Universal binary — one file for both Apple Silicon and Intel Macs
-> curl -fSL -o lapwing https://github.com/open-free-llm-api/openlapwing/releases/latest/download/openlapwing-cli-macos
+> curl -fSL -o lapwing https://github.com/openlapwing/openlapwing/releases/latest/download/openlapwing-cli-macos
 > chmod +x lapwing
 > xattr -d com.apple.quarantine ./lapwing 2>/dev/null || true
 > ./lapwing
@@ -172,18 +172,18 @@ xattr -dr com.apple.quarantine /Applications/OpenLapwing.app
 
 #### Windows
 
-1. Download [`openlapwing-desktop-windows-x64.exe`](https://github.com/open-free-llm-api/openlapwing/releases/latest/download/openlapwing-desktop-windows-x64.exe).
+1. Download [`openlapwing-desktop-windows-x64.exe`](https://github.com/openlapwing/openlapwing/releases/latest/download/openlapwing-desktop-windows-x64.exe).
 2. Double-click the downloaded file to run it — no installation or extraction needed.
 3. If Windows SmartScreen warns about an unrecognized app, click **More info** → **Run anyway**.
 
-> **Headless CLI on Windows**: Download [`openlapwing-cli-windows-x64.exe`](https://github.com/open-free-llm-api/openlapwing/releases/latest/download/openlapwing-cli-windows-x64.exe) and run `.\openlapwing-cli-windows-x64.exe` in PowerShell or Terminal.
+> **Headless CLI on Windows**: Download [`openlapwing-cli-windows-x64.exe`](https://github.com/openlapwing/openlapwing/releases/latest/download/openlapwing-cli-windows-x64.exe) and run `.\openlapwing-cli-windows-x64.exe` in PowerShell or Terminal.
 
 #### Linux
 
 **Desktop App** (`.deb` package for Ubuntu / Debian / Mint — the package manager installs the WebKitGTK dependency automatically):
 
 ```bash
-curl -fSL -O https://github.com/open-free-llm-api/openlapwing/releases/latest/download/openlapwing-desktop-linux-x64.deb
+curl -fSL -O https://github.com/openlapwing/openlapwing/releases/latest/download/openlapwing-desktop-linux-x64.deb
 sudo apt install ./openlapwing-desktop-linux-x64.deb
 ```
 
@@ -192,7 +192,7 @@ Or double-click the `.deb` in your file manager. Then launch **OpenLapwing** fro
 **Desktop App — Universal AppImage** (Fedora, Arch, Manjaro, openSUSE, and other distros with glibc 2.35+ — bundles GTK 3 & WebKitGTK 4.1 for out-of-the-box launch):
 
 ```bash
-curl -fSL -O https://github.com/open-free-llm-api/openlapwing/releases/latest/download/openlapwing-desktop-linux-x64.AppImage
+curl -fSL -O https://github.com/openlapwing/openlapwing/releases/latest/download/openlapwing-desktop-linux-x64.AppImage
 chmod +x ./openlapwing-desktop-linux-x64.AppImage
 ./openlapwing-desktop-linux-x64.AppImage
 ```
@@ -200,7 +200,7 @@ chmod +x ./openlapwing-desktop-linux-x64.AppImage
 **Headless CLI** (for servers, SSH, or containers):
 
 ```bash
-curl -fSL -o lapwing https://github.com/open-free-llm-api/openlapwing/releases/latest/download/openlapwing-cli-linux-x64
+curl -fSL -o lapwing https://github.com/openlapwing/openlapwing/releases/latest/download/openlapwing-cli-linux-x64
 chmod +x lapwing
 ./lapwing
 ```
@@ -211,7 +211,7 @@ See the **[Headless CLI Configuration Guide](docs/cli-guide.md)** for SSH dashbo
 <summary><strong>Verify Download Integrity (SHA256, Optional)</strong></summary>
 
 ```bash
-curl -fSL -o checksums.sha256 https://github.com/open-free-llm-api/openlapwing/releases/latest/download/checksums.sha256
+curl -fSL -o checksums.sha256 https://github.com/openlapwing/openlapwing/releases/latest/download/checksums.sha256
 # macOS
 shasum -a 256 -c checksums.sha256 --ignore-missing
 # Linux
@@ -226,7 +226,7 @@ sha256sum -c checksums.sha256 --ignore-missing
 
 ```bash
 # 1. Clone and install frontend dependencies
-git clone https://github.com/open-free-llm-api/openlapwing.git
+git clone https://github.com/openlapwing/openlapwing.git
 cd openlapwing
 cd web && npm ci && cd ..
 
@@ -279,15 +279,6 @@ go test -race ./internal/...
 ### Security, Encrypted Backups & Integrations
 - **Two-Tier Local Storage**: Non-sensitive device preferences stay in `config.toml`; provider credentials and gateway keys are isolated in `~/.lapwing/gateway.db` (pure-Go SQLite, WAL mode, `0600` permissions).
 - **Encrypted Backup & Restore**: Export and migrate your full setup as a password-protected `.lapwing-backup` archive (PBKDF2-SHA256 + AES-256-GCM) with pre-import preview.
-- **Deep Link Import (`lapwing://v1/import`)**: Any website can trigger a local-confirmation one-click provider import into OpenLapwing, creating a locally managed offline provider without echoing or inheriting existing keys.
-- **Optional FreeLLM Account Sync**: OpenLapwing runs 100% offline with zero account required. Optionally, sign in from the bottom-left sidebar to import selected keys from your FreeLLM Vault or claim a provider directory snapshot; auto-sync is off by default and signing out never removes local providers.
-
-<details>
-<summary><strong>Deep Link Parameter Spec (for site integrators)</strong></summary>
-
-Open `lapwing://v1/import` with `URLSearchParams`-encoded query parameters: `name`, `provider_type` (default `openai_chat`), `base_url` (valid HTTP(S) URL without embedded credentials, query string, or fragment), comma-separated `models`, and optional `api_key` (`apiKey`). Links carrying an `api_key` are sensitive—generate them only on explicit user action and never publish, log, or track them (URL encoding is not encryption).
-
-</details>
 
 ---
 
@@ -363,7 +354,7 @@ OpenLapwing shares the same coding-agent ecosystem as [CC Switch](https://github
 | :--- | :--- | :--- |
 | **[CC Switch](https://github.com/farion1231/cc-switch)** | All-in-one Agent config & ecosystem manager | Centralized management for **MCP servers, Skills, Prompts, session reading view, and subscription balance tracking** across 12+ tools. |
 | **[Magpie](https://github.com/yetone/magpie)** | Multi-subscription account pool & privacy gateway | Pooling multiple paid subscriptions (**ChatGPT Pro, Claude Max, Copilot, Coding Plans**) across agents, plus built-in **local prompt secret masking**. |
-| **[OpenLapwing](https://github.com/open-free-llm-api/openlapwing)** | Lightweight pure-Go multi-protocol & multimodal API gateway | A fast, single-binary (**zero-CGO**) gateway built strictly for **official & free-tier API keys**—focusing on lossless 4-protocol chat translation (including Gemini `thoughtSignature`), unified **image / audio / music / video generation relay** (OpenAI, Gemini/Vertex, `SeeAPI`, `fal.ai`, `kie.ai`, `Replicate`), a **built-in MCP server & multimodal Skill**, **prompt-cache sticky affinity**, custom **failover routing chains**, and a **native desktop app + official headless CLI**. |
+| **[OpenLapwing](https://github.com/openlapwing/openlapwing)** | Lightweight pure-Go multi-protocol & multimodal API gateway | A fast, single-binary (**zero-CGO**) gateway built strictly for **official & free-tier API keys**—focusing on lossless 4-protocol chat translation (including Gemini `thoughtSignature`), unified **image / audio / music / video generation relay** (OpenAI, Gemini/Vertex, `SeeAPI`, `fal.ai`, `kie.ai`, `Replicate`), a **built-in MCP server & multimodal Skill**, **prompt-cache sticky affinity**, custom **failover routing chains**, and a **native desktop app + official headless CLI**. |
 
 ---
 
@@ -387,7 +378,7 @@ chmod +x ./openlapwing-cli-macos
 xattr -d com.apple.quarantine ./openlapwing-cli-macos
 ```
 
-You can always verify the downloaded file against `checksums.sha256` on the [Releases](https://github.com/open-free-llm-api/openlapwing/releases/latest) page or build directly from source with `make desktop`.
+You can always verify the downloaded file against `checksums.sha256` on the [Releases](https://github.com/openlapwing/openlapwing/releases/latest) page or build directly from source with `make desktop`.
 
 </details>
 
@@ -441,7 +432,7 @@ By default, everything stays 100% on your machine under `~/.lapwing/` (or the di
 - `config.toml`: non-sensitive device settings (port, affinity policy, retention days)
 - `backups/`: automatic original config archives and DB snapshots
 
-Inference requests always go directly from your machine to your configured upstream providers. Cloud sign-in (FreeLLM) is completely optional and never required. Optional anonymous usage telemetry (never prompts, API keys, or Base URLs) can be disabled in **Settings → Anonymous Telemetry** or via `DO_NOT_TRACK=1` / `LAPWING_TELEMETRY=0`.
+Inference requests always go directly from your machine to your configured upstream providers; nothing is relayed through an OpenLapwing cloud service.
 
 </details>
 
@@ -481,11 +472,11 @@ Issues, bug reports, and pull requests are welcome! See [CONTRIBUTING.md](CONTRI
 
 ## Star History
 
-<a href="https://www.star-history.com/#open-free-llm-api/openlapwing&Date">
+<a href="https://www.star-history.com/#openlapwing/openlapwing&Date">
  <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=open-free-llm-api/openlapwing&type=Date&theme=dark" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=open-free-llm-api/openlapwing&type=Date" />
-   <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=open-free-llm-api/openlapwing&type=Date" />
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=openlapwing/openlapwing&type=Date&theme=dark" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=openlapwing/openlapwing&type=Date" />
+   <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=openlapwing/openlapwing&type=Date" />
  </picture>
 </a>
 

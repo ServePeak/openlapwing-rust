@@ -12,8 +12,8 @@
 **Claude Code・Codex・OpenCode・Pi・Antigravity CLI・Hermes Agent・OpenClaw** をプロトコル劣化ゼロ＆`429` 自動フェイルオーバーで動かします。
 
 [![公式サイト](https://img.shields.io/badge/公式サイト-openlapwing.org%2Fja-0071e3)](https://openlapwing.org/ja/)
-[![Release](https://img.shields.io/github/v/release/open-free-llm-api/openlapwing?color=165bf8&label=release)](https://github.com/open-free-llm-api/openlapwing/releases)
-[![Downloads](https://img.shields.io/github/downloads/open-free-llm-api/openlapwing/total?color=10b981&label=downloads)](https://github.com/open-free-llm-api/openlapwing/releases)
+[![Release](https://img.shields.io/github/v/release/openlapwing/openlapwing?color=165bf8&label=release)](https://github.com/openlapwing/openlapwing/releases)
+[![Downloads](https://img.shields.io/github/downloads/openlapwing/openlapwing/total?color=10b981&label=downloads)](https://github.com/openlapwing/openlapwing/releases)
 [![License](https://img.shields.io/badge/license-MIT-111111)](../../LICENSE)
 
 [English](../../README.md) · [简体中文](../../README_ZH.md) · [繁體中文](README.zh-TW.md) · [Русский](README.ru.md) · [Français](README.fr.md) · [Português](README.pt.md) · [Español](README.es.md) · **日本語** · [Türkçe](README.tr.md) · [Deutsch](README.de.md) · [Nederlands](README.nl.md) · [Bahasa Indonesia](README.id.md) · [Suomi](README.fi.md)
@@ -60,6 +60,6 @@ curl -fsSL https://openlapwing.org/install.sh | sh -s -- --cli
 irm https://openlapwing.org/install.ps1 | iex
 ```
 
-バイナリ直接ダウンロード（`.exe` / `.dmg` / `.deb` / `.AppImage` / CLI）は **[GitHub Releases](https://github.com/open-free-llm-api/openlapwing/releases/latest)**、公式サイトは **[openlapwing.org/ja/](https://openlapwing.org/ja/)** をご覧ください。Debian 系以外の Linux（Fedora / Arch / openSUSE、glibc 2.35+）では GTK 3 と WebKitGTK 4.1 を内蔵した `openlapwing-desktop-linux-x64.AppImage`（`chmod +x` してそのまま実行可能）をご利用ください。
+バイナリ直接ダウンロード（`.exe` / `.dmg` / `.deb` / `.AppImage` / CLI）は **[GitHub Releases](https://github.com/openlapwing/openlapwing/releases/latest)**、公式サイトは **[openlapwing.org/ja/](https://openlapwing.org/ja/)** をご覧ください。Debian 系以外の Linux（Fedora / Arch / openSUSE、glibc 2.35+）では GTK 3 と WebKitGTK 4.1 を内蔵した `openlapwing-desktop-linux-x64.AppImage`（`chmod +x` してそのまま実行可能）をご利用ください。
 
 詳細ドキュメント：**[English README](../../README.md)** · **[Installation Guide](../install.md)** · **[CLI Guide](../cli-guide.md)** · **[Usage Guide](../usage.md)**

@@ -10,7 +10,7 @@ The OpenLapwing headless CLI binary (`lapwing`) embeds the exact same multi-prot
 
 ```bash
 # Linux (x86_64) — download and run
-curl -fSL -o lapwing https://github.com/open-free-llm-api/openlapwing/releases/latest/download/openlapwing-cli-linux-x64
+curl -fSL -o lapwing https://github.com/openlapwing/openlapwing/releases/latest/download/openlapwing-cli-linux-x64
 chmod +x lapwing
 ./lapwing
 ```
@@ -52,10 +52,6 @@ Examples:
 | `HTTP_PROXY_URL` | Override outbound proxy URL (e.g., `http://127.0.0.1:7890` or `socks5://127.0.0.1:1080`). |
 | `DEFAULT_MODEL` | Override `default_model` from `config.toml`. |
 | `GATEWAY_API_KEY` | Override the gateway master API key protecting inference endpoints (takes precedence over SQLite). |
-| `DO_NOT_TRACK=1` | Disable anonymous telemetry completely (`true` also accepted; overrides `config.toml`). |
-| `LAPWING_TELEMETRY=0` | Disable anonymous telemetry completely (`false` and `off` also accepted; overrides `config.toml`). |
-| `LAPWING_TELEMETRY_DEBUG=1` | Dry-run telemetry debug mode: prints exact outgoing JSON payloads to logs without sending HTTP requests (`true` also accepted). |
-| `LAPWING_TELEMETRY_ENDPOINT` | Override the telemetry receiver base URL (`https://...` anywhere, or `http://127.0.0.1:<port>` for local testing). |
 
 ---
 
@@ -174,7 +170,7 @@ curl -sS -X POST http://127.0.0.1:8399/api/config \
 
 **Important `POST /api/config` rules:**
 
-- **Replacing vs. preserving `providers`**: Passing a `providers` array **replaces** the entire saved provider list—always include every provider you want to keep along with `active_providers` listing their `name`s in priority order. **Omitting** `providers` preserves all existing providers (handy when updating only device settings such as `proxy_url`, `default_model`, `affinity_policy`, or `telemetry_enabled`).
+- **Replacing vs. preserving `providers`**: Passing a `providers` array **replaces** the entire saved provider list—always include every provider you want to keep along with `active_providers` listing their `name`s in priority order. **Omitting** `providers` preserves all existing providers (handy when updating only device settings such as `proxy_url`, `default_model`, `affinity_policy`).
 - **Retaining stored secrets on edits**: When updating an existing provider (matched case-insensitively by `name`), passing `"api_key": ""` or a masked string (`••••`) **retains** its existing stored API key in SQLite rather than clearing it. Likewise, an empty or masked `credentials_json` on an existing `auth_type: "credentials_json"` provider retains its stored credentials JSON.
 - **GCP local ADC helper**: If `gcloud auth application-default login` is already configured on the host, you can inspect or read local ADC credentials via `GET /api/providers/gcp-local-adc` and `POST /api/providers/gcp-local-adc`.
 - **Keyless local endpoints**: For `openai_compatible` upstreams like local Ollama or LM Studio, leave `"api_key": ""` (OpenLapwing omits the `Authorization` header when `api_key` is blank).
@@ -352,7 +348,6 @@ affinity_policy = "sticky"
 auto_fallback = true
 log_retention_days = 365
 verbose_logging = false
-telemetry_enabled = true
 
 # Optional: uncomment to protect LAN or local inference requests with a gateway master key
 # api_key = "lpw-your-gateway-master-key"
@@ -409,13 +404,12 @@ After first boot, `~/.lapwing/config.toml` holds only non-sensitive device prefe
 | `auto_fallback` | `bool` | `true` | — | Automatically fail over to backup providers/models on `429` rate limits or upstream errors. Hot-reloadable. |
 | `log_retention_days` | `int` | `365` | — | Days to keep request logs in SQLite (`0` disables automatic pruning and retains logs indefinitely). Hot-reloadable. |
 | `verbose_logging` | `bool` | `false` | — | Emit detailed routing and request debug logs to stderr and `~/.lapwing/gateway.log`. Hot-reloadable. |
-| `telemetry_enabled` | `bool` | `true` | `DO_NOT_TRACK=1` / `LAPWING_TELEMETRY=0` | Enable or disable optional anonymous product telemetry. Environment opt-out variables take precedence. |
 
 ---
 
 ## Running as a Background Service
 
-OpenLapwing handles `SIGINT` and `SIGTERM` gracefully (within 5 seconds it flushes SQLite, closes telemetry, and restores taken-over agent configs). You can also trigger a graceful stop over localhost via `POST http://127.0.0.1:8399/api/gateway/stop`.
+OpenLapwing handles `SIGINT` and `SIGTERM` gracefully (within 5 seconds it flushes SQLite and restores taken-over agent configs). You can also trigger a graceful stop over localhost via `POST http://127.0.0.1:8399/api/gateway/stop`.
 
 ### Option A: `systemd` User Service (Recommended for Linux)
 
@@ -436,7 +430,6 @@ KillSignal=SIGTERM
 TimeoutStopSec=10
 # Optional environment overrides:
 # Environment=GATEWAY_DATA_DIR=%h/.lapwing
-# Environment=DO_NOT_TRACK=1
 
 [Install]
 WantedBy=default.target
@@ -506,7 +499,6 @@ curl -sS -X POST http://127.0.0.1:8399/api/gateway/stop
 
 ---
 
-## Telemetry & Privacy
+## Privacy
 
-OpenLapwing includes optional anonymous usage telemetry (never prompts, API keys, or Base URLs) that you can inspect live via `GET http://127.0.0.1:8399/api/telemetry/preview` (or dry-run with `LAPWING_TELEMETRY_DEBUG=1`, and rotate your random local UUIDv4 via `POST /api/telemetry/reset-id`).
-To disable telemetry completely, set `telemetry_enabled = false` in `~/.lapwing/config.toml` or export `DO_NOT_TRACK=1` / `LAPWING_TELEMETRY=0`.
+OpenLapwing keeps everything local: inference requests go directly from your machine to the providers you configured, and credentials, routing, and request logs are stored only in the local SQLite database under `~/.lapwing/`.

@@ -12,9 +12,9 @@
 支持无损跨协议转换、自定义路由链、Prompt 缓存亲缘路由、配额耗尽自动容灾，以及一键接管与安全还原配置。
 
 [![Website](https://img.shields.io/badge/官网-openlapwing.org-0071e3)](https://openlapwing.org/zh/)
-[![Release](https://img.shields.io/github/v/release/open-free-llm-api/openlapwing?color=165bf8&label=release)](https://github.com/open-free-llm-api/openlapwing/releases)
-[![Downloads](https://img.shields.io/github/downloads/open-free-llm-api/openlapwing/total?color=10b981&label=downloads)](https://github.com/open-free-llm-api/openlapwing/releases)
-[![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-111111)](https://github.com/open-free-llm-api/openlapwing/releases)
+[![Release](https://img.shields.io/github/v/release/openlapwing/openlapwing?color=165bf8&label=release)](https://github.com/openlapwing/openlapwing/releases)
+[![Downloads](https://img.shields.io/github/downloads/openlapwing/openlapwing/total?color=10b981&label=downloads)](https://github.com/openlapwing/openlapwing/releases)
+[![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-111111)](https://github.com/openlapwing/openlapwing/releases)
 [![Go](https://img.shields.io/badge/Go-1.27+-00ADD8?logo=go&logoColor=white)](go.mod)
 [![React](https://img.shields.io/badge/React%2019-TypeScript-61DAFB?logo=react&logoColor=black)](web/package.json)
 [![License](https://img.shields.io/badge/license-MIT-111111)](LICENSE)
@@ -141,19 +141,19 @@ irm https://openlapwing.org/install.ps1 | iex
 
 ### 下载预编译安装包
 
-各平台桌面端安装包与无头 CLI 二进制文件均自动发布在 **[GitHub Releases](https://github.com/open-free-llm-api/openlapwing/releases/latest)**（同时附带 [`checksums.sha256`](https://github.com/open-free-llm-api/openlapwing/releases/latest/download/checksums.sha256) 校验文件）：
+各平台桌面端安装包与无头 CLI 二进制文件均自动发布在 **[GitHub Releases](https://github.com/openlapwing/openlapwing/releases/latest)**（同时附带 [`checksums.sha256`](https://github.com/openlapwing/openlapwing/releases/latest/download/checksums.sha256) 校验文件）：
 
 完整指南：**[安装指南](docs/install.zh.md)** · **[使用指南](docs/usage.zh.md)**
 
 | 平台 | 桌面端应用（窗口 + 系统托盘） | 无头 CLI 服务端 |
 | :--- | :--- | :--- |
-| **macOS**（Apple Silicon & Intel 通用） | [`openlapwing-desktop-macos.dmg`](https://github.com/open-free-llm-api/openlapwing/releases/latest/download/openlapwing-desktop-macos.dmg) | [`openlapwing-cli-macos`](https://github.com/open-free-llm-api/openlapwing/releases/latest/download/openlapwing-cli-macos)（通用版） |
-| **Windows**（`x86_64`） | [`openlapwing-desktop-windows-x64.exe`](https://github.com/open-free-llm-api/openlapwing/releases/latest/download/openlapwing-desktop-windows-x64.exe) | [`openlapwing-cli-windows-x64.exe`](https://github.com/open-free-llm-api/openlapwing/releases/latest/download/openlapwing-cli-windows-x64.exe) |
-| **Linux**（`x86_64`） | [`openlapwing-desktop-linux-x64.deb`](https://github.com/open-free-llm-api/openlapwing/releases/latest/download/openlapwing-desktop-linux-x64.deb) / [`openlapwing-desktop-linux-x64.AppImage`](https://github.com/open-free-llm-api/openlapwing/releases/latest/download/openlapwing-desktop-linux-x64.AppImage) | [`openlapwing-cli-linux-x64`](https://github.com/open-free-llm-api/openlapwing/releases/latest/download/openlapwing-cli-linux-x64) |
+| **macOS**（Apple Silicon & Intel 通用） | [`openlapwing-desktop-macos.dmg`](https://github.com/openlapwing/openlapwing/releases/latest/download/openlapwing-desktop-macos.dmg) | [`openlapwing-cli-macos`](https://github.com/openlapwing/openlapwing/releases/latest/download/openlapwing-cli-macos)（通用版） |
+| **Windows**（`x86_64`） | [`openlapwing-desktop-windows-x64.exe`](https://github.com/openlapwing/openlapwing/releases/latest/download/openlapwing-desktop-windows-x64.exe) | [`openlapwing-cli-windows-x64.exe`](https://github.com/openlapwing/openlapwing/releases/latest/download/openlapwing-cli-windows-x64.exe) |
+| **Linux**（`x86_64`） | [`openlapwing-desktop-linux-x64.deb`](https://github.com/openlapwing/openlapwing/releases/latest/download/openlapwing-desktop-linux-x64.deb) / [`openlapwing-desktop-linux-x64.AppImage`](https://github.com/openlapwing/openlapwing/releases/latest/download/openlapwing-desktop-linux-x64.AppImage) | [`openlapwing-cli-linux-x64`](https://github.com/openlapwing/openlapwing/releases/latest/download/openlapwing-cli-linux-x64) |
 
 #### macOS 安装指南
 
-1. 下载 [`openlapwing-desktop-macos.dmg`](https://github.com/open-free-llm-api/openlapwing/releases/latest/download/openlapwing-desktop-macos.dmg)（Universal 通用包，同时原生支持 Apple Silicon 与 Intel Mac）。
+1. 下载 [`openlapwing-desktop-macos.dmg`](https://github.com/openlapwing/openlapwing/releases/latest/download/openlapwing-desktop-macos.dmg)（Universal 通用包，同时原生支持 Apple Silicon 与 Intel Mac）。
 2. 打开 DMG，将 `OpenLapwing.app` 拖入 `/Applications`（应用程序）目录。
 3. **首次运行前解除 macOS Gatekeeper 隔离属性**（开源版暂未购买 Apple 商业公证，直接双击会被系统拦截）：
 
@@ -164,7 +164,7 @@ xattr -dr com.apple.quarantine /Applications/OpenLapwing.app
 > **macOS 无头 CLI 安装与赋权**：
 > ```bash
 > # 通用二进制，Apple Silicon 与 Intel Mac 同一个文件
-> curl -fSL -o lapwing https://github.com/open-free-llm-api/openlapwing/releases/latest/download/openlapwing-cli-macos
+> curl -fSL -o lapwing https://github.com/openlapwing/openlapwing/releases/latest/download/openlapwing-cli-macos
 > chmod +x lapwing
 > xattr -d com.apple.quarantine ./lapwing 2>/dev/null || true
 > ./lapwing
@@ -172,18 +172,18 @@ xattr -dr com.apple.quarantine /Applications/OpenLapwing.app
 
 #### Windows 安装指南
 
-1. 下载 [`openlapwing-desktop-windows-x64.exe`](https://github.com/open-free-llm-api/openlapwing/releases/latest/download/openlapwing-desktop-windows-x64.exe)。
+1. 下载 [`openlapwing-desktop-windows-x64.exe`](https://github.com/openlapwing/openlapwing/releases/latest/download/openlapwing-desktop-windows-x64.exe)。
 2. 双击下载好的文件即可运行，无需安装、无需解压。
 3. 如弹出 Windows SmartScreen 拦截提示（「Windows 已保护你的电脑」），点击 **「更多信息」→「仍要运行」** 即可。
 
-> **Windows 无头 CLI**：下载 [`openlapwing-cli-windows-x64.exe`](https://github.com/open-free-llm-api/openlapwing/releases/latest/download/openlapwing-cli-windows-x64.exe)，在 PowerShell 或终端中运行 `.\openlapwing-cli-windows-x64.exe`。
+> **Windows 无头 CLI**：下载 [`openlapwing-cli-windows-x64.exe`](https://github.com/openlapwing/openlapwing/releases/latest/download/openlapwing-cli-windows-x64.exe)，在 PowerShell 或终端中运行 `.\openlapwing-cli-windows-x64.exe`。
 
 #### Linux 安装指南
 
 **桌面端**（`.deb` 安装包，适用于 Ubuntu / Debian / Mint——WebKitGTK 依赖由包管理器自动装好）：
 
 ```bash
-curl -fSL -O https://github.com/open-free-llm-api/openlapwing/releases/latest/download/openlapwing-desktop-linux-x64.deb
+curl -fSL -O https://github.com/openlapwing/openlapwing/releases/latest/download/openlapwing-desktop-linux-x64.deb
 sudo apt install ./openlapwing-desktop-linux-x64.deb
 ```
 
@@ -192,7 +192,7 @@ sudo apt install ./openlapwing-desktop-linux-x64.deb
 **桌面端 — 通用 AppImage**（适用于 Fedora、Arch、Manjaro、openSUSE 等其它 glibc 2.35+ 发行版，内置 GTK 3 与 WebKitGTK 4.1，开箱即用）：
 
 ```bash
-curl -fSL -O https://github.com/open-free-llm-api/openlapwing/releases/latest/download/openlapwing-desktop-linux-x64.AppImage
+curl -fSL -O https://github.com/openlapwing/openlapwing/releases/latest/download/openlapwing-desktop-linux-x64.AppImage
 chmod +x ./openlapwing-desktop-linux-x64.AppImage
 ./openlapwing-desktop-linux-x64.AppImage
 ```
@@ -200,7 +200,7 @@ chmod +x ./openlapwing-desktop-linux-x64.AppImage
 **无头 CLI**（适合服务器、SSH 与容器环境）：
 
 ```bash
-curl -fSL -o lapwing https://github.com/open-free-llm-api/openlapwing/releases/latest/download/openlapwing-cli-linux-x64
+curl -fSL -o lapwing https://github.com/openlapwing/openlapwing/releases/latest/download/openlapwing-cli-linux-x64
 chmod +x lapwing
 ./lapwing
 ```
@@ -211,7 +211,7 @@ SSH 隧道访问控制台、`curl`/HTTP API 配置、加密备份迁移与 `syst
 <summary><strong>校验下载文件完整性（SHA256，可选）</strong></summary>
 
 ```bash
-curl -fSL -o checksums.sha256 https://github.com/open-free-llm-api/openlapwing/releases/latest/download/checksums.sha256
+curl -fSL -o checksums.sha256 https://github.com/openlapwing/openlapwing/releases/latest/download/checksums.sha256
 # macOS
 shasum -a 256 -c checksums.sha256 --ignore-missing
 # Linux
@@ -226,7 +226,7 @@ sha256sum -c checksums.sha256 --ignore-missing
 
 ```bash
 # 1. 克隆仓库并安装前端依赖
-git clone https://github.com/open-free-llm-api/openlapwing.git
+git clone https://github.com/openlapwing/openlapwing.git
 cd openlapwing
 cd web && npm ci && cd ..
 
@@ -279,15 +279,6 @@ go test -race ./internal/...
 ### 安全隔离、加密备份与扩展集成
 - **双层本地存储架构**：非敏感设备配置位于 `config.toml`，所有上游 API Key 与网关密钥隔离存储在 `~/.lapwing/gateway.db`（纯 Go SQLite，WAL 模式，`0600` 权限）。
 - **加密备份导出与导入**：支持将全部配置与密钥打包为带密码加密的 `.lapwing-backup` 文件（PBKDF2-SHA256 + AES-256-GCM），导入前可预览变更。
-- **Deep Link 一键导入（`lapwing://v1/import`）**：支持任意网站唤起本机确认弹窗一键导入渠道；界面不回传明文 Key、不继承旧密钥，导入结果完全归属本地离线管理。
-- **可选 FreeLLM 云端账号集成**：OpenLapwing 默认 100% 离线运行、无需登录任何账号。如有需要，可在侧边栏左下角按需登录 FreeLLM 预览导入个人 Vault 密钥或领取公开目录快照；自动同步默认关闭，退出登录不会删除本地渠道。
-
-<details>
-<summary><strong>Deep Link 协议参数说明（第三方站点接入）</strong></summary>
-
-通过 `lapwing://v1/import` 传入经 `URLSearchParams` 编码的查询参数：`name`、`provider_type`（默认 `openai_chat`）、`base_url`（合法 HTTP(S) 地址，不可包含用户名密码、查询参数或片段）、逗号分隔的 `models` 及可选 `api_key`（也接受 `apiKey`）。含密钥的链接仅应在用户主动点击导入时即时生成，切勿公开、记录日志或统计追踪（URL 编码并非加密）。
-
-</details>
 
 ---
 
@@ -363,7 +354,7 @@ OpenLapwing 与 [CC Switch](https://github.com/farion1231/cc-switch)、[Magpie](
 | :--- | :--- | :--- |
 | **[CC Switch](https://github.com/farion1231/cc-switch)** | All-in-One Agent 配置管家 | 需要一站式管理 12+ 款工具的 **MCP 服务器、Skills、Prompts、会话阅读器与订阅余额查询**。 |
 | **[Magpie](https://github.com/yetone/magpie)** | 多订阅账号池 + 隐私脱敏网关 | 购买了多个付费订阅（**ChatGPT Pro、Claude Max、Copilot、Coding Plan**）希望跨工具混用，或强需求内置 **Prompt 本地敏感信息脱敏（Privacy Masking）**。 |
-| **[OpenLapwing](https://github.com/open-free-llm-api/openlapwing)** | 轻量纯 Go 多协议与多模态 API 网关 | 坚持走 **正规 API Key 与免费额度池**；想要一个 **纯 Go 零 CGO 单文件**、同时搞定 4 大对话协议无损转换、**图片/音频/音乐/视频统一代理**（OpenAI、Gemini/Vertex、`SeeAPI`、`fal.ai`、`kie.ai`、`Replicate`）、**内置 MCP 多模态工具服务与内置 Skill**、**Prompt 缓存粘性** 与 **四模态容灾路由链**，并原生自带 **桌面端 + 无头 CLI** 的极简网关。 |
+| **[OpenLapwing](https://github.com/openlapwing/openlapwing)** | 轻量纯 Go 多协议与多模态 API 网关 | 坚持走 **正规 API Key 与免费额度池**；想要一个 **纯 Go 零 CGO 单文件**、同时搞定 4 大对话协议无损转换、**图片/音频/音乐/视频统一代理**（OpenAI、Gemini/Vertex、`SeeAPI`、`fal.ai`、`kie.ai`、`Replicate`）、**内置 MCP 多模态工具服务与内置 Skill**、**Prompt 缓存粘性** 与 **四模态容灾路由链**，并原生自带 **桌面端 + 无头 CLI** 的极简网关。 |
 
 ---
 
@@ -387,7 +378,7 @@ chmod +x ./openlapwing-cli-macos
 xattr -d com.apple.quarantine ./openlapwing-cli-macos
 ```
 
-如需进一步核验安全，可对照 [Releases](https://github.com/open-free-llm-api/openlapwing/releases/latest) 中的 `checksums.sha256` 校验文件哈希，或直接通过 `make desktop` 从源码本机构建。
+如需进一步核验安全，可对照 [Releases](https://github.com/openlapwing/openlapwing/releases/latest) 中的 `checksums.sha256` 校验文件哈希，或直接通过 `make desktop` 从源码本机构建。
 
 </details>
 
@@ -441,7 +432,7 @@ OpenLapwing 在设计上专门避开了最容易触发上游封号的两大雷�
 - `config.toml`：设备级非敏感参数（端口、亲缘策略、日志保留天数等）
 - `backups/`：Agent 原始配置归档与数据库备份快照
 
-所有推理请求均由你本机直接发往你配置的上游服务商。FreeLLM 云端账号完全可选，不登录即可完整使用全部本地功能。可选的匿名用量遥测（绝不采集提示词、API 密钥或 Base URL）可在 **设置 → 匿名遥测** 中一键关闭，也可通过 `DO_NOT_TRACK=1` / `LAPWING_TELEMETRY=0` 环境变量禁用。
+所有推理请求均由你本机直接发往你配置的上游服务商，不经过任何 OpenLapwing 云端服务。
 
 </details>
 
@@ -481,11 +472,11 @@ OpenLapwing 默认启用 **会话粘性（`affinity_policy = "sticky"`）**，�
 
 ## Star History
 
-<a href="https://www.star-history.com/#open-free-llm-api/openlapwing&Date">
+<a href="https://www.star-history.com/#openlapwing/openlapwing&Date">
  <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=open-free-llm-api/openlapwing&type=Date&theme=dark" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=open-free-llm-api/openlapwing&type=Date" />
-   <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=open-free-llm-api/openlapwing&type=Date" />
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=openlapwing/openlapwing&type=Date&theme=dark" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=openlapwing/openlapwing&type=Date" />
+   <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=openlapwing/openlapwing&type=Date" />
  </picture>
 </a>
 

@@ -12,8 +12,8 @@
 pour piloter **Claude Code, Codex, OpenCode, Pi, Antigravity CLI, Hermes Agent et OpenClaw** avec traduction sans perte et bascule automatique sur `429`.
 
 [![Site](https://img.shields.io/badge/site-openlapwing.org%2Ffr-0071e3)](https://openlapwing.org/fr/)
-[![Release](https://img.shields.io/github/v/release/open-free-llm-api/openlapwing?color=165bf8&label=release)](https://github.com/open-free-llm-api/openlapwing/releases)
-[![Téléchargements](https://img.shields.io/github/downloads/open-free-llm-api/openlapwing/total?color=10b981&label=downloads)](https://github.com/open-free-llm-api/openlapwing/releases)
+[![Release](https://img.shields.io/github/v/release/openlapwing/openlapwing?color=165bf8&label=release)](https://github.com/openlapwing/openlapwing/releases)
+[![Téléchargements](https://img.shields.io/github/downloads/openlapwing/openlapwing/total?color=10b981&label=downloads)](https://github.com/openlapwing/openlapwing/releases)
 [![Licence](https://img.shields.io/badge/license-MIT-111111)](../../LICENSE)
 
 [English](../../README.md) · [简体中文](../../README_ZH.md) · [繁體中文](README.zh-TW.md) · [Русский](README.ru.md) · **Français** · [Português](README.pt.md) · [Español](README.es.md) · [日本語](README.ja.md) · [Türkçe](README.tr.md) · [Deutsch](README.de.md) · [Nederlands](README.nl.md) · [Bahasa Indonesia](README.id.md) · [Suomi](README.fi.md)
@@ -60,6 +60,6 @@ curl -fsSL https://openlapwing.org/install.sh | sh -s -- --cli
 irm https://openlapwing.org/install.ps1 | iex
 ```
 
-Téléchargements directs (`.exe`, `.dmg`, `.deb`, `.AppImage`, CLI) sur **[GitHub Releases](https://github.com/open-free-llm-api/openlapwing/releases/latest)** et site officiel **[openlapwing.org/fr/](https://openlapwing.org/fr/)**. Sur les distributions Linux non Debian (Fedora, Arch, openSUSE, glibc 2.35+), utilisez `openlapwing-desktop-linux-x64.AppImage` (`chmod +x` puis exécution ; GTK 3 et WebKitGTK 4.1 intégrés).
+Téléchargements directs (`.exe`, `.dmg`, `.deb`, `.AppImage`, CLI) sur **[GitHub Releases](https://github.com/openlapwing/openlapwing/releases/latest)** et site officiel **[openlapwing.org/fr/](https://openlapwing.org/fr/)**. Sur les distributions Linux non Debian (Fedora, Arch, openSUSE, glibc 2.35+), utilisez `openlapwing-desktop-linux-x64.AppImage` (`chmod +x` puis exécution ; GTK 3 et WebKitGTK 4.1 intégrés).
 
 Documentation complète : **[English README](../../README.md)** · **[Installation Guide](../install.md)** · **[CLI Guide](../cli-guide.md)** · **[Usage Guide](../usage.md)**

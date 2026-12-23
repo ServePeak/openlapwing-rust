@@ -19,7 +19,7 @@
 - **Windows 和 Linux 只提供 x86_64 版。** Windows ARM 电脑可通过系统自带模拟运行 x64 版；Linux 暂无 ARM 版。
 - 发布页上的 `checksums.sha256` 只是校验文件（见 §5）；页面底部的 "Source code" 是源代码，不是软件，别下错。
 
-在 [最新版本](https://github.com/open-free-llm-api/openlapwing/releases/latest) 页面下载。
+在 [最新版本](https://github.com/openlapwing/openlapwing/releases/latest) 页面下载。
 
 ## 2. macOS
 
@@ -40,7 +40,7 @@ xattr -dr com.apple.quarantine /Applications/OpenLapwing.app
 ### 无头 CLI
 
 ```bash
-curl -fSL -o openlapwing-cli-macos https://github.com/open-free-llm-api/openlapwing/releases/latest/download/openlapwing-cli-macos
+curl -fSL -o openlapwing-cli-macos https://github.com/openlapwing/openlapwing/releases/latest/download/openlapwing-cli-macos
 chmod +x ./openlapwing-cli-macos
 xattr -d com.apple.quarantine ./openlapwing-cli-macos
 ./openlapwing-cli-macos
@@ -73,7 +73,7 @@ xattr -d com.apple.quarantine ./openlapwing-cli-macos
 桌面版是 `.deb` 安装包，适用于 Ubuntu、Debian、Linux Mint。用包管理器安装，WebKitGTK 运行库依赖会自动解决：
 
 ```bash
-curl -fSL -O https://github.com/open-free-llm-api/openlapwing/releases/latest/download/openlapwing-desktop-linux-x64.deb
+curl -fSL -O https://github.com/openlapwing/openlapwing/releases/latest/download/openlapwing-desktop-linux-x64.deb
 sudo apt install ./openlapwing-desktop-linux-x64.deb
 ```
 
@@ -84,7 +84,7 @@ sudo apt install ./openlapwing-desktop-linux-x64.deb
 Fedora、Arch、Manjaro、openSUSE 等 **glibc 2.35+** 发行版可直接下载内置 GTK 3 与 WebKitGTK 4.1 的 AppImage：
 
 ```bash
-curl -fSL -O https://github.com/open-free-llm-api/openlapwing/releases/latest/download/openlapwing-desktop-linux-x64.AppImage
+curl -fSL -O https://github.com/openlapwing/openlapwing/releases/latest/download/openlapwing-desktop-linux-x64.AppImage
 chmod +x ./openlapwing-desktop-linux-x64.AppImage
 ./openlapwing-desktop-linux-x64.AppImage
 ```
@@ -94,7 +94,7 @@ chmod +x ./openlapwing-desktop-linux-x64.AppImage
 ### 无头 CLI
 
 ```bash
-curl -fSL -o lapwing https://github.com/open-free-llm-api/openlapwing/releases/latest/download/openlapwing-cli-linux-x64
+curl -fSL -o lapwing https://github.com/openlapwing/openlapwing/releases/latest/download/openlapwing-cli-linux-x64
 chmod +x ./lapwing
 ./lapwing
 ```
@@ -104,7 +104,7 @@ chmod +x ./lapwing
 ## 5. 校验下载文件（可选）
 
 ```bash
-curl -fSL -o checksums.sha256 https://github.com/open-free-llm-api/openlapwing/releases/latest/download/checksums.sha256
+curl -fSL -o checksums.sha256 https://github.com/openlapwing/openlapwing/releases/latest/download/checksums.sha256
 # macOS
 shasum -a 256 -c checksums.sha256 --ignore-missing
 # Linux
@@ -113,7 +113,7 @@ sha256sum -c checksums.sha256 --ignore-missing
 
 ## 6. 更新
 
-在 [最新版本](https://github.com/open-free-llm-api/openlapwing/releases/latest) 页面下载对应系统的新文件，替换旧的应用/二进制即可。设置、服务商和密钥独立存储（见使用指南「你的数据」），更新不会丢失。桌面版和仪表盘也会在有新版本时给出应用内更新提示。
+在 [最新版本](https://github.com/openlapwing/openlapwing/releases/latest) 页面下载对应系统的新文件，替换旧的应用/二进制即可。设置、服务商和密钥独立存储（见使用指南「你的数据」），更新不会丢失。
 
 ## 7. 卸载
 

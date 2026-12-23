@@ -15,9 +15,8 @@ This file is the canonical guide for AI coding agents (Codex, Claude Code, OpenC
   - `agent/` — Coding agent CLI detection, non-destructive config patching (JSON/JSONC/TOML/YAML), protocol-matched Direct Mode, `live-first-write` archival, safe restore, running session detection
   - `config/` — Two-tier config store (`config.toml` device preferences + SQLite `gateway.db` secrets SSOT), virtual routing chains (`routes.go`), encrypted backup/restore (`backup.go`, PBKDF2-SHA256 + AES-256-GCM)
   - `router/` — Session-fingerprint sticky affinity, smart `auto` pool scoring, custom priority/round-robin route chains, automatic `429`/error failover
-  - `server/` — HTTP API handlers, SSE streaming, localhost admin guard, CORS enforcement, SemVer update check
+  - `server/` — HTTP API handlers, SSE streaming, localhost admin guard, CORS enforcement
   - `metrics/` — Pure-Go SQLite (`modernc.org/sqlite`, WAL mode) request analytics, TTFT/TPS, cache hit rate, read-only local CLI session log sync
-  - `cloud/` — Optional FreeLLM account sync and `lapwing://v1/import` deep-link import handler
   - `gateway/` — Gateway startup lifecycle and safe port reclaim
   - `eventbus/` & `trace/` — Internal event bus and optional tracing utilities
 
@@ -34,7 +33,6 @@ This file is the canonical guide for AI coding agents (Codex, Claude Code, OpenC
    - Archive the untouched original file on first write (`live-first-write`) and patch only connection-related fields so user plugins, hooks, MCP entries, and comments remain intact.
 4. **Localhost-first security boundaries**:
    - Admin, backup, config-write, and agent-control endpoints must stay protected by the localhost/auth guard.
-   - Deep-link (`lapwing://v1/import`) imports must require explicit local confirmation, validate HTTP(S) URLs strictly, never echo secrets back to the UI, and never overwrite or inherit an existing provider's key.
    - Do not break SSRF protections on remote media URL fetching or outbound header sanitization.
 5. **Test isolation**:
    - Tests touching configs, SQLite, or agent files must isolate paths via `t.TempDir()`, `GATEWAY_DATA_DIR`, `HOME`, and `XDG_CONFIG_HOME`. Never read or mutate the developer's real home configs.

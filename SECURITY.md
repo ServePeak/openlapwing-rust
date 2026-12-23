@@ -20,7 +20,7 @@ OpenLapwing is designed to run locally on your machine with minimal attack surfa
 
 Instead, please report them privately via **GitHub Security Advisories**:
 
-- Open a private vulnerability report at: `https://github.com/open-free-llm-api/openlapwing/security/advisories/new`
+- Open a private vulnerability report at: `https://github.com/openlapwing/openlapwing/security/advisories/new`
 
 When reporting, please include:
 1. A clear description of the vulnerability and its potential impact;

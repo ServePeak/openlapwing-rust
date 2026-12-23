@@ -67,7 +67,6 @@ Chains appear as models in `/v1/models`, so any agent or tool can select them li
 - **Overview** — traffic, cache hit rate, connected agents, and active providers at a glance.
 - **Usage analytics** — token consumption, time-to-first-token, throughput, and per-request logs for debugging.
 - **Tray / menu bar** (desktop) — the gateway keeps running in the background; open the dashboard from the tray icon.
-- **Updates** — the app surfaces update notices; installing an update never touches your data (see the Installation Guide, §6).
 
 ## Your data
 

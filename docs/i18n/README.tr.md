@@ -12,8 +12,8 @@
 **Claude Code, Codex, OpenCode, Pi, Antigravity CLI, Hermes Agent ve OpenClaw** araçlarını protokol kaybı olmadan ve `429` otomatik geçişiyle (failover) çalıştırır.
 
 [![Resmî Site](https://img.shields.io/badge/site-openlapwing.org%2Ftr-0071e3)](https://openlapwing.org/tr/)
-[![Release](https://img.shields.io/github/v/release/open-free-llm-api/openlapwing?color=165bf8&label=release)](https://github.com/open-free-llm-api/openlapwing/releases)
-[![Downloads](https://img.shields.io/github/downloads/open-free-llm-api/openlapwing/total?color=10b981&label=downloads)](https://github.com/open-free-llm-api/openlapwing/releases)
+[![Release](https://img.shields.io/github/v/release/openlapwing/openlapwing?color=165bf8&label=release)](https://github.com/openlapwing/openlapwing/releases)
+[![Downloads](https://img.shields.io/github/downloads/openlapwing/openlapwing/total?color=10b981&label=downloads)](https://github.com/openlapwing/openlapwing/releases)
 [![License](https://img.shields.io/badge/license-MIT-111111)](../../LICENSE)
 
 [English](../../README.md) · [简体中文](../../README_ZH.md) · [繁體中文](README.zh-TW.md) · [Русский](README.ru.md) · [Français](README.fr.md) · [Português](README.pt.md) · [Español](README.es.md) · [日本語](README.ja.md) · **Türkçe** · [Deutsch](README.de.md) · [Nederlands](README.nl.md) · [Bahasa Indonesia](README.id.md) · [Suomi](README.fi.md)
@@ -60,6 +60,6 @@ curl -fsSL https://openlapwing.org/install.sh | sh -s -- --cli
 irm https://openlapwing.org/install.ps1 | iex
 ```
 
-Doğrudan indirmeler (`.exe`, `.dmg`, `.deb`, `.AppImage`, CLI) **[GitHub Releases](https://github.com/open-free-llm-api/openlapwing/releases/latest)** sayfasında ve resmî sitede (**[openlapwing.org/tr/](https://openlapwing.org/tr/)**) mevcuttur. Debian dışı Linux dağıtımlarında (Fedora, Arch, openSUSE, glibc 2.35+) GTK 3 ve WebKitGTK 4.1 içeren `openlapwing-desktop-linux-x64.AppImage` dosyasını (`chmod +x` verip çalıştırarak) doğrudan kullanabilirsiniz.
+Doğrudan indirmeler (`.exe`, `.dmg`, `.deb`, `.AppImage`, CLI) **[GitHub Releases](https://github.com/openlapwing/openlapwing/releases/latest)** sayfasında ve resmî sitede (**[openlapwing.org/tr/](https://openlapwing.org/tr/)**) mevcuttur. Debian dışı Linux dağıtımlarında (Fedora, Arch, openSUSE, glibc 2.35+) GTK 3 ve WebKitGTK 4.1 içeren `openlapwing-desktop-linux-x64.AppImage` dosyasını (`chmod +x` verip çalıştırarak) doğrudan kullanabilirsiniz.
 
 Ayrıntılı belgeler: **[English README](../../README.md)** · **[Installation Guide](../install.md)** · **[CLI Guide](../cli-guide.md)** · **[Usage Guide](../usage.md)**

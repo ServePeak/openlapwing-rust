@@ -10,7 +10,7 @@ OpenLapwing 无头 CLI 服务端（`lapwing`）内嵌了与原生桌面端（`la
 
 ```bash
 # Linux (x86_64) — 下载并启动
-curl -fSL -o lapwing https://github.com/open-free-llm-api/openlapwing/releases/latest/download/openlapwing-cli-linux-x64
+curl -fSL -o lapwing https://github.com/openlapwing/openlapwing/releases/latest/download/openlapwing-cli-linux-x64
 chmod +x lapwing
 ./lapwing
 ```
@@ -52,10 +52,6 @@ chmod +x lapwing
 | `HTTP_PROXY_URL` | 覆盖上游出站代理地址（如 `http://127.0.0.1:7890` 或 `socks5://127.0.0.1:1080`）。 |
 | `DEFAULT_MODEL` | 覆盖 `config.toml` 中的 `default_model`。 |
 | `GATEWAY_API_KEY` | 覆盖保护推理端点的网关主密钥（优先级高于 SQLite）。 |
-| `DO_NOT_TRACK=1` | 彻底关闭匿名遥测（同时识别 `true`；优先级高于 `config.toml`）。 |
-| `LAPWING_TELEMETRY=0` | 彻底关闭匿名遥测（同时识别 `false`、`off`；优先级高于 `config.toml`）。 |
-| `LAPWING_TELEMETRY_DEBUG=1` | 遥测干跑调试模式：仅将完整外发 JSON 打印到日志，不发送任何 HTTP 请求（同时识别 `true`）。 |
-| `LAPWING_TELEMETRY_ENDPOINT` | 运行时覆盖遥测接收端基础地址（任意 `https://...`，或用于本机测试的 `http://127.0.0.1:<port>`）。 |
 
 ---
 
@@ -174,7 +170,7 @@ curl -sS -X POST http://127.0.0.1:8399/api/config \
 
 **`POST /api/config` 关键行为说明：**
 
-- **传入 `providers` 会整体替换列表，省略则保留现有列表**：请求体中包含 `providers` 时会替换已保存的全部渠道，因此请同时提交需要保留的全部渠道及按优先级排序的 `active_providers`。若仅需修改设备设置（如 `proxy_url`、`default_model`、`affinity_policy`、`telemetry_enabled`），直接省略 `providers` 即可保留现有渠道不变。
+- **传入 `providers` 会整体替换列表，省略则保留现有列表**：请求体中包含 `providers` 时会替换已保存的全部渠道，因此请同时提交需要保留的全部渠道及按优先级排序的 `active_providers`。若仅需修改设备设置（如 `proxy_url`、`default_model`、`affinity_policy`），直接省略 `providers` 即可保留现有渠道不变。
 - **编辑同名渠道时留空密钥可保留原密钥**：当 `providers` 中某一项的 `name` 与已保存渠道匹配（忽略大小写）时，传入 `"api_key": ""` 或脱敏占位符（`••••`）会**自动保留 SQLite 中原有密钥**，不会清空；同理，对已保存的 `auth_type: "credentials_json"` 渠道传入空字符串或脱敏值也会保留原有凭证 JSON。
 - **本机 GCP ADC 辅助接口**：若服务器已登录 `gcloud auth application-default login`，可通过 `GET /api/providers/gcp-local-adc` 探测或通过 `POST /api/providers/gcp-local-adc` 读取本机 ADC 凭证。
 - **免认证本地模型服务**：对接 Ollama、LM Studio 等本地 `openai_compatible` 端点时，将 `"api_key"` 置为空字符串 `""` 即可（空密钥时 OpenLapwing 不附加 `Authorization` 请求头）。
@@ -352,7 +348,6 @@ affinity_policy = "sticky"
 auto_fallback = true
 log_retention_days = 365
 verbose_logging = false
-telemetry_enabled = true
 
 # 可选：取消注释以使用网关主密钥保护局域网或本地推理请求
 # api_key = "lpw-your-gateway-master-key"
@@ -409,13 +404,12 @@ chmod 600 ~/.lapwing/config.toml
 | `auto_fallback` | `bool` | `true` | — | 遇到 `429` 限流或上游异常时是否自动故障转移至备选渠道/模型。支持热重载。 |
 | `log_retention_days` | `int` | `365` | — | SQLite 请求日志保留天数（设为 `0` 表示禁用自动清理、永久保留）。支持热重载。 |
 | `verbose_logging` | `bool` | `false` | — | 是否输出详细路由与请求调试日志（同时写入 stderr 与 `~/.lapwing/gateway.log`）。支持热重载。 |
-| `telemetry_enabled` | `bool` | `true` | `DO_NOT_TRACK=1` / `LAPWING_TELEMETRY=0` | 是否启用可选的匿名产品遥测。环境变量禁用项优先级更高。 |
 
 ---
 
 ## 作为后台服务运行
 
-OpenLapwing 优雅处理 `SIGINT` 与 `SIGTERM`（5 秒内完成关闭 SQLite、停止遥测并自动还原已接管的 Agent 配置）。也可以通过本机接口 `POST http://127.0.0.1:8399/api/gateway/stop` 触发优雅停机。
+OpenLapwing 优雅处理 `SIGINT` 与 `SIGTERM`（5 秒内完成关闭 SQLite 并自动还原已接管的 Agent 配置）。也可以通过本机接口 `POST http://127.0.0.1:8399/api/gateway/stop` 触发优雅停机。
 
 ### 方案 A：`systemd` 用户级服务（Linux 推荐）
 
@@ -436,7 +430,6 @@ KillSignal=SIGTERM
 TimeoutStopSec=10
 # 可选环境变量覆盖：
 # Environment=GATEWAY_DATA_DIR=%h/.lapwing
-# Environment=DO_NOT_TRACK=1
 
 [Install]
 WantedBy=default.target
@@ -506,7 +499,6 @@ curl -sS -X POST http://127.0.0.1:8399/api/gateway/stop
 
 ---
 
-## 匿名遥测与隐私保护
+## 隐私保护
 
-OpenLapwing 包含可选的匿名用量遥测（绝不采集提示词、API 密钥或 Base URL），可通过 `GET http://127.0.0.1:8399/api/telemetry/preview` 实时预览完整上报 JSON（也可使用 `LAPWING_TELEMETRY_DEBUG=1` 干跑调试，或调用 `POST /api/telemetry/reset-id` 重置本地随机 UUIDv4）。
-如需彻底关闭遥测，请在 `~/.lapwing/config.toml` 中设置 `telemetry_enabled = false`，或设置环境变量 `DO_NOT_TRACK=1` / `LAPWING_TELEMETRY=0`。
+OpenLapwing 的一切数据均保存在本机：推理请求由你的机器直接发往你配置的上游服务商，凭据、路由与请求日志仅存储在 `~/.lapwing/` 下的本地 SQLite 数据库中。

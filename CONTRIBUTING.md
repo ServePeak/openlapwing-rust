@@ -7,7 +7,7 @@ Thank you for your interest in contributing to **OpenLapwing**!
 ## Before You Start
 
 - **Small bug fixes, docs, and tests**: Feel free to open a Pull Request directly.
-- **New features or architectural changes**: Please open an [Issue](https://github.com/open-free-llm-api/openlapwing/issues/new/choose) first to discuss the design and scope so your effort aligns with OpenLapwing's lightweight, local-first philosophy.
+- **New features or architectural changes**: Please open an [Issue](https://github.com/openlapwing/openlapwing/issues/new/choose) first to discuss the design and scope so your effort aligns with OpenLapwing's lightweight, local-first philosophy.
 - **Security vulnerabilities**: Do **not** open a public issue. Report privately according to [SECURITY.md](SECURITY.md).
 
 ## Development Setup
@@ -22,7 +22,7 @@ git clone https://github.com/<your-username>/openlapwing.git
 cd openlapwing
 
 # 2. Add upstream remote and install frontend dependencies
-git remote add upstream https://github.com/open-free-llm-api/openlapwing.git
+git remote add upstream https://github.com/openlapwing/openlapwing.git
 cd web && npm ci && cd ..
 ```
 
@@ -103,7 +103,7 @@ To protect users and keep OpenLapwing safe and compliant, PRs that violate any o
 ## 开始之前
 
 - **小幅 Bug 修复、文档勘误、补充测试**：欢迎直接提交 Pull Request。
-- **新功能或架构调整**：请先开一个 [Issue](https://github.com/open-free-llm-api/openlapwing/issues/new/choose) 讨论方案与边界，避免投入精力后与项目轻量、本地优先的定位冲突。
+- **新功能或架构调整**：请先开一个 [Issue](https://github.com/openlapwing/openlapwing/issues/new/choose) 讨论方案与边界，避免投入精力后与项目轻量、本地优先的定位冲突。
 - **安全漏洞**：请**不要**公开提 Issue，按照 [SECURITY.md](SECURITY.md) 私密上报。
 
 ## 本地开发环境
@@ -116,7 +116,7 @@ git clone https://github.com/<你的用户名>/openlapwing.git
 cd openlapwing
 
 # 2. 添加上游仓库并安装前端依赖
-git remote add upstream https://github.com/open-free-llm-api/openlapwing.git
+git remote add upstream https://github.com/openlapwing/openlapwing.git
 cd web && npm ci && cd ..
 
 # 启动开发模式（后端 :8399 + 前端 Vite 热更新 :5173）

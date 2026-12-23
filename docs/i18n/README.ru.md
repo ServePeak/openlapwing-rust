@@ -12,8 +12,8 @@
 и запускайте **Claude Code, Codex, OpenCode, Pi, Antigravity CLI, Hermes Agent и OpenClaw** с переводом протоколов без потерь и автопереключением при `429`.
 
 [![Сайт](https://img.shields.io/badge/сайт-openlapwing.org%2Fru-0071e3)](https://openlapwing.org/ru/)
-[![Релиз](https://img.shields.io/github/v/release/open-free-llm-api/openlapwing?color=165bf8&label=release)](https://github.com/open-free-llm-api/openlapwing/releases)
-[![Скачивания](https://img.shields.io/github/downloads/open-free-llm-api/openlapwing/total?color=10b981&label=downloads)](https://github.com/open-free-llm-api/openlapwing/releases)
+[![Релиз](https://img.shields.io/github/v/release/openlapwing/openlapwing?color=165bf8&label=release)](https://github.com/openlapwing/openlapwing/releases)
+[![Скачивания](https://img.shields.io/github/downloads/openlapwing/openlapwing/total?color=10b981&label=downloads)](https://github.com/openlapwing/openlapwing/releases)
 [![Лицензия](https://img.shields.io/badge/license-MIT-111111)](../../LICENSE)
 
 [English](../../README.md) · [简体中文](../../README_ZH.md) · [繁體中文](README.zh-TW.md) · **Русский** · [Français](README.fr.md) · [Português](README.pt.md) · [Español](README.es.md) · [日本語](README.ja.md) · [Türkçe](README.tr.md) · [Deutsch](README.de.md) · [Nederlands](README.nl.md) · [Bahasa Indonesia](README.id.md) · [Suomi](README.fi.md)
@@ -60,7 +60,7 @@ curl -fsSL https://openlapwing.org/install.sh | sh
 curl -fsSL https://openlapwing.org/install.sh | sh -s -- --cli
 ```
 
-Готовые сборки (`.exe`, `.dmg`, `.deb`, `.AppImage`, CLI) доступны на **[GitHub Releases](https://github.com/open-free-llm-api/openlapwing/releases/latest)** и на официальном сайте **[openlapwing.org/ru/](https://openlapwing.org/ru/)**. Для дистрибутивов Linux не на базе Debian (Fedora, Arch, openSUSE, glibc 2.35+) используйте `openlapwing-desktop-linux-x64.AppImage` (`chmod +x` и запуск; GTK 3 и WebKitGTK 4.1 встроены).
+Готовые сборки (`.exe`, `.dmg`, `.deb`, `.AppImage`, CLI) доступны на **[GitHub Releases](https://github.com/openlapwing/openlapwing/releases/latest)** и на официальном сайте **[openlapwing.org/ru/](https://openlapwing.org/ru/)**. Для дистрибутивов Linux не на базе Debian (Fedora, Arch, openSUSE, glibc 2.35+) используйте `openlapwing-desktop-linux-x64.AppImage` (`chmod +x` и запуск; GTK 3 и WebKitGTK 4.1 встроены).
 
 ## Поддерживаемые агенты (7) и провайдеры (8)
 

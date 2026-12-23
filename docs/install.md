@@ -19,7 +19,7 @@ Every release ships desktop apps and headless CLIs per system. All names are low
 - **Windows and Linux ship x86_64 builds.** Windows on ARM runs the x64 build through the built-in emulation. There is no Linux ARM build.
 - `checksums.sha256` on the release page is only for verifying downloads (see §5). The "Source code" archives at the bottom of the release page are the raw source code, not the app.
 
-Download from the [latest release](https://github.com/open-free-llm-api/openlapwing/releases/latest).
+Download from the [latest release](https://github.com/openlapwing/openlapwing/releases/latest).
 
 ## 2. macOS
 
@@ -40,7 +40,7 @@ If you run it before moving it to Applications, adjust the path (e.g. `~/Downloa
 ### Headless CLI
 
 ```bash
-curl -fSL -o openlapwing-cli-macos https://github.com/open-free-llm-api/openlapwing/releases/latest/download/openlapwing-cli-macos
+curl -fSL -o openlapwing-cli-macos https://github.com/openlapwing/openlapwing/releases/latest/download/openlapwing-cli-macos
 chmod +x ./openlapwing-cli-macos
 xattr -d com.apple.quarantine ./openlapwing-cli-macos
 ./openlapwing-cli-macos
@@ -73,7 +73,7 @@ Then open the dashboard at `http://127.0.0.1:8399`.
 The desktop app ships as a `.deb` package for Ubuntu, Debian, and Linux Mint. Install it through the package manager so the WebKitGTK runtime dependency is resolved automatically:
 
 ```bash
-curl -fSL -O https://github.com/open-free-llm-api/openlapwing/releases/latest/download/openlapwing-desktop-linux-x64.deb
+curl -fSL -O https://github.com/openlapwing/openlapwing/releases/latest/download/openlapwing-desktop-linux-x64.deb
 sudo apt install ./openlapwing-desktop-linux-x64.deb
 ```
 
@@ -84,7 +84,7 @@ You can also double-click the `.deb` in your file manager. Afterwards, launch **
 On Fedora, Arch, Manjaro, openSUSE, and other distributions with **glibc 2.35+**, use the self-contained AppImage (bundles GTK 3 and WebKitGTK 4.1):
 
 ```bash
-curl -fSL -O https://github.com/open-free-llm-api/openlapwing/releases/latest/download/openlapwing-desktop-linux-x64.AppImage
+curl -fSL -O https://github.com/openlapwing/openlapwing/releases/latest/download/openlapwing-desktop-linux-x64.AppImage
 chmod +x ./openlapwing-desktop-linux-x64.AppImage
 ./openlapwing-desktop-linux-x64.AppImage
 ```
@@ -94,7 +94,7 @@ If you see flickering or a blank window under NVIDIA/Wayland, try `WEBKIT_DISABL
 ### Headless CLI
 
 ```bash
-curl -fSL -o lapwing https://github.com/open-free-llm-api/openlapwing/releases/latest/download/openlapwing-cli-linux-x64
+curl -fSL -o lapwing https://github.com/openlapwing/openlapwing/releases/latest/download/openlapwing-cli-linux-x64
 chmod +x ./lapwing
 ./lapwing
 ```
@@ -104,7 +104,7 @@ Then open the dashboard at `http://127.0.0.1:8399`. For running the CLI as a bac
 ## 5. Verify your download (optional)
 
 ```bash
-curl -fSL -o checksums.sha256 https://github.com/open-free-llm-api/openlapwing/releases/latest/download/checksums.sha256
+curl -fSL -o checksums.sha256 https://github.com/openlapwing/openlapwing/releases/latest/download/checksums.sha256
 # macOS
 shasum -a 256 -c checksums.sha256 --ignore-missing
 # Linux
@@ -113,7 +113,7 @@ sha256sum -c checksums.sha256 --ignore-missing
 
 ## 6. Updating
 
-Download the newest file for your system from the [latest release](https://github.com/open-free-llm-api/openlapwing/releases/latest) and replace the old app/binary. Your settings, providers, and keys are stored separately (see the Usage Guide, "Your data") and survive updates. The desktop app and dashboard also surface in-app update notices when a newer release is available.
+Download the newest file for your system from the [latest release](https://github.com/openlapwing/openlapwing/releases/latest) and replace the old app/binary. Your settings, providers, and keys are stored separately (see the Usage Guide, "Your data") and survive updates.
 
 ## 7. Uninstalling
 
