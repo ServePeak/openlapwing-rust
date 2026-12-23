@@ -257,6 +257,13 @@ func main() {
 	mygo.App.OnActivate(func(hasVisibleWindows bool) {
 		app.EmitShowWindow("dock_reopen")
 	})
+	// Releasing the hidden window destroys the last window, and mygo quits
+	// the whole app (dropping the tray icon) when the last window closes
+	// unless a handler is registered. The tray keeps the app alive: the
+	// window is recreated on demand by ensureWindow. Quitting stays
+	// explicit through the tray Quit item or Cmd+Q, which call
+	// mygo.App.Quit (guarded by quitting, so this handler never blocks it).
+	mygo.App.OnWindowAllClosed(func() {})
 	mygo.App.OnSecondInstance(func(args []string, workingDir string) {
 		app.EmitShowWindow("second_instance")
 	})
