@@ -8,10 +8,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/open-free-llm-api/lapwing/internal/adapter"
-	"github.com/open-free-llm-api/lapwing/internal/config"
-	"github.com/open-free-llm-api/lapwing/internal/metrics"
-	"github.com/open-free-llm-api/lapwing/internal/model"
+	"github.com/openlapwing/openlapwing/internal/adapter"
+	"github.com/openlapwing/openlapwing/internal/config"
+	"github.com/openlapwing/openlapwing/internal/metrics"
+	"github.com/openlapwing/openlapwing/internal/model"
 )
 
 func TestFallbackAttemptTracePersistedToSQLite(t *testing.T) {
@@ -73,7 +73,7 @@ func TestFallbackAttemptTracePersistedToSQLite(t *testing.T) {
 	}
 	defer mgr2.Close()
 
-	logs := mgr2.QueryLogs(1, 10, "", "p3", "", "", "all", "")
+	logs := mgr2.QueryLogs(1, 10, "p3", "", "", "all", "")
 	if len(logs.Items) != 1 {
 		t.Fatalf("expected 1 p3 log row, got %d", len(logs.Items))
 	}

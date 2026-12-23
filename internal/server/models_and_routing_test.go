@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,10 +12,10 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/open-free-llm-api/lapwing/internal/adapter"
-	"github.com/open-free-llm-api/lapwing/internal/config"
-	"github.com/open-free-llm-api/lapwing/internal/metrics"
-	"github.com/open-free-llm-api/lapwing/internal/router"
+	"github.com/openlapwing/openlapwing/internal/adapter"
+	"github.com/openlapwing/openlapwing/internal/config"
+	"github.com/openlapwing/openlapwing/internal/metrics"
+	"github.com/openlapwing/openlapwing/internal/router"
 )
 
 func TestModelsMultiProviderAggregation(t *testing.T) {
@@ -308,5 +309,248 @@ func TestForcedRoutingWithHeader(t *testing.T) {
 	}
 	if atomic.LoadInt32(&p1Calls) != p1CallsBefore {
 		t.Fatalf("playground fell back to p1 when target provider failed")
+	}
+}
+
+func TestModelsEndpointAdvertisesContextAndPricing(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "models_meta_test_*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	in1, out2 := 1.0, 2.0
+	in05, out08 := 0.5, 0.8
+
+	cfg := &config.Config{
+		Port:            "8088",
+		ActiveProviders: []string{"prov-a", "prov-b"},
+		Providers: []config.ProviderConfig{
+			{
+				Name:   "prov-a",
+				Type:   "openai_compatible",
+				APIKey: "test-key-a",
+				Models: []string{"shared-model"},
+				ModelStatus: map[string]config.ModelHealth{
+					"shared-model": {Available: true, LatencyMs: 120},
+				},
+				ModelContext: map[string]int{"shared-model": 128000},
+				ModelPricing: map[string]config.ModelPrice{
+					"shared-model": {InputPer1M: &in1, OutputPer1M: &out2},
+				},
+			},
+			{
+				Name:   "prov-b",
+				Type:   "openai_compatible",
+				APIKey: "test-key-b",
+				Models: []string{"shared-model", "unknown-model"},
+				ModelStatus: map[string]config.ModelHealth{
+					"shared-model":  {Available: true, LatencyMs: 80},
+					"unknown-model": {Available: true, LatencyMs: 90},
+				},
+				ModelContext: map[string]int{"shared-model": 200000},
+				ModelPricing: map[string]config.ModelPrice{
+					"shared-model": {InputPer1M: &in05, OutputPer1M: &out08},
+				},
+			},
+		},
+	}
+
+	cfg.Routes = []config.RouteConfig{{
+		ID:      "meta-route",
+		Enabled: config.BoolPtr(true),
+		Targets: []config.RouteTarget{{Provider: "prov-b", Model: "shared-model"}},
+	}}
+
+	mgr, _ := metrics.InitMetrics(filepath.Join(tmpDir, "test.db"))
+	defer mgr.Close()
+	r := router.NewRouter(cfg, http.DefaultClient, mgr, adapter.NewRegistry())
+	srv := NewServer(cfg, r, mgr, http.DefaultClient, nil, "")
+	handler := srv.Routes()
+
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest("GET", "/v1/models", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", w.Code)
+	}
+	var res struct {
+		Object string                   `json:"object"`
+		Data   []map[string]interface{} `json:"data"`
+		Models []map[string]interface{} `json:"models"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+
+	find := func(id string) map[string]interface{} {
+		for _, m := range res.Data {
+			if m["id"] == id {
+				return m
+			}
+		}
+		return nil
+	}
+
+	shared := find("shared-model")
+	if shared == nil {
+		t.Fatal("shared-model missing from /v1/models")
+	}
+	// Existing fields must stay unchanged.
+	if shared["object"] != "model" || shared["owned_by"] == nil {
+		t.Fatalf("existing fields changed: %v", shared)
+	}
+	if provs, ok := shared["providers"].([]interface{}); !ok || len(provs) != 2 {
+		t.Fatalf("providers field changed: %v", shared["providers"])
+	}
+	// Max context across providers.
+	for _, k := range []string{"context_length", "context_window", "max_input_tokens"} {
+		if got, ok := shared[k].(float64); !ok || int(got) != 200000 {
+			t.Fatalf("%s: expected 200000, got %v", k, shared[k])
+		}
+	}
+	// Cheapest price across providers (prov-b).
+	if got := shared["input_price_per_1m"].(float64); got != 0.5 {
+		t.Fatalf("input_price_per_1m: expected 0.5, got %v", got)
+	}
+	if got := shared["output_price_per_1m"].(float64); got != 0.8 {
+		t.Fatalf("output_price_per_1m: expected 0.8, got %v", got)
+	}
+	pricing, ok := shared["pricing"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("pricing object missing: %v", shared["pricing"])
+	}
+	if got := pricing["prompt"].(float64); math.Abs(got-0.5/1e6) > 1e-12 {
+		t.Fatalf("pricing.prompt: expected %v, got %v", 0.5/1e6, got)
+	}
+	if got := pricing["completion"].(float64); math.Abs(got-0.8/1e6) > 1e-12 {
+		t.Fatalf("pricing.completion: expected %v, got %v", 0.8/1e6, got)
+	}
+
+	// Unknown metadata is omitted entirely.
+	unknown := find("unknown-model")
+	if unknown == nil {
+		t.Fatal("unknown-model missing from /v1/models")
+	}
+	for _, k := range []string{"context_length", "context_window", "max_input_tokens", "pricing", "input_price_per_1m", "output_price_per_1m"} {
+		if _, present := unknown[k]; present {
+			t.Fatalf("unknown-model should omit %s, got %v", k, unknown[k])
+		}
+	}
+
+	// Route entries resolve their targets' metadata too.
+	routeEntry := find("meta-route")
+	if routeEntry == nil {
+		t.Fatal("meta-route missing from /v1/models")
+	}
+	if got, ok := routeEntry["context_length"].(float64); !ok || int(got) != 200000 {
+		t.Fatalf("route context_length: expected 200000, got %v", routeEntry["context_length"])
+	}
+	if got, ok := routeEntry["input_price_per_1m"].(float64); !ok || got != 0.5 {
+		t.Fatalf("route input_price_per_1m: expected 0.5, got %v", routeEntry["input_price_per_1m"])
+	}
+
+	// Gemini-style listing advertises inputTokenLimit from the same aggregation.
+	var geminiShared map[string]interface{}
+	for _, m := range res.Models {
+		if m["baseModelId"] == "shared-model" {
+			geminiShared = m
+		}
+	}
+	if geminiShared == nil {
+		t.Fatal("shared-model missing from gemini-style models list")
+	}
+	if got, ok := geminiShared["inputTokenLimit"].(float64); !ok || int(got) != 200000 {
+		t.Fatalf("inputTokenLimit: expected 200000, got %v", geminiShared["inputTokenLimit"])
+	}
+}
+
+func TestRouteContextUsesMinimumKnownTarget(t *testing.T) {
+	cfg := &config.Config{
+		ActiveProviders: []string{"p-1m", "p-128k", "p-64k", "p-unknown"},
+		Providers: []config.ProviderConfig{
+			{Name: "p-1m", Type: "openai_compatible", Models: []string{"m-1m"}, ModelContext: map[string]int{"m-1m": 1048576}},
+			{Name: "p-128k", Type: "openai_compatible", Models: []string{"m-128k"}, ModelContext: map[string]int{"m-128k": 128000}},
+			{Name: "p-64k", Type: "openai_compatible", Models: []string{"m-64k"}, ModelContext: map[string]int{"m-64k": 64000}},
+			{Name: "p-unknown", Type: "openai_compatible", Models: []string{"m-unknown"}},
+		},
+		Routes: []config.RouteConfig{
+			{
+				ID:      "mixed",
+				Enabled: config.BoolPtr(true),
+				Targets: []config.RouteTarget{
+					{Provider: "p-1m", Model: "m-1m"},
+					{Provider: "p-128k", Model: "m-128k"},
+					{Provider: "p-unknown", Model: "m-unknown"},
+					// Disabled targets must not influence the aggregate.
+					{Provider: "p-64k", Model: "m-64k", Enabled: config.BoolPtr(false)},
+				},
+			},
+			{
+				ID:      "all-unknown",
+				Enabled: config.BoolPtr(true),
+				Targets: []config.RouteTarget{{Provider: "p-unknown", Model: "m-unknown"}},
+			},
+			{
+				ID:      "single",
+				Enabled: config.BoolPtr(true),
+				Targets: []config.RouteTarget{{Provider: "p-64k", Model: "m-64k"}},
+			},
+			{
+				ID:      "nested",
+				Enabled: config.BoolPtr(true),
+				Targets: []config.RouteTarget{{Route: "mixed"}},
+			},
+		},
+	}
+
+	items := evaluateRoutesStatus(cfg)
+	byID := make(map[string]RouteStatusItem, len(items))
+	for _, it := range items {
+		byID[it.ID] = it
+	}
+
+	contextKeys := []string{"context_length", "context_window", "max_input_tokens"}
+	cases := []struct {
+		route string
+		want  int // 0 means the context fields must be absent
+	}{
+		{"mixed", 128000},
+		{"all-unknown", 0},
+		{"single", 64000},
+		{"nested", 128000},
+	}
+	for _, tc := range cases {
+		item, ok := byID[tc.route]
+		if !ok {
+			t.Fatalf("route %q missing from status", tc.route)
+		}
+		if item.ContextLength != tc.want {
+			t.Fatalf("route %q: expected status context_length %d, got %d", tc.route, tc.want, item.ContextLength)
+		}
+		raw, err := json.Marshal(item)
+		if err != nil {
+			t.Fatalf("route %q: marshal status: %v", tc.route, err)
+		}
+		var statusJSON map[string]interface{}
+		if err := json.Unmarshal(raw, &statusJSON); err != nil {
+			t.Fatalf("route %q: unmarshal status: %v", tc.route, err)
+		}
+		if got, present := statusJSON["context_length"]; present != (tc.want > 0) {
+			t.Fatalf("route %q: context_length presence = %v (value %v), want present=%v", tc.route, present, got, tc.want > 0)
+		}
+		entry := buildRouteModelEntry(item, 0, cfg)
+		if tc.want == 0 {
+			for _, k := range contextKeys {
+				if v, present := entry[k]; present {
+					t.Fatalf("route %q: expected %s to be absent, got %v", tc.route, k, v)
+				}
+			}
+			continue
+		}
+		for _, k := range contextKeys {
+			if got, ok := entry[k].(int); !ok || got != tc.want {
+				t.Fatalf("route %q: expected %s %d, got %v", tc.route, k, tc.want, entry[k])
+			}
+		}
 	}
 }

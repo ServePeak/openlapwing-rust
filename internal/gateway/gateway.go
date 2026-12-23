@@ -13,11 +13,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/open-free-llm-api/lapwing/internal/adapter"
-	"github.com/open-free-llm-api/lapwing/internal/config"
-	"github.com/open-free-llm-api/lapwing/internal/metrics"
-	"github.com/open-free-llm-api/lapwing/internal/router"
-	"github.com/open-free-llm-api/lapwing/internal/server"
+	"github.com/openlapwing/openlapwing/internal/adapter"
+	"github.com/openlapwing/openlapwing/internal/config"
+	"github.com/openlapwing/openlapwing/internal/metrics"
+	"github.com/openlapwing/openlapwing/internal/router"
+	"github.com/openlapwing/openlapwing/internal/server"
 )
 
 type Gateway struct {
@@ -33,9 +33,6 @@ type Gateway struct {
 	skipAgentRestore atomic.Bool
 	rewireMu         sync.Mutex
 	rewireDone       chan struct{}
-	cloudCancel      context.CancelFunc
-	cloudDone        chan struct{}
-	telemetryCancel  context.CancelFunc
 	shutdownOnce     sync.Once
 	shutdownErr      error
 }
@@ -155,7 +152,7 @@ func (g *Gateway) Listen() (net.Listener, error) {
 	return ln, nil
 }
 
-// Serve serves HTTP on ln and runs boot-time agent rewiring and cloud auto-sync asynchronously.
+// Serve serves HTTP on ln and runs boot-time agent rewiring asynchronously.
 func (g *Gateway) Serve(ln net.Listener) error {
 	if ln == nil {
 		return fmt.Errorf("listener cannot be nil")
@@ -175,19 +172,6 @@ func (g *Gateway) Serve(ln net.Listener) error {
 			g.rewireMu.Unlock()
 		}
 	}
-	g.rewireMu.Lock()
-	if !g.shuttingDown.Load() && g.cloudCancel == nil && g.Server != nil {
-		ctx, cancel := context.WithCancel(context.Background())
-		g.cloudCancel = cancel
-		g.cloudDone = make(chan struct{})
-		go func() { defer close(g.cloudDone); g.Server.RunCloudAutoSync(ctx) }()
-	}
-	if !g.shuttingDown.Load() && g.telemetryCancel == nil && g.Server != nil {
-		tCtx, tCancel := context.WithCancel(context.Background())
-		g.telemetryCancel = tCancel
-		g.Server.StartTelemetry(tCtx)
-	}
-	g.rewireMu.Unlock()
 	return g.HttpServer.Serve(ln)
 }
 
@@ -204,8 +188,8 @@ func (g *Gateway) IsListening() bool {
 }
 
 // SetSkipAgentRestoreOnShutdown configures whether Shutdown should skip
-// temporarily restoring managed coding agent configs (used during seamless
-// in-app update restarts so agent configs do not flicker).
+// temporarily restoring managed coding agent configs (used by tests and
+// seamless restarts so agent configs do not flicker).
 func (g *Gateway) SetSkipAgentRestoreOnShutdown(skip bool) {
 	g.skipAgentRestore.Store(skip)
 }
@@ -215,16 +199,7 @@ func (g *Gateway) Shutdown(ctx context.Context) error {
 		g.shuttingDown.Store(true)
 		g.rewireMu.Lock()
 		done := g.rewireDone
-		cloudCancel, cloudDone := g.cloudCancel, g.cloudDone
-		telemetryCancel := g.telemetryCancel
 		g.rewireMu.Unlock()
-		if cloudCancel != nil {
-			cloudCancel()
-			select {
-			case <-cloudDone:
-			case <-ctx.Done():
-			}
-		}
 		if done != nil {
 			select {
 			case <-done:
@@ -236,12 +211,6 @@ func (g *Gateway) Shutdown(ctx context.Context) error {
 		}
 		if g.HttpServer != nil {
 			g.shutdownErr = g.HttpServer.Shutdown(ctx)
-		}
-		if telemetryCancel != nil {
-			telemetryCancel()
-		}
-		if g.Server != nil {
-			g.Server.CloseTelemetry()
 		}
 		if g.MetricsMgr != nil {
 			g.MetricsMgr.Close()

@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/open-free-llm-api/lapwing/internal/config"
-	"github.com/open-free-llm-api/lapwing/internal/model"
+	"github.com/openlapwing/openlapwing/internal/config"
+	"github.com/openlapwing/openlapwing/internal/model"
 )
 
 // routedClient sends cdn.example.com to a canned audio response and everything else to the real test server.

@@ -19,20 +19,29 @@ const MaxDBBackups = 10
 var backupSeq uint64
 
 type providerSettingsPayload struct {
-	Label           string                 `json:"label,omitempty"`
-	Source          string                 `json:"source,omitempty"`
-	CloudID         string                 `json:"cloud_id,omitempty"`
-	AuthType        string                 `json:"auth_type,omitempty"`
-	BaseURL         string                 `json:"base_url,omitempty"`
-	ProjectID       string                 `json:"project_id,omitempty"`
-	Location        string                 `json:"location,omitempty"`
-	APIKey          string                 `json:"api_key,omitempty"`
-	CredentialsJSON string                 `json:"credentials_json,omitempty"`
-	Models          []string               `json:"models"`
-	ModelStatus     map[string]ModelHealth `json:"model_status,omitempty"`
-	ModelsFetchedAt int64                  `json:"models_fetched_at,omitempty"`
-	QuotaSpec       *QuotaSpec             `json:"quota_spec,omitempty"`
-	ModelQuotas     map[string]QuotaSpec   `json:"model_quotas,omitempty"`
+	Label           string                     `json:"label,omitempty"`
+	Source          string                     `json:"source,omitempty"`
+	AuthType        string                     `json:"auth_type,omitempty"`
+	BaseURL         string                     `json:"base_url,omitempty"`
+	ProjectID       string                     `json:"project_id,omitempty"`
+	Location        string                     `json:"location,omitempty"`
+	APIKey          string                     `json:"api_key,omitempty"`
+	CredentialsJSON string                     `json:"credentials_json,omitempty"`
+	Models          []string                   `json:"models"`
+	ModelStatus     map[string]ModelHealth     `json:"model_status,omitempty"`
+	ModelsFetchedAt int64                      `json:"models_fetched_at,omitempty"`
+	QuotaSpec       *QuotaSpec                 `json:"quota_spec,omitempty"`
+	ModelQuotas     map[string]QuotaSpec       `json:"model_quotas,omitempty"`
+	QuotaMode       string                     `json:"quota_mode,omitempty"`
+	ModelPricing    map[string]ModelPrice      `json:"model_pricing,omitempty"`
+	ModelContext    map[string]int             `json:"model_context,omitempty"`
+	ModelFree       map[string]bool            `json:"model_free,omitempty"`
+	Free            *bool                      `json:"free,omitempty"`
+	CustomHeaders   map[string]string          `json:"custom_headers,omitempty"`
+	CustomBody      map[string]json.RawMessage `json:"custom_body,omitempty"`
+	APIKeyExpiresAt string                     `json:"api_key_expires_at,omitempty"`
+	PaygAmount      *float64                   `json:"payg_amount,omitempty"`
+	MonthlyAmount   *float64                   `json:"monthly_amount,omitempty"`
 }
 
 func initStoreSchema(db *sql.DB) error {
@@ -189,7 +198,6 @@ func SaveSecretsAndProvidersToDB(db *sql.DB, dbPath string, cfg *Config, createB
 		payload := providerSettingsPayload{
 			Label:           p.Label,
 			Source:          p.EffectiveSource(),
-			CloudID:         p.CloudID,
 			AuthType:        p.AuthType,
 			BaseURL:         p.BaseURL,
 			ProjectID:       p.ProjectID,
@@ -201,6 +209,16 @@ func SaveSecretsAndProvidersToDB(db *sql.DB, dbPath string, cfg *Config, createB
 			ModelsFetchedAt: p.ModelsFetchedAt,
 			QuotaSpec:       p.QuotaSpec,
 			ModelQuotas:     p.ModelQuotas,
+			QuotaMode:       p.QuotaMode,
+			ModelPricing:    p.ModelPricing,
+			ModelContext:    p.ModelContext,
+			ModelFree:       p.ModelFree,
+			Free:            p.Free,
+			CustomHeaders:   p.CustomHeaders,
+			CustomBody:      p.CustomBody,
+			APIKeyExpiresAt: p.APIKeyExpiresAt,
+			PaygAmount:      p.PaygAmount,
+			MonthlyAmount:   p.MonthlyAmount,
 		}
 		if payload.Models == nil {
 			payload.Models = []string{}
@@ -277,7 +295,6 @@ func LoadSecretsAndProvidersFromDB(db *sql.DB, cfg *Config) error {
 			Name:            name,
 			Label:           payload.Label,
 			Source:          payload.Source,
-			CloudID:         payload.CloudID,
 			Type:            pType,
 			AuthType:        payload.AuthType,
 			BaseURL:         payload.BaseURL,
@@ -290,6 +307,16 @@ func LoadSecretsAndProvidersFromDB(db *sql.DB, cfg *Config) error {
 			ModelsFetchedAt: payload.ModelsFetchedAt,
 			QuotaSpec:       payload.QuotaSpec,
 			ModelQuotas:     payload.ModelQuotas,
+			QuotaMode:       payload.QuotaMode,
+			ModelPricing:    payload.ModelPricing,
+			ModelContext:    payload.ModelContext,
+			ModelFree:       payload.ModelFree,
+			Free:            payload.Free,
+			CustomHeaders:   payload.CustomHeaders,
+			CustomBody:      payload.CustomBody,
+			APIKeyExpiresAt: payload.APIKeyExpiresAt,
+			PaygAmount:      payload.PaygAmount,
+			MonthlyAmount:   payload.MonthlyAmount,
 		}
 		providers = append(providers, p)
 		providerExists[name] = true

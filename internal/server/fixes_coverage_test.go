@@ -16,12 +16,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/open-free-llm-api/lapwing/internal/adapter"
-	"github.com/open-free-llm-api/lapwing/internal/config"
-	"github.com/open-free-llm-api/lapwing/internal/metrics"
-	"github.com/open-free-llm-api/lapwing/internal/model"
-	"github.com/open-free-llm-api/lapwing/internal/router"
-	"github.com/open-free-llm-api/lapwing/web"
+	"github.com/openlapwing/openlapwing/internal/adapter"
+	"github.com/openlapwing/openlapwing/internal/config"
+	"github.com/openlapwing/openlapwing/internal/metrics"
+	"github.com/openlapwing/openlapwing/internal/model"
+	"github.com/openlapwing/openlapwing/internal/router"
+	"github.com/openlapwing/openlapwing/web"
 )
 
 func newLocalReq(method, target string, body io.Reader) *http.Request {

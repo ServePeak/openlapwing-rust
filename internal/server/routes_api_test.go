@@ -8,9 +8,9 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/open-free-llm-api/lapwing/internal/adapter"
-	"github.com/open-free-llm-api/lapwing/internal/config"
-	"github.com/open-free-llm-api/lapwing/internal/router"
+	"github.com/openlapwing/openlapwing/internal/adapter"
+	"github.com/openlapwing/openlapwing/internal/config"
+	"github.com/openlapwing/openlapwing/internal/router"
 )
 
 func TestRoutesCRUDAndModelsExposure(t *testing.T) {
@@ -184,7 +184,7 @@ func TestRoutesCRUDAndModelsExposure(t *testing.T) {
 	if wCfg.Code != http.StatusOK {
 		t.Fatalf("POST /api/config status=%d body=%s", wCfg.Code, wCfg.Body.String())
 	}
-	if _, ok := s.GetConfig().FindRoute("claude-sonnet-4-6"); !ok {
+	if _, ok := s.ConfigSnapshot().FindRoute("claude-sonnet-4-6"); !ok {
 		t.Fatalf("expected existing route claude-sonnet-4-6 to survive /api/config update without routes field")
 	}
 
@@ -198,7 +198,7 @@ func TestRoutesCRUDAndModelsExposure(t *testing.T) {
 	}
 
 	// 7. Disabled providers' exclusive models must not appear in auto pool or trigger overrides_model.
-	cfgWithDisabled := s.GetConfig().Clone()
+	cfgWithDisabled := s.ConfigSnapshot().Clone()
 	cfgWithDisabled.Providers = append(cfgWithDisabled.Providers, config.ProviderConfig{
 		Name:   "disabled-prov",
 		Type:   "openai_chat",

@@ -17,12 +17,10 @@ import (
 
 	"github.com/egoist/mygo"
 
-	"github.com/open-free-llm-api/lapwing/internal/cloud"
-	"github.com/open-free-llm-api/lapwing/internal/config"
-	"github.com/open-free-llm-api/lapwing/internal/eventbus"
-	"github.com/open-free-llm-api/lapwing/internal/gateway"
-	"github.com/open-free-llm-api/lapwing/internal/server"
-	"github.com/open-free-llm-api/lapwing/internal/updater"
+	"github.com/openlapwing/openlapwing/internal/config"
+	"github.com/openlapwing/openlapwing/internal/eventbus"
+	"github.com/openlapwing/openlapwing/internal/gateway"
+	"github.com/openlapwing/openlapwing/internal/server"
 )
 
 //go:embed locales.json
@@ -165,6 +163,7 @@ func buildTrayMenu(currentLang, endpointURL, port string, win *mygo.Window, onLa
 }
 
 func main() {
+	gateway.ApplyDefaultGCTuning()
 	for _, arg := range os.Args[1:] {
 		if arg == "-v" || arg == "--version" || arg == "version" {
 			fmt.Printf("OpenLapwing Desktop v%s (%s/%s)\n", server.FullVersion(), runtime.GOOS, runtime.GOARCH)
@@ -174,32 +173,23 @@ func main() {
 
 	startupLocale := getDesktopLocale(config.LoadUISettings().Language)
 
-	// If launched by an in-app self-update, wait briefly for the predecessor process
-	// to exit and release locks/ports, then tidy up retired bundles or .old binaries.
-	envUpgradedFrom := updater.WaitForPredecessorFromEnv(8 * time.Second)
-	updater.CleanupOldArtifactsForSelf("desktop")
-
 	// Acquire cross-platform single-instance lock so relaunching while minimized to tray
 	// forwards activation to the existing instance via OnSecondInstance.
-	// If a strictly older Lapwing version is currently running (and this is not a deep-link launch),
+	// If a strictly older Lapwing version is currently running,
 	// gracefully stop the older instance first so launching a newly downloaded version seamlessly
 	// upgrades instead of waking the old window and exiting.
 	// Keep internal App name as "Lapwing" for single-instance lock and WebView storage compatibility.
 	mygo.App.SetName("Lapwing")
-	upgradedFrom, upgradeErr := gateway.ReclaimOlderDesktopInstance("config.toml", server.Version, os.Args[1:])
+	upgradedFrom, upgradeErr := gateway.ReclaimOlderDesktopInstance("config.toml", server.Version)
 	if upgradeErr != nil {
 		errMsg := fmt.Sprintf(startupLocale.StartupUpgradeFailed, strings.TrimPrefix(upgradedFrom, "v"), strings.TrimPrefix(server.Version, "v"))
 		gateway.ShowDesktopError(startupLocale.StartupErrorTitle, errMsg)
 		log.Printf("[Desktop] failed to replace older Lapwing (%s -> %s): %v", upgradedFrom, server.Version, upgradeErr)
 		os.Exit(1)
 	}
-	if upgradedFrom == "" && envUpgradedFrom != "" {
-		upgradedFrom = envUpgradedFrom
-	}
 	if !mygo.App.RequestSingleInstanceLock() {
 		return
 	}
-	_ = cloud.RegisterURLScheme()
 
 	gw, err := gateway.SetupWithOptions("config.toml", gateway.Options{
 		AppMode:      "desktop",
@@ -222,7 +212,7 @@ func main() {
 		gateway.ShowDesktopError(startupLocale.StartupErrorTitle, errMsg)
 		log.Fatalf("[Desktop] failed to bind gateway address %s: %v", gw.Addr, err)
 	}
-	if gw.Server != nil && gw.Server.GetConfig().IsLaunchAtLoginEnabled() {
+	if gw.Server != nil && gw.Server.ConfigSnapshot().IsLaunchAtLoginEnabled() {
 		if exe, err := os.Executable(); err == nil && !strings.Contains(exe, "go-build") {
 			if err := config.SyncLaunchAtLogin(true); err != nil {
 				log.Printf("[Desktop] launch-at-login startup sync warning: %v", err)
@@ -235,13 +225,6 @@ func main() {
 	if gw.Server != nil {
 		gw.Server.SetOnStopRequest(func() {
 			app.EmitQuit("web_api_stop")
-		})
-		gw.Server.SetOnUpdateRestartRequest(func() {
-			gw.SetSkipAgentRestoreOnShutdown(true)
-			app.EmitQuit("in_app_update")
-		})
-		gw.Server.SetOnCloudLoginComplete(func() {
-			app.EmitShowWindow("cloud_oauth_callback")
 		})
 		gw.Server.SetClipboardWriter(func(text string) error {
 			mygo.Clipboard.WriteText(text)
@@ -273,37 +256,10 @@ func main() {
 		defer cancel()
 		_ = gw.Shutdown(ctx)
 	})
-	handleDeepLink := func(rawURL string) {
-		if gw.Server == nil {
-			return
-		}
-		if err := gw.Server.EnqueueDeepLink(rawURL); err != nil {
-			log.Printf("[Desktop] ignored invalid deep link: %v", err)
-			return
-		}
-		app.EmitShowWindow("deep_link")
-	}
-
-	for _, arg := range os.Args[1:] {
-		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(arg)), cloud.DeepLinkScheme+"://") {
-			handleDeepLink(arg)
-			break
-		}
-	}
-
 	mygo.App.OnActivate(func(hasVisibleWindows bool) {
 		app.EmitShowWindow("dock_reopen")
 	})
-	mygo.App.OnOpenURL(func(rawURL string) {
-		handleDeepLink(rawURL)
-	})
 	mygo.App.OnSecondInstance(func(args []string, workingDir string) {
-		for _, arg := range args {
-			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(arg)), cloud.DeepLinkScheme+"://") {
-				handleDeepLink(arg)
-				return
-			}
-		}
 		app.EmitShowWindow("second_instance")
 	})
 
@@ -366,7 +322,7 @@ func main() {
 			}
 			// Route window close through EmitQuit when minimize-to-tray is disabled to avoid
 			// racing native window teardown against gateway shutdown.
-			if gw.Server != nil && !gw.Server.GetConfig().IsMinimizeToTrayEnabled() {
+			if gw.Server != nil && !gw.Server.ConfigSnapshot().IsMinimizeToTrayEnabled() {
 				e.PreventDefault()
 				app.EmitQuit("window_x_close_app")
 				return
@@ -400,7 +356,6 @@ func main() {
 					}
 					_ = config.SaveUISettings(config.UISettings{Language: selectedLang})
 					if gw.Server != nil {
-						gw.Server.SetUILanguage(selectedLang)
 					}
 					updateTray(selectedLang)
 					if win != nil && win.Page() != nil {
@@ -416,7 +371,6 @@ func main() {
 			}
 			_ = config.SaveUISettings(config.UISettings{Language: selectedLang})
 			if gw.Server != nil {
-				gw.Server.SetUILanguage(selectedLang)
 			}
 			updateTray(selectedLang)
 			if win != nil && win.Page() != nil {
@@ -425,9 +379,15 @@ func main() {
 		}, app)
 
 		initTexts := getDesktopLocale(currentLang)
+		// On macOS the title is drawn next to the status-bar icon, so keep the
+		// menu bar icon-only there; other platforms keep the app label.
+		trayTitle := "OpenLapwing"
+		if runtime.GOOS == "darwin" {
+			trayTitle = ""
+		}
 		trayOpts := mygo.TrayOptions{
 			ID:      "lapwing-tray",
-			Title:   "OpenLapwing",
+			Title:   trayTitle,
 			ToolTip: fmt.Sprintf(initTexts.ToolTip, endpointURL),
 			Menu:    initialMenu,
 		}

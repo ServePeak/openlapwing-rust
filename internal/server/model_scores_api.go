@@ -7,8 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/open-free-llm-api/lapwing/internal/catalog"
-	"github.com/open-free-llm-api/lapwing/internal/config"
+	"github.com/openlapwing/openlapwing/internal/catalog"
+	"github.com/openlapwing/openlapwing/internal/config"
 )
 
 const maxScoreQueryModels = 500
@@ -45,11 +45,9 @@ func (s *Server) ensureScoreStore() *catalog.ScoreStore {
 		baseDir = config.GetDefaultDataDir()
 	}
 
-	remoteURL := catalog.DefaultScoresRemoteURL
+	remoteURL := ""
 	if s.scoreRemoteURLSet {
 		remoteURL = s.scoreRemoteURL
-	} else if isRunningUnderGoTest() {
-		remoteURL = ""
 	}
 
 	s.scoreStore = catalog.NewScoreStore(baseDir, s.client, remoteURL)
@@ -89,7 +87,7 @@ func (s *Server) handleAPIModelScores(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	} else {
-		cfg := s.GetConfig()
+		cfg := s.ConfigSnapshot()
 		seen := make(map[string]struct{})
 		addID := func(id string) {
 			id = strings.TrimSpace(id)

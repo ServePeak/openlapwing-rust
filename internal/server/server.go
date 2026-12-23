@@ -28,20 +28,17 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 
-	"github.com/open-free-llm-api/lapwing/internal/adapter"
-	"github.com/open-free-llm-api/lapwing/internal/agent"
-	"github.com/open-free-llm-api/lapwing/internal/catalog"
-	"github.com/open-free-llm-api/lapwing/internal/cloud"
-	"github.com/open-free-llm-api/lapwing/internal/config"
-	"github.com/open-free-llm-api/lapwing/internal/mcphub"
-	"github.com/open-free-llm-api/lapwing/internal/media"
-	"github.com/open-free-llm-api/lapwing/internal/metrics"
-	"github.com/open-free-llm-api/lapwing/internal/model"
-	"github.com/open-free-llm-api/lapwing/internal/router"
-	"github.com/open-free-llm-api/lapwing/internal/telemetry"
-	"github.com/open-free-llm-api/lapwing/internal/trace"
-	"github.com/open-free-llm-api/lapwing/internal/updater"
-	"github.com/open-free-llm-api/lapwing/web"
+	"github.com/openlapwing/openlapwing/internal/adapter"
+	"github.com/openlapwing/openlapwing/internal/agent"
+	"github.com/openlapwing/openlapwing/internal/catalog"
+	"github.com/openlapwing/openlapwing/internal/config"
+	"github.com/openlapwing/openlapwing/internal/mcphub"
+	"github.com/openlapwing/openlapwing/internal/media"
+	"github.com/openlapwing/openlapwing/internal/metrics"
+	"github.com/openlapwing/openlapwing/internal/model"
+	"github.com/openlapwing/openlapwing/internal/router"
+	"github.com/openlapwing/openlapwing/internal/trace"
+	"github.com/openlapwing/openlapwing/web"
 )
 
 const (
@@ -66,47 +63,30 @@ func FullVersion() string {
 }
 
 type Server struct {
-	cfg                    *config.Config
-	configPath             string
-	listenPort             string
-	listenAllowLAN         bool
-	router                 *router.Router
-	metrics                *metrics.Manager
-	mediaStore             *media.Store
-	scoreStore             *catalog.ScoreStore
-	scoreRemoteURL         string
-	scoreRemoteURLSet      bool
-	mcpHub                 *mcphub.Hub
-	cloud                  *cloud.Manager
-	telemetry              *telemetry.Client
-	appMode                string
-	upgradedFrom           string
-	uiLanguage             string
-	client                 *http.Client
-	adapters               map[string]adapter.UpstreamAdapter
-	paused                 bool
-	onLanguageChange       func(lang string)
-	onStopRequest          func()
-	onCloudLoginComplete   func()
-	clipboardWriter        func(text string) error
-	quitRestoreOnce        sync.Once
-	configWriteMu          sync.Mutex
-	cloudSyncMu            sync.Mutex
-	deepLinkMu             sync.Mutex
-	pendingDeepLink        *cloud.DeepLinkImportRequest
-	updateMu               sync.Mutex
-	updateCache            *UpdateCheckResult
-	updateAssets           []ReleaseAsset
-	updateCheckedAt        time.Time
-	updateHTTPClient       *http.Client
-	updateEndpointURL      string
-	updateFallbackURL      string
-	selfUpdater            *updater.Manager
-	updaterSupportOverride *updater.SupportInfo
-	onUpdateRestart        func()
-	proxyLimiter           *proxyRateLimiter
-	frozenBackoff          *frozenWallBackoff
-	mu                     sync.RWMutex
+	cfg               *config.Config
+	configPath        string
+	listenPort        string
+	listenAllowLAN    bool
+	router            *router.Router
+	metrics           *metrics.Manager
+	mediaStore        *media.Store
+	scoreStore        *catalog.ScoreStore
+	scoreRemoteURL    string
+	scoreRemoteURLSet bool
+	mcpHub            *mcphub.Hub
+	appMode           string
+	upgradedFrom      string
+	client            *http.Client
+	adapters          map[string]adapter.UpstreamAdapter
+	paused            bool
+	onLanguageChange  func(lang string)
+	onStopRequest     func()
+	clipboardWriter   func(text string) error
+	quitRestoreOnce   sync.Once
+	configWriteMu     sync.Mutex
+	proxyLimiter      *proxyRateLimiter
+	frozenBackoff     *frozenWallBackoff
+	mu                sync.RWMutex
 }
 
 func (s *Server) SetConfigPath(path string) {
@@ -121,7 +101,22 @@ func (s *Server) getConfigPath() string {
 	return s.configPath
 }
 
-func (s *Server) GetConfig() *config.Config {
+// ConfigSnapshot returns the current config for read-only use without copying.
+// The returned value is immutable: every config update publishes a fresh copy
+// (see MutableConfig) instead of mutating the live one, so a snapshot stays
+// stable for as long as the caller holds it. Callers must never modify the
+// snapshot or anything it points to; use MutableConfig when a private copy is
+// needed.
+func (s *Server) ConfigSnapshot() *config.Config {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.cfg
+}
+
+// MutableConfig returns a deep copy of the current config for write paths that
+// modify config fields before persisting and publishing them. Mutating the
+// result is safe and never touches the published snapshot.
+func (s *Server) MutableConfig() *config.Config {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.cfg.Clone()
@@ -139,12 +134,6 @@ func (s *Server) SetOnStopRequest(cb func()) {
 	s.onStopRequest = cb
 }
 
-func (s *Server) SetOnCloudLoginComplete(cb func()) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.onCloudLoginComplete = cb
-}
-
 func (s *Server) SetClipboardWriter(fn func(text string) error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -154,16 +143,8 @@ func (s *Server) SetClipboardWriter(fn func(text string) error) {
 func (s *Server) AttachMetrics(m *metrics.Manager) {
 	s.mu.Lock()
 	s.metrics = m
-	c := s.cloud
-	tc := s.telemetry
 	cfg := s.cfg
 	s.mu.Unlock()
-	if c != nil && m != nil {
-		c.AttachDB(m.DB())
-	}
-	if tc != nil && m != nil {
-		tc.AttachDB(m.DB())
-	}
 	if m != nil && cfg != nil {
 		m.SetRetentionDays(cfg.EffectiveLogRetentionDays())
 		if days := cfg.EffectiveLogRetentionDays(); days > 0 {
@@ -206,12 +187,6 @@ func NewServer(cfg *config.Config, r *router.Router, m *metrics.Manager, client 
 			r.UpdateConfig(cfg)
 		}
 	}
-	var dbPtr = func() *cloud.Manager {
-		if m != nil {
-			return cloud.NewManager(m.DB(), client)
-		}
-		return cloud.NewManager(nil, client)
-	}()
 	srv := &Server{
 		cfg:            cfg,
 		configPath:     strings.TrimSpace(configPath),
@@ -219,14 +194,12 @@ func NewServer(cfg *config.Config, r *router.Router, m *metrics.Manager, client 
 		listenAllowLAN: allowLAN,
 		router:         r,
 		metrics:        m,
-		cloud:          dbPtr,
 		appMode:        "cli",
 		client:         client,
 		adapters:       adapters,
 		proxyLimiter:   newProxyRateLimiter(defaultProxyRateLimitFromEnv()),
 		frozenBackoff:  newFrozenWallBackoff(defaultFrozenWallDelay),
 	}
-	srv.telemetry = srv.newTelemetryClient()
 	if m != nil && cfg != nil {
 		if days := cfg.EffectiveLogRetentionDays(); days > 0 {
 			go func(d int) {
@@ -445,18 +418,12 @@ func (s *Server) Routes() http.Handler {
 		http.Redirect(w, r, "/", http.StatusFound)
 	})
 	mux.HandleFunc("/api/health", s.handleAPIHealth)
-	mux.HandleFunc("/api/update/check", s.handleAPIUpdateCheck)
-	mux.HandleFunc("/api/update/status", s.handleAPIUpdateStatus)
-	mux.HandleFunc("/api/update/download", s.handleAPIUpdateDownload)
-	mux.HandleFunc("/api/update/cancel", s.handleAPIUpdateCancel)
-	mux.HandleFunc("/api/update/apply", s.handleAPIUpdateApply)
 	mux.HandleFunc("/api/proxy/test", s.handleAPIProxyTest)
 	mux.HandleFunc("/api/stats", s.handleAPIStats)
 	mux.HandleFunc("/api/chart", s.handleAPIChart)
 	mux.HandleFunc("/api/check-health", s.handleAPICheckHealth)
 	mux.HandleFunc("/api/logs", s.handleAPILogs)
 	mux.HandleFunc("/api/logs/analytics", s.handleAPILogsAnalytics)
-	mux.HandleFunc("/api/logs/sync", s.handleAPILogsSync)
 	mux.HandleFunc("/api/logs/clear", s.handleAPILogsClear)
 	mux.HandleFunc("/api/config", s.handleAPIConfig)
 	mux.HandleFunc("/api/routes", s.handleAPIRoutes)
@@ -479,25 +446,12 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("/api/models/test", s.handleAPIModelTest)
 	mux.HandleFunc("/api/models/scores", s.handleAPIModelScores)
 	mux.HandleFunc("/api/ui/settings", s.handleAPIUISettings)
-	mux.HandleFunc("/api/telemetry/preview", s.handleAPITelemetryPreview)
-	mux.HandleFunc("/api/telemetry/reset-id", s.handleAPITelemetryResetID)
 	mux.HandleFunc("/api/open-external", s.handleAPIOpenExternal)
 	mux.HandleFunc("/api/gateway/reload", s.handleAPIGatewayReload)
 	mux.HandleFunc("/api/gateway/toggle", s.handleAPIGatewayToggle)
 	mux.HandleFunc("/api/gateway/stop", s.handleAPIGatewayStop)
 	mux.HandleFunc("/api/gateway/protocol-check", s.handleAPIGatewayProtocolCheck)
 	mux.HandleFunc("/api/clipboard", s.handleAPIClipboardWrite)
-	mux.HandleFunc("/api/cloud/status", s.handleAPICloudStatus)
-	mux.HandleFunc("/api/cloud/account", s.handleAPICloudAccount)
-	mux.HandleFunc("/api/cloud/resources", s.handleAPICloudResources)
-	mux.HandleFunc("/api/cloud/preferences", s.handleAPICloudPreferences)
-	mux.HandleFunc("/api/cloud/login", s.handleAPICloudLogin)
-	mux.HandleFunc("/api/cloud/callback", s.handleAPICloudCallback)
-	mux.HandleFunc("/api/cloud/sync", s.handleAPICloudSync)
-	mux.HandleFunc("/api/cloud/logout", s.handleAPICloudLogout)
-	mux.HandleFunc("/api/cloud/deeplink/pending", s.handleAPIDeepLinkPending)
-	mux.HandleFunc("/api/cloud/deeplink/confirm", s.handleAPIDeepLinkConfirm)
-	mux.HandleFunc("/api/cloud/deeplink/dismiss", s.handleAPIDeepLinkDismiss)
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.URL.Path, "\\") {
@@ -941,7 +895,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if codexReq.Model == "" {
-		defModel := s.GetConfig().DefaultModel
+		defModel := s.ConfigSnapshot().DefaultModel
 		if defModel == "" {
 			defModel = "auto"
 		}
@@ -964,7 +918,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, err := s.executeLLMWithTelemetry(r.Context(), telemetry.ProtocolOpenAIResponses, codexReq)
+	res, err := s.router.ExecuteWithRouting(r.Context(), codexReq.Model, codexReq)
 	if err != nil {
 		log.Printf("[Responses] request error: %v", err)
 		s.prepareFrozenErrorResponse(w, r, err)
@@ -1126,7 +1080,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if codexReq.Model == "" {
-		defModel := s.GetConfig().DefaultModel
+		defModel := s.ConfigSnapshot().DefaultModel
 		if defModel == "" {
 			defModel = "auto"
 		}
@@ -1149,7 +1103,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, err := s.executeLLMWithTelemetry(r.Context(), telemetry.ProtocolOpenAIChat, codexReq)
+	res, err := s.router.ExecuteWithRouting(r.Context(), codexReq.Model, codexReq)
 	if err != nil {
 		s.prepareFrozenErrorResponse(w, r, err)
 		statusCode, errType, errCode := classifyUpstreamError(err)
@@ -1229,6 +1183,37 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(responseObj)
 }
 
+// applyModelMetadata advertises already-known context window and pricing on a
+// model-list entry using OpenRouter-compatible fields (plus explicit per-1M
+// fields). Unknown metadata is omitted entirely; existing fields are never
+// changed.
+func applyModelMetadata(entry map[string]interface{}, maxContext int, cheapest *config.ModelPrice) {
+	if maxContext > 0 {
+		entry["context_length"] = maxContext
+		entry["context_window"] = maxContext
+		entry["max_input_tokens"] = maxContext
+	}
+	if cheapest == nil {
+		return
+	}
+	if cheapest.InputPer1M != nil {
+		entry["input_price_per_1m"] = *cheapest.InputPer1M
+	}
+	if cheapest.OutputPer1M != nil {
+		entry["output_price_per_1m"] = *cheapest.OutputPer1M
+	}
+	pricing := make(map[string]interface{}, 2)
+	if cheapest.InputPer1M != nil {
+		pricing["prompt"] = *cheapest.InputPer1M / 1_000_000
+	}
+	if cheapest.OutputPer1M != nil {
+		pricing["completion"] = *cheapest.OutputPer1M / 1_000_000
+	}
+	if len(pricing) > 0 {
+		entry["pricing"] = pricing
+	}
+}
+
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	if _, _, ok := parseGeminiModelAndAction(r.URL.Path); ok {
 		s.handleGeminiGenerate(w, r)
@@ -1241,7 +1226,7 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cfg := s.GetConfig()
+	cfg := s.ConfigSnapshot()
 	showAll := r.URL.Query().Get("all") == "true"
 
 	type modelAgg struct {
@@ -1253,6 +1238,12 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 		allProvs      []string
 		availLatency  int64
 		anyLatency    int64
+		// Metadata advertised to clients: the largest known context window
+		// and the cheapest known price across providers serving this model.
+		maxContext    int
+		cheapestPrice *config.ModelPrice
+		cheapestSum   float64
+		hasPrice      bool
 	}
 	appendUnique := func(dst []string, val string) []string {
 		for _, existing := range dst {
@@ -1305,6 +1296,27 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 				modelIndex[m] = len(aggList) - 1
 			}
 			agg.allProvs = appendUnique(agg.allProvs, prov.Name)
+			if ctx := prov.ModelContext[m]; ctx > agg.maxContext {
+				agg.maxContext = ctx
+			}
+			if price, ok := prov.ModelPricing[m]; ok {
+				sum := 0.0
+				known := false
+				if price.InputPer1M != nil {
+					sum += *price.InputPer1M
+					known = true
+				}
+				if price.OutputPer1M != nil {
+					sum += *price.OutputPer1M
+					known = true
+				}
+				if known && (!agg.hasPrice || sum < agg.cheapestSum) {
+					cp := price.Clone()
+					agg.cheapestPrice = &cp
+					agg.cheapestSum = sum
+					agg.hasPrice = true
+				}
+			}
 			if effAvail {
 				agg.availProvs = appendUnique(agg.availProvs, prov.Name)
 				if hasHealth && health.IsVerifiedHealthyAndEnabled() && health.LatencyMs > 0 {
@@ -1357,6 +1369,7 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 			"modality":              modality,
 			"modalities":            []string{modality},
 		}
+		applyModelMetadata(entry, agg.maxContext, agg.cheapestPrice)
 		lat := agg.anyLatency
 		if isAvail {
 			lat = agg.availLatency
@@ -1384,7 +1397,7 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 		if ri.Builtin && !ri.Available && len(list) == 0 && !hasConfiguredRoutes {
 			continue
 		}
-		routeEntries = append(routeEntries, buildRouteModelEntry(ri, now, cfg.ActiveProviders))
+		routeEntries = append(routeEntries, buildRouteModelEntry(ri, now, cfg))
 		routeIDSet[strings.ToLower(ri.ID)] = true
 	}
 
@@ -1402,7 +1415,7 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 
 	if singleID != "" {
 		if strings.EqualFold(singleID, "auto") && !routeIDSet["auto"] && len(routeItems) > 0 {
-			cp := buildRouteModelEntry(routeItems[0], now, cfg.ActiveProviders)
+			cp := buildRouteModelEntry(routeItems[0], now, cfg)
 			cp["name"] = "models/auto"
 			cp["displayName"] = "auto"
 			cp["supportedGenerationMethods"] = []string{"generateContent", "streamGenerateContent", "countTokens"}
@@ -1444,12 +1457,16 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	geminiModels := make([]map[string]interface{}, 0, len(list))
 	for _, m := range list {
 		id, _ := m["id"].(string)
-		geminiModels = append(geminiModels, map[string]interface{}{
+		gm := map[string]interface{}{
 			"name":                       "models/" + id,
 			"baseModelId":                id,
 			"displayName":                id,
 			"supportedGenerationMethods": []string{"generateContent", "streamGenerateContent", "countTokens"},
-		})
+		}
+		if ctx, ok := m["context_length"].(int); ok && ctx > 0 {
+			gm["inputTokenLimit"] = ctx
+		}
+		geminiModels = append(geminiModels, gm)
 	}
 
 	var firstID, lastID interface{}
@@ -1712,7 +1729,7 @@ func (s *Server) syncConfiguredAgentsWithPrev(prevCfg, cfg *config.Config) []Syn
 }
 
 func (s *Server) listeningStateSnapshot() (listenPort string, listenAllowLAN bool, cfgPort string, cfgAllowLAN bool, pendingRestart bool, paused bool) {
-	cfg := s.GetConfig()
+	cfg := s.ConfigSnapshot()
 	if cfg != nil {
 		cfgPort = cfg.Port
 		cfgAllowLAN = cfg.AllowLAN || cfg.Host == "0.0.0.0"
@@ -1758,6 +1775,7 @@ func (s *Server) handleAPIHealth(w http.ResponseWriter, r *http.Request) {
 		"commit":           Commit,
 		"build_time":       BuildTime,
 		"go_version":       runtime.Version(),
+		"app_mode":         s.getAppMode(),
 		"paused":           paused,
 	}
 	if from := s.getUpgradedFrom(); from != "" {
@@ -1974,8 +1992,6 @@ func (s *Server) handleAPIUISettings(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusInternalServerError, "failed to save settings: "+err.Error())
 			return
 		}
-		s.SetUILanguage(body.Language)
-
 		s.mu.RLock()
 		cb := s.onLanguageChange
 		s.mu.RUnlock()
@@ -2020,7 +2036,7 @@ func (s *Server) handleAPIOpenExternal(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) RewireAgentsOnBoot() {
-	cfg := s.GetConfig()
+	cfg := s.ConfigSnapshot()
 	if cfg == nil {
 		return
 	}
@@ -2041,7 +2057,7 @@ func (s *Server) RewireAgentsOnBoot() {
 
 func (s *Server) GracefulRestoreAgentsOnQuit() {
 	s.quitRestoreOnce.Do(func() {
-		cfg := s.GetConfig()
+		cfg := s.ConfigSnapshot()
 		var urls []string
 		if s.listenPort != "" {
 			urls = append(urls, "http://127.0.0.1:"+s.listenPort)
@@ -2089,15 +2105,15 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "Metrics not initialized")
 		return
 	}
+	// GetDashboardData only reads the config, so the immutable snapshot is
+	// enough here: no need to deep-copy providers/models on every stats poll.
 	s.mu.RLock()
-	var curCfg *config.Config
-	if s.cfg != nil {
-		curCfg = s.cfg.Clone()
-	} else {
-		curCfg = &config.Config{}
-	}
+	curCfg := s.cfg
 	paused := s.paused
 	s.mu.RUnlock()
+	if curCfg == nil {
+		curCfg = &config.Config{}
+	}
 	data := s.metrics.GetDashboardData(curCfg)
 	frozenList := s.frozenProviders()
 	if len(frozenList) > 0 && len(data.Providers) > 0 {
@@ -2120,6 +2136,9 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 	_ = json.Unmarshal(b, &respMap)
 	respMap["paused"] = paused
 	respMap["frozen_providers"] = frozenList
+	if s.router != nil {
+		respMap["quota_usage"] = s.router.QuotaUsageSnapshot()
+	}
 	respMap["avg_duration_ms"] = data.AvgLatencyMs
 	respMap["avg_latency_ms"] = data.AvgLatencyMs
 	respMap["success_rate"] = data.SuccessRate
@@ -2152,7 +2171,7 @@ func (s *Server) handleAPICheckHealth(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "Metrics not initialized")
 		return
 	}
-	results := s.metrics.TriggerHealthCheck(r.Context(), s.GetConfig(), s.client, s.adapters)
+	results := s.metrics.TriggerHealthCheck(r.Context(), s.ConfigSnapshot(), s.client, s.adapters)
 	_ = json.NewEncoder(w).Encode(results)
 }
 
@@ -2166,14 +2185,14 @@ func (s *Server) handleAPIChart(w http.ResponseWriter, r *http.Request) {
 	provFilter := r.URL.Query().Get("provider")
 	modelFilter := r.URL.Query().Get("model")
 
-	chart := s.metrics.GetChartData(rangeType, provFilter, modelFilter, s.GetConfig(), r.URL.Query().Get("source") == "gateway")
+	chart := s.metrics.GetChartData(rangeType, provFilter, modelFilter, s.ConfigSnapshot(), r.URL.Query().Get("source") == "gateway")
 	_ = json.NewEncoder(w).Encode(chart)
 }
 
 func (s *Server) getGatewayURL() string {
 	port := s.listenPort
 	if port == "" {
-		cfg := s.GetConfig()
+		cfg := s.ConfigSnapshot()
 		if cfg != nil && cfg.Port != "" {
 			port = cfg.Port
 		} else {
@@ -2192,7 +2211,6 @@ func (s *Server) handleAPILogs(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	page, _ := strconv.Atoi(q.Get("page"))
 	pageSize, _ := strconv.Atoi(q.Get("page_size"))
-	clientFilter := q.Get("client")
 	provFilter := q.Get("provider")
 	modelFilter := q.Get("model")
 	statusFilter := q.Get("status")
@@ -2207,7 +2225,7 @@ func (s *Server) handleAPILogs(w http.ResponseWriter, r *http.Request) {
 		keyword = q.Get("q")
 	}
 
-	result := s.metrics.QueryLogsWithFilters(page, pageSize, clientFilter, provFilter, modelFilter, statusFilter, statusCodeFilter, modalityFilter, timeRange, keyword)
+	result := s.metrics.QueryLogsWithFilters(page, pageSize, provFilter, modelFilter, statusFilter, statusCodeFilter, modalityFilter, timeRange, keyword)
 	_ = json.NewEncoder(w).Encode(result)
 }
 
@@ -2222,7 +2240,6 @@ func (s *Server) handleAPILogsAnalytics(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	q := r.URL.Query()
-	clientFilter := q.Get("client")
 	provFilter := q.Get("provider")
 	modelFilter := q.Get("model")
 	statusFilter := q.Get("status")
@@ -2237,30 +2254,7 @@ func (s *Server) handleAPILogsAnalytics(w http.ResponseWriter, r *http.Request) 
 		keyword = q.Get("q")
 	}
 
-	result := s.metrics.QueryLogsAnalytics(clientFilter, provFilter, modelFilter, statusFilter, statusCodeFilter, timeRange, keyword, modalityFilter)
-	_ = json.NewEncoder(w).Encode(result)
-}
-
-func (s *Server) handleAPILogsSync(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	if r.Method != http.MethodPost {
-		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-	if !isLocalRequest(r) {
-		writeJSONError(w, http.StatusForbidden, "dashboard and admin API are restricted to localhost")
-		return
-	}
-	if s.metrics == nil {
-		writeJSONError(w, http.StatusInternalServerError, "Metrics not initialized")
-		return
-	}
-
-	result, err := s.metrics.SyncLocalSessionLogs()
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
+	result := s.metrics.QueryLogsAnalytics(provFilter, modelFilter, statusFilter, statusCodeFilter, timeRange, keyword, modalityFilter)
 	_ = json.NewEncoder(w).Encode(result)
 }
 
@@ -2374,7 +2368,7 @@ func sameProviderEndpoint(reqType, reqBaseURL string, saved config.ProviderConfi
 func (s *Server) handleAPIConfig(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	if r.Method == http.MethodGet {
-		curCfg := s.GetConfig()
+		curCfg := s.ConfigSnapshot()
 		safeCfg := *curCfg
 		safeCfg.APIKey = maskSecretKey(curCfg.APIKey)
 		safeProviders := make([]config.ProviderConfig, len(curCfg.Providers))
@@ -2390,7 +2384,6 @@ func (s *Server) handleAPIConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		safeCfg.Providers = safeProviders
 		safeCfg.LaunchAtLogin = config.BoolPtr(curCfg.IsLaunchAtLoginEnabled())
-		safeCfg.TelemetryEnabled = config.BoolPtr(curCfg.IsTelemetryEnabled())
 		if s.metrics != nil && s.metrics.DBPath() != "" {
 			safeCfg.DBPath = s.metrics.DBPath()
 		}
@@ -2463,8 +2456,19 @@ func (s *Server) handleAPIConfig(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		for _, p := range newCfg.Providers {
+			if err := config.ValidateCustomHeaders(p.CustomHeaders); err != nil {
+				writeJSONError(w, http.StatusBadRequest, "Invalid custom headers for provider "+p.Name+": "+err.Error())
+				return
+			}
+			if err := config.ValidateCustomBody(p.CustomBody); err != nil {
+				writeJSONError(w, http.StatusBadRequest, "Invalid custom body for provider "+p.Name+": "+err.Error())
+				return
+			}
+		}
+
 		s.configWriteMu.Lock()
-		curCfg := s.GetConfig()
+		curCfg := s.MutableConfig()
 
 		if newCfg.Host == "" {
 			newCfg.Host = curCfg.Host
@@ -2506,9 +2510,6 @@ func (s *Server) handleAPIConfig(w http.ResponseWriter, r *http.Request) {
 		if newCfg.MinimizeToTray == nil {
 			newCfg.MinimizeToTray = config.BoolPtr(curCfg.IsMinimizeToTrayEnabled())
 		}
-		if newCfg.TelemetryEnabled == nil {
-			newCfg.TelemetryEnabled = config.BoolPtr(curCfg.IsTelemetryEnabled())
-		}
 		if _, hasFB := rawFields["fallback_model"]; !hasFB {
 			newCfg.FallbackModel = curCfg.FallbackModel
 		}
@@ -2549,11 +2550,49 @@ func (s *Server) handleAPIConfig(w http.ResponseWriter, r *http.Request) {
 					if newCfg.Providers[i].ModelStatus == nil && oldP.ModelStatus != nil {
 						newCfg.Providers[i].ModelStatus = oldP.ModelStatus
 					}
+					if newCfg.Providers[i].ModelPricing == nil && oldP.ModelPricing != nil {
+						pricing := make(map[string]config.ModelPrice, len(oldP.ModelPricing))
+						for k, v := range oldP.ModelPricing {
+							pricing[k] = v.Clone()
+						}
+						newCfg.Providers[i].ModelPricing = pricing
+					}
+					if newCfg.Providers[i].ModelContext == nil && oldP.ModelContext != nil {
+						contexts := make(map[string]int, len(oldP.ModelContext))
+						for k, v := range oldP.ModelContext {
+							contexts[k] = v
+						}
+						newCfg.Providers[i].ModelContext = contexts
+					}
+					if newCfg.Providers[i].ModelFree == nil && oldP.ModelFree != nil {
+						free := make(map[string]bool, len(oldP.ModelFree))
+						for k, v := range oldP.ModelFree {
+							free[k] = v
+						}
+						newCfg.Providers[i].ModelFree = free
+					}
+					if newCfg.Providers[i].Free == nil && oldP.Free != nil {
+						v := *oldP.Free
+						newCfg.Providers[i].Free = &v
+					}
+					if newCfg.Providers[i].CustomHeaders == nil && oldP.CustomHeaders != nil {
+						headers := make(map[string]string, len(oldP.CustomHeaders))
+						for k, v := range oldP.CustomHeaders {
+							headers[k] = v
+						}
+						newCfg.Providers[i].CustomHeaders = headers
+					}
+					if newCfg.Providers[i].CustomBody == nil && oldP.CustomBody != nil {
+						body := make(map[string]json.RawMessage, len(oldP.CustomBody))
+						for k, v := range oldP.CustomBody {
+							raw := make([]byte, len(v))
+							copy(raw, v)
+							body[k] = json.RawMessage(raw)
+						}
+						newCfg.Providers[i].CustomBody = body
+					}
 					if newCfg.Providers[i].Source == "" {
 						newCfg.Providers[i].Source = oldP.Source
-					}
-					if newCfg.Providers[i].CloudID == "" {
-						newCfg.Providers[i].CloudID = oldP.CloudID
 					}
 					if newCfg.Providers[i].QuotaSpec == nil && oldP.QuotaSpec != nil {
 						newCfg.Providers[i].QuotaSpec = oldP.QuotaSpec
@@ -2696,7 +2735,7 @@ func (s *Server) handleAPIAgentApply(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "Invalid JSON: "+err.Error())
 		return
 	}
-	cfg := s.GetConfig()
+	cfg := s.ConfigSnapshot()
 	if req.Model == "" {
 		req.Model = cfg.DefaultModel
 	}
@@ -2711,7 +2750,6 @@ func (s *Server) handleAPIAgentApply(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.trackAgentAction(req.Agent, "connect")
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{
 		"success": true,
 		"message": fmt.Sprintf("Configured %s to use local gateway (model: %s)", req.Agent, req.Model),
@@ -2777,7 +2815,6 @@ func (s *Server) handleAPIAgentConfigOnly(w http.ResponseWriter, r *http.Request
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		s.trackAgentAction(req.Agent, "direct_mode")
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{
 			"success": true,
 			"message": "Official direct credentials and config saved (no local proxy configured)",
@@ -2806,7 +2843,7 @@ func (s *Server) handleAPIAgentApplyProvider(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	cfg := s.GetConfig()
+	cfg := s.ConfigSnapshot()
 	var src *config.ProviderConfig
 	for i := range cfg.Providers {
 		if strings.EqualFold(cfg.Providers[i].Name, strings.TrimSpace(req.Provider)) {
@@ -2864,7 +2901,6 @@ func (s *Server) handleAPIAgentApplyProvider(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	s.trackAgentAction(req.Agent, "direct_mode")
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{
 		"success":         true,
 		"active_provider": src.Name,
@@ -2891,7 +2927,6 @@ func (s *Server) handleAPIAgentRestore(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.trackAgentAction(req.Agent, "restore")
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{
 		"success": true,
 		"message": fmt.Sprintf("Restored original local configuration for %s", req.Agent),
@@ -2911,7 +2946,7 @@ func (s *Server) handleAPIAgentTest(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "Invalid JSON: "+err.Error())
 		return
 	}
-	cfg := s.GetConfig()
+	cfg := s.ConfigSnapshot()
 	ok, msg, err := agent.TestAgentWithAuth(req.Agent, s.getGatewayURL(), cfg.APIKey)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
@@ -2986,7 +3021,7 @@ func pickProviderTestCandidates(prov *config.ProviderConfig, limit int) []string
 		if prov.ModelStatus != nil {
 			st, hasStatus = prov.ModelStatus[m]
 		}
-		if hasStatus && (st.Disabled || (!st.Available && (strings.TrimSpace(st.Error) == "" || strings.HasPrefix(strings.TrimSpace(st.Error), "cloud_deprecated:")))) {
+		if hasStatus && (st.Disabled || (!st.Available && strings.TrimSpace(st.Error) == "")) {
 			continue
 		}
 		isChat, _, _ := classifyModel(m)
@@ -3190,7 +3225,7 @@ func (s *Server) recordProviderModelProbe(providerName, modelName string, availa
 	nowUnix := time.Now().Unix()
 
 	s.configWriteMu.Lock()
-	nextCfg := s.GetConfig()
+	nextCfg := s.MutableConfig()
 	targetIdx := -1
 	availabilityChanged := false
 	wasDisabled := false
@@ -3287,7 +3322,7 @@ func (s *Server) disableProviderIfNoAvailableModels(providerName string) bool {
 		return false
 	}
 	s.configWriteMu.Lock()
-	nextCfg := s.GetConfig()
+	nextCfg := s.MutableConfig()
 	targetIdx := -1
 	for i := range nextCfg.Providers {
 		if strings.EqualFold(nextCfg.Providers[i].Name, providerName) {
@@ -3348,7 +3383,7 @@ func (s *Server) replaceProviderModels(providerName string, fetched []string, fe
 	}
 
 	s.configWriteMu.Lock()
-	nextCfg := s.GetConfig()
+	nextCfg := s.MutableConfig()
 	targetIdx := -1
 	addedCount := 0
 	for i := range nextCfg.Providers {
@@ -3395,6 +3430,15 @@ func (s *Server) replaceProviderModels(providerName string, fetched []string, fe
 			}
 			nextCfg.Providers[i].ModelStatus = kept
 		}
+		if nextCfg.Providers[i].ModelFree != nil {
+			kept := make(map[string]bool, len(nextCfg.Providers[i].ModelFree))
+			for m, v := range nextCfg.Providers[i].ModelFree {
+				if mergedSet[m] {
+					kept[m] = v
+				}
+			}
+			nextCfg.Providers[i].ModelFree = kept
+		}
 		if fetchedAt > 0 {
 			nextCfg.Providers[i].ModelsFetchedAt = fetchedAt
 		}
@@ -3424,6 +3468,42 @@ func (s *Server) replaceProviderModels(providerName string, fetched []string, fe
 		s.metrics.SyncProviderHealthFromModelStatus(updated)
 	}
 	return addedCount, &updated
+}
+
+// mergeProviderModelMetadata persists best-effort per-model pricing and
+// context window sizes for an existing provider (used when its upstream model
+// list is fetched).
+func (s *Server) mergeProviderModelMetadata(providerName string, pricing map[string]config.ModelPrice, contexts map[string]int) {
+	if s == nil || strings.TrimSpace(providerName) == "" || (len(pricing) == 0 && len(contexts) == 0) {
+		return
+	}
+	s.configWriteMu.Lock()
+	defer s.configWriteMu.Unlock()
+	nextCfg := s.MutableConfig()
+	targetIdx := -1
+	for i := range nextCfg.Providers {
+		if strings.EqualFold(nextCfg.Providers[i].Name, providerName) {
+			targetIdx = i
+			nextCfg.Providers[i].ModelPricing = config.MergeModelPricing(nextCfg.Providers[i].ModelPricing, pricing)
+			nextCfg.Providers[i].ModelContext = config.MergeModelContext(nextCfg.Providers[i].ModelContext, contexts)
+			break
+		}
+	}
+	if targetIdx < 0 {
+		return
+	}
+	if s.metrics != nil && s.metrics.DB() != nil {
+		if err := config.SaveSecretsAndProvidersToDB(s.metrics.DB(), nextCfg.DBPath, nextCfg, false); err != nil {
+			log.Printf("[Server] failed to persist model metadata for %s: %v", providerName, err)
+			return
+		}
+	}
+	s.mu.Lock()
+	s.cfg = nextCfg.Clone()
+	if s.router != nil {
+		s.router.UpdateConfig(s.cfg)
+	}
+	s.mu.Unlock()
 }
 
 func pickRefreshedChatCandidates(prov *config.ProviderConfig, fetched []string, tried map[string]bool, limit int) []string {
@@ -3467,7 +3547,7 @@ func (s *Server) handleAPIProviderTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	provName := req.Provider
-	cfg := s.GetConfig()
+	cfg := s.ConfigSnapshot()
 	var targetProv *config.ProviderConfig
 	for i := range cfg.Providers {
 		if cfg.Providers[i].Name == provName {
@@ -3493,12 +3573,12 @@ func (s *Server) handleAPIProviderTest(w http.ResponseWriter, r *http.Request) {
 		} else if isChat, _, _ := classifyModel(m); isChat {
 			// Match pickProviderTestCandidates: a previously failed chat probe
 			// (Available: false, Error != "") is still enabled for re-testing, whereas
-			// explicitly Disabled / cloud_deprecated / legacy empty-error entries are not.
+			// explicitly Disabled / legacy empty-error entries are not.
 			if st, ok := config.LookupModelStatus(targetProv.ModelStatus, m); ok {
 				if st.Disabled {
 					continue
 				}
-				if !st.Available && (strings.HasPrefix(strings.TrimSpace(st.Error), "cloud_deprecated:") || strings.TrimSpace(st.Error) == "") {
+				if !st.Available && strings.TrimSpace(st.Error) == "" {
 					continue
 				}
 			}
@@ -3603,7 +3683,10 @@ func (s *Server) handleAPIProviderTest(w http.ResponseWriter, r *http.Request) {
 		(strings.TrimSpace(targetProv.APIKey) != "" || config.IsLocalNoAuthEndpoint(targetProv.BaseURL))
 	var candidates []string
 	if len(targetProv.Models) == 0 && canAutoFetch {
-		fetched, _, fetchErr := s.fetchUpstreamModels(r.Context(), targetProv.Type, targetProv.BaseURL, targetProv.APIKey)
+		fetched, fetchedPricing, fetchedContext, _, fetchErr := s.fetchUpstreamModelsWithMetadata(r.Context(), targetProv.Type, targetProv.BaseURL, targetProv.APIKey)
+		if len(fetchedPricing) > 0 || len(fetchedContext) > 0 {
+			s.mergeProviderModelMetadata(provName, fetchedPricing, fetchedContext)
+		}
 		if fetchErr != "" {
 			errMsg = fetchErr
 		} else if len(fetched) > 0 {
@@ -3652,7 +3735,10 @@ func (s *Server) handleAPIProviderTest(w http.ResponseWriter, r *http.Request) {
 	// If every locally cached candidate returned 404/410, refresh the upstream
 	// model list once and probe up to 2 newly discovered chat models before failing.
 	if status != "healthy" && allNotFound && !modelsRefreshed && canAutoFetch && r.Context().Err() == nil {
-		fetched, _, fetchErr := s.fetchUpstreamModels(r.Context(), targetProv.Type, targetProv.BaseURL, targetProv.APIKey)
+		fetched, fetchedPricing, fetchedContext, _, fetchErr := s.fetchUpstreamModelsWithMetadata(r.Context(), targetProv.Type, targetProv.BaseURL, targetProv.APIKey)
+		if len(fetchedPricing) > 0 || len(fetchedContext) > 0 {
+			s.mergeProviderModelMetadata(provName, fetchedPricing, fetchedContext)
+		}
 		if fetchErr == "" && len(fetched) > 0 {
 			modelsRefreshed = true
 			added, updated := s.replaceProviderModels(provName, fetched, time.Now().Unix())
@@ -3679,10 +3765,10 @@ func (s *Server) handleAPIProviderTest(w http.ResponseWriter, r *http.Request) {
 
 	var syncedRunning []SyncedRunningAgent
 	if status == "healthy" {
-		syncedRunning = s.syncConfiguredAgentsWithPrev(prevCfg, s.GetConfig())
+		syncedRunning = s.syncConfiguredAgentsWithPrev(prevCfg, s.ConfigSnapshot())
 	} else {
 		latestProv := *targetProv
-		for _, p := range s.GetConfig().Providers {
+		for _, p := range s.ConfigSnapshot().Providers {
 			if strings.EqualFold(p.Name, provName) {
 				latestProv = p
 				break
@@ -3737,7 +3823,7 @@ func (s *Server) handleAPIProviderSecret(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	target := strings.TrimSpace(req.Provider)
-	cfg := s.GetConfig()
+	cfg := s.ConfigSnapshot()
 	if target == "__gateway__" {
 		_ = json.NewEncoder(w).Encode(map[string]string{
 			"api_key": cfg.APIKey,
@@ -3788,20 +3874,30 @@ func (s *Server) handleAPIModelTest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		ProjectID        *string `json:"project_id"`
-		Location         *string `json:"location"`
-		Provider         string  `json:"provider"`
-		Type             string  `json:"type"`
-		AuthType         string  `json:"auth_type"`
-		BaseURL          string  `json:"base_url"`
-		APIKey           string  `json:"api_key"`
-		CredentialsJSON  string  `json:"credentials_json"`
-		Model            string  `json:"model"`
-		Persist          bool    `json:"persist"`
-		DeferAutoDisable bool    `json:"defer_auto_disable"`
+		ProjectID        *string                    `json:"project_id"`
+		Location         *string                    `json:"location"`
+		Provider         string                     `json:"provider"`
+		Type             string                     `json:"type"`
+		AuthType         string                     `json:"auth_type"`
+		BaseURL          string                     `json:"base_url"`
+		APIKey           string                     `json:"api_key"`
+		CredentialsJSON  string                     `json:"credentials_json"`
+		Model            string                     `json:"model"`
+		Persist          bool                       `json:"persist"`
+		DeferAutoDisable bool                       `json:"defer_auto_disable"`
+		CustomHeaders    map[string]string          `json:"custom_headers"`
+		CustomBody       map[string]json.RawMessage `json:"custom_body"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "Invalid JSON: "+err.Error())
+		return
+	}
+	if err := config.ValidateCustomHeaders(req.CustomHeaders); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "Invalid custom headers: "+err.Error())
+		return
+	}
+	if err := config.ValidateCustomBody(req.CustomBody); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "Invalid custom body: "+err.Error())
 		return
 	}
 
@@ -3840,8 +3936,12 @@ func (s *Server) handleAPIModelTest(w http.ResponseWriter, r *http.Request) {
 	if req.Location != nil {
 		provCfg.Location = strings.TrimSpace(*req.Location)
 	}
+	// Explicit custom request fields from the caller (e.g. unsaved Add form
+	// values) always win; stored values are only used as a fallback below.
+	provCfg.CustomHeaders = req.CustomHeaders
+	provCfg.CustomBody = req.CustomBody
 
-	cfg := s.GetConfig()
+	cfg := s.ConfigSnapshot()
 	if req.Provider != "" {
 		for _, p := range cfg.Providers {
 			if strings.EqualFold(p.Name, req.Provider) {
@@ -3874,6 +3974,31 @@ func (s *Server) handleAPIModelTest(w http.ResponseWriter, r *http.Request) {
 				}
 				if req.Location == nil {
 					provCfg.Location = p.Location
+				}
+				// The probe must send the same provider metadata and custom
+				// request fields as real traffic, otherwise providers that
+				// require a custom header or body field (e.g. Kado's
+				// safety_identifier) fail only in the Test button. Custom
+				// headers/body can carry secrets, so they follow the same
+				// endpoint guard as stored credentials.
+				provCfg.Source = p.Source
+				provCfg.QuotaSpec = p.QuotaSpec
+				provCfg.ModelQuotas = p.ModelQuotas
+				provCfg.QuotaMode = p.QuotaMode
+				provCfg.ModelPricing = p.ModelPricing
+				provCfg.ModelContext = p.ModelContext
+				provCfg.ModelFree = p.ModelFree
+				provCfg.Free = p.Free
+				provCfg.APIKeyExpiresAt = p.APIKeyExpiresAt
+				provCfg.PaygAmount = p.PaygAmount
+				provCfg.MonthlyAmount = p.MonthlyAmount
+				if sameProviderEndpoint(req.Type, req.BaseURL, p) {
+					if req.CustomHeaders == nil {
+						provCfg.CustomHeaders = p.CustomHeaders
+					}
+					if req.CustomBody == nil {
+						provCfg.CustomBody = p.CustomBody
+					}
 				}
 				break
 			}
@@ -3969,10 +4094,16 @@ func (s *Server) handleAPIProviderModelsStatus(w http.ResponseWriter, r *http.Re
 	}
 
 	var req struct {
-		Provider        string                        `json:"provider"`
-		Models          []string                      `json:"models"`
-		ModelStatus     map[string]config.ModelHealth `json:"model_status"`
-		ModelsFetchedAt int64                         `json:"models_fetched_at,omitempty"`
+		Provider     string                        `json:"provider"`
+		Models       []string                      `json:"models"`
+		ModelStatus  map[string]config.ModelHealth `json:"model_status"`
+		ModelPricing map[string]config.ModelPrice  `json:"model_pricing,omitempty"`
+		ModelContext map[string]int                `json:"model_context,omitempty"`
+		ModelFree    map[string]bool               `json:"model_free,omitempty"`
+		// Free is the provider-level tri-state override. Raw JSON keeps
+		// absent (leave unchanged) distinct from null (clear to auto).
+		Free            json.RawMessage `json:"free,omitempty"`
+		ModelsFetchedAt int64           `json:"models_fetched_at,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "Invalid JSON: "+err.Error())
@@ -3980,7 +4111,7 @@ func (s *Server) handleAPIProviderModelsStatus(w http.ResponseWriter, r *http.Re
 	}
 
 	s.configWriteMu.Lock()
-	prevCfg := s.GetConfig()
+	prevCfg := s.ConfigSnapshot()
 	nextCfg := prevCfg.Clone()
 	targetIdx := -1
 	for i := range nextCfg.Providers {
@@ -3988,11 +4119,11 @@ func (s *Server) handleAPIProviderModelsStatus(w http.ResponseWriter, r *http.Re
 			targetIdx = i
 			if len(req.Models) > 0 {
 				nextCfg.Providers[i].Models = req.Models
+				allowed := make(map[string]bool, len(req.Models))
+				for _, m := range req.Models {
+					allowed[m] = true
+				}
 				if req.ModelStatus != nil {
-					allowed := make(map[string]bool, len(req.Models))
-					for _, m := range req.Models {
-						allowed[m] = true
-					}
 					replaced := make(map[string]config.ModelHealth, len(req.ModelStatus))
 					for m, st := range req.ModelStatus {
 						if allowed[m] {
@@ -4000,6 +4131,16 @@ func (s *Server) handleAPIProviderModelsStatus(w http.ResponseWriter, r *http.Re
 						}
 					}
 					nextCfg.Providers[i].ModelStatus = replaced
+				}
+				// Drop overrides for models the provider no longer lists.
+				if nextCfg.Providers[i].ModelFree != nil {
+					kept := make(map[string]bool, len(nextCfg.Providers[i].ModelFree))
+					for m, v := range nextCfg.Providers[i].ModelFree {
+						if allowed[m] {
+							kept[m] = v
+						}
+					}
+					nextCfg.Providers[i].ModelFree = kept
 				}
 			} else if req.ModelStatus != nil {
 				if nextCfg.Providers[i].ModelStatus == nil {
@@ -4011,6 +4152,42 @@ func (s *Server) handleAPIProviderModelsStatus(w http.ResponseWriter, r *http.Re
 			}
 			if req.ModelsFetchedAt > 0 {
 				nextCfg.Providers[i].ModelsFetchedAt = req.ModelsFetchedAt
+			}
+			if len(req.ModelPricing) > 0 {
+				nextCfg.Providers[i].ModelPricing = config.MergeModelPricing(nextCfg.Providers[i].ModelPricing, req.ModelPricing)
+			}
+			if len(req.ModelContext) > 0 {
+				nextCfg.Providers[i].ModelContext = config.MergeModelContext(nextCfg.Providers[i].ModelContext, req.ModelContext)
+			}
+			// A present model_free map replaces the provider's overrides (the UI
+			// sends the complete map), so removing an override also persists.
+			if req.ModelFree != nil {
+				allowed := make(map[string]bool, len(nextCfg.Providers[i].Models))
+				for _, m := range nextCfg.Providers[i].Models {
+					allowed[m] = true
+				}
+				cleaned := make(map[string]bool, len(req.ModelFree))
+				for m, v := range req.ModelFree {
+					if allowed[m] {
+						cleaned[m] = v
+					}
+				}
+				nextCfg.Providers[i].ModelFree = cleaned
+			}
+			// Provider-level tri-state: absent leaves it unchanged, null clears
+			// it back to auto, true/false sets an explicit tier.
+			if len(req.Free) > 0 {
+				if string(req.Free) == "null" {
+					nextCfg.Providers[i].Free = nil
+				} else {
+					var v bool
+					if err := json.Unmarshal(req.Free, &v); err != nil {
+						s.configWriteMu.Unlock()
+						writeJSONError(w, http.StatusBadRequest, "Invalid free value: "+err.Error())
+						return
+					}
+					nextCfg.Providers[i].Free = &v
+				}
 			}
 			break
 		}
@@ -4082,13 +4259,21 @@ func supportsStandardGatewayEndpoints(endpoints []string) bool {
 }
 
 func (s *Server) fetchUpstreamModels(parentCtx context.Context, provType, baseURL, apiKey string) ([]string, int, string) {
+	models, _, _, statusCode, errMsg := s.fetchUpstreamModelsWithMetadata(parentCtx, provType, baseURL, apiKey)
+	return models, statusCode, errMsg
+}
+
+// fetchUpstreamModelsWithMetadata additionally returns best-effort per-model
+// pricing and context window sizes parsed from the upstream model-list payload
+// (nil when unknown).
+func (s *Server) fetchUpstreamModelsWithMetadata(parentCtx context.Context, provType, baseURL, apiKey string) ([]string, map[string]config.ModelPrice, map[string]int, int, string) {
 	provType = strings.ToLower(strings.TrimSpace(provType))
 	baseURL = strings.TrimSpace(baseURL)
 	apiKey = strings.TrimSpace(apiKey)
 
 	if provType == "google_ai_studio" || provType == "ai_studio" {
 		if apiKey == "" {
-			return nil, http.StatusBadRequest, "API key is required to fetch AI Studio models"
+			return nil, nil, nil, http.StatusBadRequest, "API key is required to fetch AI Studio models"
 		}
 		studioBase := strings.TrimRight(baseURL, "/")
 		if studioBase == "" {
@@ -4108,7 +4293,7 @@ func (s *Server) fetchUpstreamModels(parentCtx context.Context, provType, baseUR
 		httpReq, err := http.NewRequestWithContext(ctx, "GET", targetURL, nil)
 		if err != nil {
 			redacted := trace.Redact(err, apiKey, escapedKey)
-			return nil, http.StatusInternalServerError, redacted.Error()
+			return nil, nil, nil, http.StatusInternalServerError, redacted.Error()
 		}
 		httpClient := s.client
 		if httpClient == nil {
@@ -4117,13 +4302,13 @@ func (s *Server) fetchUpstreamModels(parentCtx context.Context, provType, baseUR
 		resp, err := httpClient.Do(httpReq)
 		if err != nil {
 			redacted := trace.Redact(err, apiKey, escapedKey)
-			return nil, http.StatusBadGateway, "Failed to request Google AI Studio: " + redacted.Error()
+			return nil, nil, nil, http.StatusBadGateway, "Failed to request Google AI Studio: " + redacted.Error()
 		}
 		defer resp.Body.Close()
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 		if resp.StatusCode != http.StatusOK {
 			errMsg := trace.Redact(fmt.Errorf("Google AI Studio returned HTTP %d: %s", resp.StatusCode, string(body)), apiKey, escapedKey).Error()
-			return nil, http.StatusBadGateway, errMsg
+			return nil, nil, nil, http.StatusBadGateway, errMsg
 		}
 
 		var studioResp struct {
@@ -4133,7 +4318,7 @@ func (s *Server) fetchUpstreamModels(parentCtx context.Context, provType, baseUR
 			} `json:"models"`
 		}
 		if err := json.Unmarshal(body, &studioResp); err != nil {
-			return nil, http.StatusInternalServerError, "Failed to parse model list response: " + err.Error()
+			return nil, nil, nil, http.StatusInternalServerError, "Failed to parse model list response: " + err.Error()
 		}
 
 		var models []string
@@ -4154,7 +4339,7 @@ func (s *Server) fetchUpstreamModels(parentCtx context.Context, provType, baseUR
 				models = append(models, name)
 			}
 		}
-		return sortModelsSmart(models), http.StatusOK, ""
+		return sortModelsSmart(models), config.ExtractModelPricing(body), config.ExtractModelContext(body), http.StatusOK, ""
 	}
 
 	if provType == "anthropic" || provType == "anthropic_messages" || provType == "anthropic_compatible" {
@@ -4162,7 +4347,7 @@ func (s *Server) fetchUpstreamModels(parentCtx context.Context, provType, baseUR
 			baseURL = "https://api.anthropic.com"
 		}
 		if apiKey == "" && !config.IsLocalNoAuthEndpoint(baseURL) {
-			return nil, http.StatusBadRequest, "API key is required to fetch models"
+			return nil, nil, nil, http.StatusBadRequest, "API key is required to fetch models"
 		}
 		baseURL = strings.TrimRight(baseURL, "/")
 		baseURL = strings.TrimSuffix(baseURL, "/v1/messages")
@@ -4177,7 +4362,7 @@ func (s *Server) fetchUpstreamModels(parentCtx context.Context, provType, baseUR
 		defer cancel()
 		httpReq, err := http.NewRequestWithContext(ctx, "GET", targetURL, nil)
 		if err != nil {
-			return nil, http.StatusInternalServerError, trace.Redact(err, apiKey).Error()
+			return nil, nil, nil, http.StatusInternalServerError, trace.Redact(err, apiKey).Error()
 		}
 		if apiKey != "" {
 			httpReq.Header.Set("x-api-key", apiKey)
@@ -4190,18 +4375,18 @@ func (s *Server) fetchUpstreamModels(parentCtx context.Context, provType, baseUR
 		}
 		resp, doErr := httpClient.Do(httpReq)
 		if doErr != nil {
-			return nil, http.StatusBadGateway, "Failed to connect to Anthropic endpoint: " + trace.Redact(doErr, apiKey).Error()
+			return nil, nil, nil, http.StatusBadGateway, "Failed to connect to Anthropic endpoint: " + trace.Redact(doErr, apiKey).Error()
 		}
 		defer resp.Body.Close()
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-			return nil, http.StatusBadRequest, fmt.Sprintf("API key authentication failed (HTTP %d): %s", resp.StatusCode, string(body))
+			return nil, nil, nil, http.StatusBadRequest, fmt.Sprintf("API key authentication failed (HTTP %d): %s", resp.StatusCode, string(body))
 		}
 		if resp.StatusCode == http.StatusBadRequest {
-			return nil, http.StatusBadRequest, fmt.Sprintf("Anthropic endpoint rejected request (HTTP %d): %s", resp.StatusCode, string(body))
+			return nil, nil, nil, http.StatusBadRequest, fmt.Sprintf("Anthropic endpoint rejected request (HTTP %d): %s", resp.StatusCode, string(body))
 		}
 		if resp.StatusCode != http.StatusOK {
-			return nil, http.StatusBadGateway, fmt.Sprintf("Anthropic endpoint returned HTTP %d: %s", resp.StatusCode, string(body))
+			return nil, nil, nil, http.StatusBadGateway, fmt.Sprintf("Anthropic endpoint returned HTTP %d: %s", resp.StatusCode, string(body))
 		}
 		var parsed struct {
 			Data []struct {
@@ -4209,7 +4394,7 @@ func (s *Server) fetchUpstreamModels(parentCtx context.Context, provType, baseUR
 			} `json:"data"`
 		}
 		if err := json.Unmarshal(body, &parsed); err != nil {
-			return nil, http.StatusBadGateway, "Failed to parse Anthropic model list: " + err.Error()
+			return nil, nil, nil, http.StatusBadGateway, "Failed to parse Anthropic model list: " + err.Error()
 		}
 		seen := make(map[string]bool)
 		var models []string
@@ -4220,19 +4405,22 @@ func (s *Server) fetchUpstreamModels(parentCtx context.Context, provType, baseUR
 			}
 		}
 		if len(models) == 0 {
-			return nil, http.StatusBadGateway, "Upstream succeeded but returned no usable model IDs"
+			return nil, nil, nil, http.StatusBadGateway, "Upstream succeeded but returned no usable model IDs"
 		}
-		return models, http.StatusOK, ""
+		return models, config.ExtractModelPricing(body), config.ExtractModelContext(body), http.StatusOK, ""
 	}
 
 	if provType == "fal" || provType == "fal_ai" {
-		return s.fetchFalUpstreamModels(parentCtx, baseURL, apiKey, 100, 2, false)
+		m, c, e := s.fetchFalUpstreamModels(parentCtx, baseURL, apiKey, 100, 2, false)
+		return m, nil, nil, c, e
 	}
 	if provType == "kie" || provType == "kie_ai" {
-		return s.fetchKieUpstreamModels(parentCtx, baseURL, apiKey, false)
+		m, c, e := s.fetchKieUpstreamModels(parentCtx, baseURL, apiKey, false)
+		return m, nil, nil, c, e
 	}
 	if provType == "replicate" {
-		return s.fetchReplicateUpstreamModels(parentCtx, baseURL, apiKey, 3, false)
+		m, c, e := s.fetchReplicateUpstreamModels(parentCtx, baseURL, apiKey, 3, false)
+		return m, nil, nil, c, e
 	}
 
 	if baseURL == "" {
@@ -4253,12 +4441,13 @@ func (s *Server) fetchUpstreamModels(parentCtx context.Context, provType, baseUR
 
 	if cfSearchURL, isCF, cfErr := resolveCloudflareWorkersAIModelsURL(baseURL); isCF {
 		if cfErr != "" {
-			return nil, http.StatusBadRequest, cfErr
+			return nil, nil, nil, http.StatusBadRequest, cfErr
 		}
 		if apiKey == "" {
-			return nil, http.StatusBadRequest, "API key is required to fetch models"
+			return nil, nil, nil, http.StatusBadRequest, "API key is required to fetch models"
 		}
-		return s.fetchCloudflareWorkersAIModels(parentCtx, cfSearchURL, apiKey)
+		m, c, e := s.fetchCloudflareWorkersAIModels(parentCtx, cfSearchURL, apiKey)
+		return m, nil, nil, c, e
 	}
 
 	targetURL := baseURL + "/models"
@@ -4267,14 +4456,14 @@ func (s *Server) fetchUpstreamModels(parentCtx context.Context, provType, baseUR
 	}
 
 	if apiKey == "" && !config.IsLocalNoAuthEndpoint(baseURL) {
-		return nil, http.StatusBadRequest, "API key is required to fetch models"
+		return nil, nil, nil, http.StatusBadRequest, "API key is required to fetch models"
 	}
 
 	ctx, cancel := context.WithTimeout(parentCtx, 12*time.Second)
 	defer cancel()
 	httpReq, err := http.NewRequestWithContext(ctx, "GET", targetURL, nil)
 	if err != nil {
-		return nil, http.StatusInternalServerError, trace.Redact(err, apiKey).Error()
+		return nil, nil, nil, http.StatusInternalServerError, trace.Redact(err, apiKey).Error()
 	}
 	if apiKey != "" {
 		httpReq.Header.Set("Authorization", "Bearer "+apiKey)
@@ -4286,16 +4475,16 @@ func (s *Server) fetchUpstreamModels(parentCtx context.Context, provType, baseUR
 	}
 	resp, err := httpClient.Do(httpReq)
 	if err != nil {
-		return nil, http.StatusBadGateway, "Upstream request failed: " + trace.Redact(err, apiKey).Error()
+		return nil, nil, nil, http.StatusBadGateway, "Upstream request failed: " + trace.Redact(err, apiKey).Error()
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return nil, http.StatusBadRequest, fmt.Sprintf("API key authentication failed (HTTP %d): %s", resp.StatusCode, string(body))
+		return nil, nil, nil, http.StatusBadRequest, fmt.Sprintf("API key authentication failed (HTTP %d): %s", resp.StatusCode, string(body))
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, http.StatusBadGateway, fmt.Sprintf("Upstream returned HTTP %d: %s", resp.StatusCode, string(body))
+		return nil, nil, nil, http.StatusBadGateway, fmt.Sprintf("Upstream returned HTTP %d: %s", resp.StatusCode, string(body))
 	}
 
 	var parsed struct {
@@ -4315,7 +4504,7 @@ func (s *Server) fetchUpstreamModels(parentCtx context.Context, provType, baseUR
 	if err := json.Unmarshal(body, &parsed); err == nil && (len(parsed.Data) > 0 || len(parsed.Models) > 0) {
 		for _, item := range parsed.Data {
 			if item.ID != "" && supportsStandardGatewayEndpoints(item.SupportedEndpoints) {
-				modelIDs = append(modelIDs, item.ID)
+				modelIDs = append(modelIDs, strings.TrimPrefix(item.ID, "models/"))
 			}
 		}
 		for _, item := range parsed.Models {
@@ -4324,7 +4513,7 @@ func (s *Server) fetchUpstreamModels(parentCtx context.Context, provType, baseUR
 				id = item.Name
 			}
 			if id != "" && supportsStandardGatewayEndpoints(item.SupportedEndpoints) {
-				modelIDs = append(modelIDs, id)
+				modelIDs = append(modelIDs, strings.TrimPrefix(id, "models/"))
 			}
 		}
 	} else if err := json.Unmarshal(body, &stringList); err == nil && len(stringList) > 0 {
@@ -4341,10 +4530,10 @@ func (s *Server) fetchUpstreamModels(parentCtx context.Context, provType, baseUR
 	}
 
 	if len(finalModels) == 0 {
-		return nil, http.StatusBadGateway, "Upstream succeeded but returned no usable model IDs"
+		return nil, nil, nil, http.StatusBadGateway, "Upstream succeeded but returned no usable model IDs"
 	}
 
-	return finalModels, http.StatusOK, ""
+	return finalModels, config.ExtractModelPricing(body), config.ExtractModelContext(body), http.StatusOK, ""
 }
 
 func (s *Server) handleAPIFetchModels(w http.ResponseWriter, r *http.Request) {
@@ -4369,7 +4558,7 @@ func (s *Server) handleAPIFetchModels(w http.ResponseWriter, r *http.Request) {
 	baseURL := strings.TrimSpace(req.BaseURL)
 	apiKey := strings.TrimSpace(req.APIKey)
 
-	cfg := s.GetConfig()
+	cfg := s.ConfigSnapshot()
 	// Reuse the stored API key only when the provider endpoint has not changed.
 	if (apiKey == "" || isMaskedSecret(apiKey)) && req.Name != "" {
 		for _, p := range cfg.Providers {
@@ -4440,16 +4629,26 @@ func (s *Server) handleAPIFetchModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	models, statusCode, errMsg := s.fetchUpstreamModels(r.Context(), provType, baseURL, apiKey)
+	models, pricing, contextSizes, statusCode, errMsg := s.fetchUpstreamModelsWithMetadata(r.Context(), provType, baseURL, apiKey)
 	if errMsg != "" {
 		writeJSONError(w, statusCode, errMsg)
 		return
 	}
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+	if strings.TrimSpace(req.Name) != "" && (len(pricing) > 0 || len(contextSizes) > 0) {
+		s.mergeProviderModelMetadata(req.Name, pricing, contextSizes)
+	}
+	resp := map[string]interface{}{
 		"models":     models,
 		"count":      len(models),
 		"fetched_at": time.Now().Unix(),
-	})
+	}
+	if len(pricing) > 0 {
+		resp["model_pricing"] = pricing
+	}
+	if len(contextSizes) > 0 {
+		resp["model_context"] = contextSizes
+	}
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 func (s *Server) handleResponsesStream(w http.ResponseWriter, r *http.Request, codexReq model.CodexRequest) {
@@ -4773,7 +4972,7 @@ func (s *Server) handleResponsesStream(w http.ResponseWriter, r *http.Request, c
 	}
 
 	streamedToolCount := 0
-	res, err := s.executeLLMStreamWithTelemetry(r.Context(), telemetry.ProtocolOpenAIResponses, codexReq, func(chunk model.StreamChunk) error {
+	res, err := s.router.ExecuteStreamWithRouting(r.Context(), codexReq.Model, codexReq, func(chunk model.StreamChunk) error {
 		if chunk.ProviderUsed != "" || chunk.ExecutedModel != "" {
 			streamMu.Lock()
 			if chunk.ProviderUsed != "" {
@@ -5095,7 +5294,7 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request, codexR
 		return c
 	}
 
-	res, err := s.executeLLMStreamWithTelemetry(r.Context(), telemetry.ProtocolOpenAIChat, codexReq, func(chunk model.StreamChunk) error {
+	res, err := s.router.ExecuteStreamWithRouting(r.Context(), codexReq.Model, codexReq, func(chunk model.StreamChunk) error {
 		if chunk.ReasoningText != "" {
 			emittedReasoning = true
 			sendChunk(chunk.ProviderUsed, chunk.ExecutedModel, map[string]interface{}{"reasoning_content": chunk.ReasoningText}, nil)

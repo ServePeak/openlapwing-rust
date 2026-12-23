@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/open-free-llm-api/lapwing/internal/config"
+	"github.com/openlapwing/openlapwing/internal/config"
 )
 
 func TestHandleAPIModelScoresConfiguredAndQuery(t *testing.T) {

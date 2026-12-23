@@ -5,8 +5,8 @@ arch: amd64
 platform: linux
 version: ${VERSION}
 maintainer: OpenLapwing Contributors
-vendor: open-free-llm-api
-homepage: https://github.com/open-free-llm-api/openlapwing
+vendor: openlapwing
+homepage: https://github.com/openlapwing/openlapwing
 license: MIT
 description: |
   OpenLapwing — Local Multi-Protocol AI Gateway & Unified Manager for Coding Agents.

@@ -30,7 +30,7 @@ func TestEmbeddedBaselineAndMatching(t *testing.T) {
 	if helium.AASpeed == nil || *helium.AASpeed != 243 {
 		t.Fatalf("expected gemini-helium aa_speed=243, got %v", helium.AASpeed)
 	}
-	if helium.Tier != "S" || !helium.Free || helium.FreeLLMPath == "" {
+	if helium.Tier != "S" || !helium.Free {
 		t.Fatalf("unexpected gemini-helium metadata: %+v", helium)
 	}
 	hasAgentic := false
@@ -130,7 +130,6 @@ func TestRefreshETagPersistenceAndFallback(t *testing.T) {
 				Tier:           "S",
 				Categories:     []string{"coding", "reasoning"},
 				Free:           true,
-				FreeLLMPath:    "/models/test/flagship-9",
 			},
 		},
 		Aliases: map[string]string{

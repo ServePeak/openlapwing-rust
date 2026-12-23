@@ -7,12 +7,12 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/open-free-llm-api/lapwing/internal/adapter"
-	"github.com/open-free-llm-api/lapwing/internal/agent"
-	"github.com/open-free-llm-api/lapwing/internal/config"
-	"github.com/open-free-llm-api/lapwing/internal/mcp"
-	"github.com/open-free-llm-api/lapwing/internal/media"
-	"github.com/open-free-llm-api/lapwing/internal/model"
+	"github.com/openlapwing/openlapwing/internal/adapter"
+	"github.com/openlapwing/openlapwing/internal/agent"
+	"github.com/openlapwing/openlapwing/internal/config"
+	"github.com/openlapwing/openlapwing/internal/mcp"
+	"github.com/openlapwing/openlapwing/internal/media"
+	"github.com/openlapwing/openlapwing/internal/model"
 )
 
 type serverMCPBackend struct {
@@ -32,7 +32,7 @@ func (b serverMCPBackend) MediaStore() *media.Store {
 }
 
 func (b serverMCPBackend) ListModels(modality string) []mcp.ModelInfo {
-	cfg := b.s.GetConfig()
+	cfg := b.s.ConfigSnapshot()
 	if cfg == nil {
 		return nil
 	}
@@ -223,7 +223,7 @@ func (s *Server) localBaseURLForRequest(r *http.Request) string {
 func (s *Server) canonicalMCPEndpoint() string {
 	port := s.listenPort
 	if port == "" {
-		if cfg := s.GetConfig(); cfg != nil && cfg.Port != "" {
+		if cfg := s.ConfigSnapshot(); cfg != nil && cfg.Port != "" {
 			port = cfg.Port
 		} else {
 			port = config.DefaultPort
@@ -241,7 +241,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	if !isAdminAlias {
 		// Never expose billable MCP tools over LAN without an explicit gateway API key.
 		if !isLocalRequest(r) {
-			cfg := s.GetConfig()
+			cfg := s.ConfigSnapshot()
 			if cfg == nil || strings.TrimSpace(cfg.APIKey) == "" {
 				writeOpenAIError(w, http.StatusForbidden, "invalid_request_error", "mcp_lan_requires_api_key", "MCP endpoint requires a configured gateway API key for LAN access")
 				return
@@ -267,7 +267,7 @@ func (s *Server) handleAPIMCPAgentStatus(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	endpoint := s.canonicalMCPEndpoint()
-	cfg := s.GetConfig()
+	cfg := s.ConfigSnapshot()
 	hasAPIKey := cfg != nil && strings.TrimSpace(cfg.APIKey) != ""
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{
 		"endpoint":    endpoint,
@@ -293,7 +293,7 @@ func (s *Server) handleAPIMCPAgentApply(w http.ResponseWriter, r *http.Request) 
 	}
 	endpoint := s.canonicalMCPEndpoint()
 	apiKey := ""
-	if cfg := s.GetConfig(); cfg != nil {
+	if cfg := s.ConfigSnapshot(); cfg != nil {
 		apiKey = strings.TrimSpace(cfg.APIKey)
 	}
 	if err := agent.ApplyAgentMCP(req.AgentID, endpoint, apiKey); err != nil {

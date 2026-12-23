@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/open-free-llm-api/lapwing/internal/adapter"
-	"github.com/open-free-llm-api/lapwing/internal/config"
-	"github.com/open-free-llm-api/lapwing/internal/model"
+	"github.com/openlapwing/openlapwing/internal/adapter"
+	"github.com/openlapwing/openlapwing/internal/config"
+	"github.com/openlapwing/openlapwing/internal/model"
 )
 
 func TestExplicitSessionIDPinsSideQueryAndSubagent(t *testing.T) {

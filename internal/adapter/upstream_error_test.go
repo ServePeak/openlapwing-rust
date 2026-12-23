@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/open-free-llm-api/lapwing/internal/trace"
+	"github.com/openlapwing/openlapwing/internal/trace"
 )
 
 func TestParseRetryAfterHeader(t *testing.T) {

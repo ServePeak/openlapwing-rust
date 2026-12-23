@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/open-free-llm-api/lapwing/internal/model"
+	"github.com/openlapwing/openlapwing/internal/model"
 )
 
 const (
@@ -66,7 +66,6 @@ type BackupPayload struct {
 	LogRetentionDays *int              `json:"log_retention_days,omitempty"`
 	VerboseLogging   bool              `json:"verbose_logging"`
 	MinimizeToTray   *bool             `json:"minimize_to_tray,omitempty"`
-	TelemetryEnabled *bool             `json:"telemetry_enabled,omitempty"`
 	Providers        []ProviderConfig  `json:"providers"`
 	Routes           []RouteConfig     `json:"routes,omitempty"`
 	MCPServers       []model.MCPServer `json:"mcp_servers,omitempty"`
@@ -86,6 +85,60 @@ func cloneProvider(p ProviderConfig) ProviderConfig {
 		for k, v := range p.ModelStatus {
 			cp.ModelStatus[k] = v
 		}
+	}
+	if p.QuotaSpec != nil {
+		q := *p.QuotaSpec
+		cp.QuotaSpec = &q
+	}
+	if p.ModelQuotas != nil {
+		cp.ModelQuotas = make(map[string]QuotaSpec, len(p.ModelQuotas))
+		for k, v := range p.ModelQuotas {
+			cp.ModelQuotas[k] = v
+		}
+	}
+	if p.ModelPricing != nil {
+		cp.ModelPricing = make(map[string]ModelPrice, len(p.ModelPricing))
+		for k, v := range p.ModelPricing {
+			cp.ModelPricing[k] = v.Clone()
+		}
+	}
+	if p.ModelContext != nil {
+		cp.ModelContext = make(map[string]int, len(p.ModelContext))
+		for k, v := range p.ModelContext {
+			cp.ModelContext[k] = v
+		}
+	}
+	if p.ModelFree != nil {
+		cp.ModelFree = make(map[string]bool, len(p.ModelFree))
+		for k, v := range p.ModelFree {
+			cp.ModelFree[k] = v
+		}
+	}
+	if p.Free != nil {
+		v := *p.Free
+		cp.Free = &v
+	}
+	if p.CustomHeaders != nil {
+		cp.CustomHeaders = make(map[string]string, len(p.CustomHeaders))
+		for k, v := range p.CustomHeaders {
+			cp.CustomHeaders[k] = v
+		}
+	}
+	if p.CustomBody != nil {
+		cp.CustomBody = make(map[string]json.RawMessage, len(p.CustomBody))
+		for k, v := range p.CustomBody {
+			raw := make([]byte, len(v))
+			copy(raw, v)
+			cp.CustomBody[k] = json.RawMessage(raw)
+		}
+	}
+	if p.PaygAmount != nil {
+		v := *p.PaygAmount
+		cp.PaygAmount = &v
+	}
+	if p.MonthlyAmount != nil {
+		v := *p.MonthlyAmount
+		cp.MonthlyAmount = &v
 	}
 	return cp
 }
@@ -276,24 +329,6 @@ func ExportEncryptedBackupWithExtras(cfg *Config, mcpServers []model.MCPServer, 
 	}
 
 	cloned := cfg.Clone()
-	exportedProviders := make([]ProviderConfig, 0, len(cloned.Providers))
-	excludedCurated := make(map[string]bool)
-	for _, p := range cloned.Providers {
-		if p.EffectiveSource() == SourceFreeLLMCurated {
-			excludedCurated[p.Name] = true
-			continue
-		}
-		exportedProviders = append(exportedProviders, p)
-	}
-	var exportedActive []string
-	if cloned.ActiveProviders != nil {
-		exportedActive = make([]string, 0, len(cloned.ActiveProviders))
-		for _, name := range cloned.ActiveProviders {
-			if !excludedCurated[name] {
-				exportedActive = append(exportedActive, name)
-			}
-		}
-	}
 	payload := BackupPayload{
 		Host:             cloned.Host,
 		Port:             cloned.Port,
@@ -301,15 +336,14 @@ func ExportEncryptedBackupWithExtras(cfg *Config, mcpServers []model.MCPServer, 
 		APIKey:           cloned.APIKey,
 		DefaultModel:     cloned.DefaultModel,
 		FallbackModel:    cloned.FallbackModel,
-		ActiveProviders:  exportedActive,
+		ActiveProviders:  cloned.ActiveProviders,
 		AffinityPolicy:   cloned.AffinityPolicy,
 		AllowLAN:         cloned.AllowLAN,
 		AutoFallback:     cloned.AutoFallback,
 		LogRetentionDays: cloned.LogRetentionDays,
 		VerboseLogging:   cloned.VerboseLogging,
 		MinimizeToTray:   cloned.MinimizeToTray,
-		TelemetryEnabled: cloned.TelemetryEnabled,
-		Providers:        cloneProviders(exportedProviders),
+		Providers:        cloneProviders(cloned.Providers),
 		Routes:           NormalizeRoutes(cloned.Routes),
 		MCPServers:       cloneMCPServersForBackup(mcpServers, includeSecrets),
 		SetupCompleted:   cloned.SetupCompleted,
@@ -561,11 +595,10 @@ func MergeImportedConfig(current *Config, imported *BackupPayload, mode string, 
 		base = current.Clone()
 	} else {
 		base = &Config{
-			Host:             "127.0.0.1",
-			Port:             DefaultPort,
-			AutoFallback:     BoolPtr(true),
-			MinimizeToTray:   BoolPtr(true),
-			TelemetryEnabled: BoolPtr(true),
+			Host:           "127.0.0.1",
+			Port:           DefaultPort,
+			AutoFallback:   BoolPtr(true),
+			MinimizeToTray: BoolPtr(true),
 		}
 	}
 
@@ -595,6 +628,41 @@ func MergeImportedConfig(current *Config, imported *BackupPayload, mode string, 
 					merged.ModelStatus = make(map[string]ModelHealth, len(oldP.ModelStatus))
 					for mk, mv := range oldP.ModelStatus {
 						merged.ModelStatus[mk] = mv
+					}
+				}
+				// Keep local metadata the imported backup may not carry (older
+				// or redacted backups). Custom request fields can hold secrets,
+				// so they follow the same endpoint guard as credentials.
+				if merged.ModelFree == nil {
+					merged.ModelFree = oldP.ModelFree
+				}
+				if merged.Free == nil {
+					merged.Free = oldP.Free
+				}
+				if merged.ModelPricing == nil {
+					merged.ModelPricing = oldP.ModelPricing
+				}
+				if merged.ModelContext == nil {
+					merged.ModelContext = oldP.ModelContext
+				}
+				if strings.TrimSpace(merged.QuotaMode) == "" {
+					merged.QuotaMode = oldP.QuotaMode
+				}
+				if strings.TrimSpace(merged.APIKeyExpiresAt) == "" {
+					merged.APIKeyExpiresAt = oldP.APIKeyExpiresAt
+				}
+				if merged.PaygAmount == nil {
+					merged.PaygAmount = oldP.PaygAmount
+				}
+				if merged.MonthlyAmount == nil {
+					merged.MonthlyAmount = oldP.MonthlyAmount
+				}
+				if sameBackupProviderEndpoint(merged, oldP) {
+					if merged.CustomHeaders == nil {
+						merged.CustomHeaders = oldP.CustomHeaders
+					}
+					if merged.CustomBody == nil {
+						merged.CustomBody = oldP.CustomBody
 					}
 				}
 				base.Providers[idx] = merged
@@ -672,9 +740,6 @@ func MergeImportedConfig(current *Config, imported *BackupPayload, mode string, 
 		base.VerboseLogging = imported.VerboseLogging
 		if imported.MinimizeToTray != nil {
 			base.MinimizeToTray = BoolPtr(*imported.MinimizeToTray)
-		}
-		if imported.TelemetryEnabled != nil {
-			base.TelemetryEnabled = BoolPtr(*imported.TelemetryEnabled)
 		}
 		if strings.TrimSpace(imported.APIKey) != "" {
 			base.APIKey = imported.APIKey

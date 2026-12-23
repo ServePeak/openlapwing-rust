@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/open-free-llm-api/lapwing/internal/config"
-	"github.com/open-free-llm-api/lapwing/internal/model"
+	"github.com/openlapwing/openlapwing/internal/config"
+	"github.com/openlapwing/openlapwing/internal/model"
 )
 
 const maxBackupRequestBytes int64 = 8 << 20
@@ -86,7 +86,7 @@ func (s *Server) handleAPIBackupExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	curCfg := s.GetConfig()
+	curCfg := s.ConfigSnapshot()
 	if curCfg != nil && s.metrics != nil && !curCfg.SetupCompleted {
 		// Stamp the backup with the live setup state so a restored install
 		// is recognised as an existing user, not a new one.
@@ -198,7 +198,7 @@ func (s *Server) handleAPIBackupImport(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.configWriteMu.Lock()
-	curCfg := s.GetConfig()
+	curCfg := s.ConfigSnapshot()
 	newCfg, err := config.MergeImportedConfig(curCfg, payload, req.Mode, req.ApplyDeviceSettings)
 	if err != nil {
 		s.configWriteMu.Unlock()

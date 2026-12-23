@@ -38,7 +38,6 @@ type Config struct {
 	VerboseLogging   bool             `json:"verbose_logging" toml:"verbose_logging"`
 	LaunchAtLogin    *bool            `json:"launch_at_login,omitempty" toml:"launch_at_login,omitempty"`
 	MinimizeToTray   *bool            `json:"minimize_to_tray,omitempty" toml:"minimize_to_tray,omitempty"`
-	TelemetryEnabled *bool            `json:"telemetry_enabled,omitempty" toml:"telemetry_enabled,omitempty"`
 	SetupCompleted   bool             `json:"setup_completed" toml:"setup_completed"` // first-run setup finished; travels with backups so a restored install counts as an existing user
 	Providers        []ProviderConfig `json:"providers" toml:"providers"`
 	Routes           []RouteConfig    `json:"routes,omitempty" toml:"routes,omitempty"`
@@ -100,13 +99,6 @@ func (c *Config) IsMinimizeToTrayEnabled() bool {
 	return *c.MinimizeToTray
 }
 
-func (c *Config) IsTelemetryEnabled() bool {
-	if c == nil || c.TelemetryEnabled == nil {
-		return true
-	}
-	return *c.TelemetryEnabled
-}
-
 // Clone returns a deep copy of Config so concurrent routing reads and admin writes cannot race.
 func (c *Config) Clone() *Config {
 	if c == nil {
@@ -128,10 +120,6 @@ func (c *Config) Clone() *Config {
 	if c.MinimizeToTray != nil {
 		v := *c.MinimizeToTray
 		cp.MinimizeToTray = &v
-	}
-	if c.TelemetryEnabled != nil {
-		v := *c.TelemetryEnabled
-		cp.TelemetryEnabled = &v
 	}
 	if c.ActiveProviders != nil {
 		cp.ActiveProviders = make([]string, len(c.ActiveProviders))
@@ -161,6 +149,50 @@ func (c *Config) Clone() *Config {
 					pCopy.ModelQuotas[k] = v
 				}
 			}
+			if p.ModelPricing != nil {
+				pCopy.ModelPricing = make(map[string]ModelPrice, len(p.ModelPricing))
+				for k, v := range p.ModelPricing {
+					pCopy.ModelPricing[k] = v.Clone()
+				}
+			}
+			if p.ModelContext != nil {
+				pCopy.ModelContext = make(map[string]int, len(p.ModelContext))
+				for k, v := range p.ModelContext {
+					pCopy.ModelContext[k] = v
+				}
+			}
+			if p.ModelFree != nil {
+				pCopy.ModelFree = make(map[string]bool, len(p.ModelFree))
+				for k, v := range p.ModelFree {
+					pCopy.ModelFree[k] = v
+				}
+			}
+			if p.Free != nil {
+				v := *p.Free
+				pCopy.Free = &v
+			}
+			if p.CustomHeaders != nil {
+				pCopy.CustomHeaders = make(map[string]string, len(p.CustomHeaders))
+				for k, v := range p.CustomHeaders {
+					pCopy.CustomHeaders[k] = v
+				}
+			}
+			if p.CustomBody != nil {
+				pCopy.CustomBody = make(map[string]json.RawMessage, len(p.CustomBody))
+				for k, v := range p.CustomBody {
+					raw := make([]byte, len(v))
+					copy(raw, v)
+					pCopy.CustomBody[k] = json.RawMessage(raw)
+				}
+			}
+			if p.PaygAmount != nil {
+				v := *p.PaygAmount
+				pCopy.PaygAmount = &v
+			}
+			if p.MonthlyAmount != nil {
+				v := *p.MonthlyAmount
+				pCopy.MonthlyAmount = &v
+			}
 			cp.Providers[i] = pCopy
 		}
 	}
@@ -174,10 +206,8 @@ func (c *Config) Clone() *Config {
 }
 
 const (
-	SourceManual         = "manual"
-	SourceImported       = "imported"
-	SourceFreeLLMVault   = "freellm_vault"
-	SourceFreeLLMCurated = "freellm_curated"
+	SourceManual   = "manual"
+	SourceImported = "imported"
 )
 
 type QuotaSpec struct {
@@ -198,7 +228,6 @@ type ProviderConfig struct {
 	Label           string                 `json:"label,omitempty" toml:"label,omitempty"`
 	Type            string                 `json:"type" toml:"type"`
 	Source          string                 `json:"source,omitempty" toml:"source,omitempty"`
-	CloudID         string                 `json:"cloud_id,omitempty" toml:"cloud_id,omitempty"`
 	AuthType        string                 `json:"auth_type,omitempty" toml:"auth_type,omitempty"`
 	BaseURL         string                 `json:"base_url,omitempty" toml:"base_url,omitempty"`
 	ProjectID       string                 `json:"project_id,omitempty" toml:"project_id,omitempty"`
@@ -210,24 +239,86 @@ type ProviderConfig struct {
 	ModelsFetchedAt int64                  `json:"models_fetched_at,omitempty" toml:"models_fetched_at,omitempty"`
 	QuotaSpec       *QuotaSpec             `json:"quota_spec,omitempty" toml:"quota_spec,omitempty"`
 	ModelQuotas     map[string]QuotaSpec   `json:"model_quotas,omitempty" toml:"model_quotas,omitempty"`
+	// QuotaMode selects where RPM/RPD/TPM/TPD limits apply: "provider" (default)
+	// uses QuotaSpec for the whole provider; "model" uses ModelQuotas per model.
+	// Display/scoring only — never used to block requests.
+	QuotaMode string `json:"quota_mode,omitempty" toml:"quota_mode,omitempty"`
+	// ModelPricing holds best-effort per-token prices learned from provider
+	// model-list responses, keyed by model ID. Prices are per 1M tokens.
+	ModelPricing map[string]ModelPrice `json:"model_pricing,omitempty" toml:"model_pricing,omitempty"`
+	// ModelContext holds best-effort context window sizes (in tokens) learned
+	// from provider model-list responses, keyed by model ID.
+	ModelContext map[string]int `json:"model_context,omitempty" toml:"model_context,omitempty"`
+	// ModelFree is a tri-state per-model free override: true = free,
+	// false = not free, absent = fall back to the provider setting and then
+	// the name/price heuristic.
+	ModelFree map[string]bool `json:"model_free,omitempty" toml:"model_free,omitempty"`
+	// Free is a tri-state provider-level free override: true = free,
+	// false = paid, nil = auto (per-model override or name/price heuristic).
+	Free *bool `json:"free,omitempty" toml:"free,omitempty"`
+	// CustomHeaders are extra outbound HTTP headers applied after the
+	// adapter's default headers. CustomBody fields are merged into the JSON
+	// request body last (custom values win).
+	CustomHeaders map[string]string          `json:"custom_headers,omitempty" toml:"custom_headers,omitempty"`
+	CustomBody    map[string]json.RawMessage `json:"custom_body,omitempty" toml:"custom_body,omitempty"`
+	// APIKeyExpiresAt is an optional user-recorded API key expiry date
+	// ("YYYY-MM-DD"). Notice only: it never disables the provider or blocks
+	// requests. It is not a secret, so config.toml/SQLite storage is fine.
+	APIKeyExpiresAt string `json:"api_key_expires_at,omitempty" toml:"api_key_expires_at,omitempty"`
+	// PaygAmount / MonthlyAmount are optional user-recorded USD amounts for
+	// display only (no routing or enforcement impact).
+	PaygAmount    *float64 `json:"payg_amount,omitempty" toml:"payg_amount,omitempty"`
+	MonthlyAmount *float64 `json:"monthly_amount,omitempty" toml:"monthly_amount,omitempty"`
 }
+
+// EffectiveModelFree resolves the tri-state free override for one model.
+// Precedence: an explicit per-model entry wins over the provider-level
+// setting. known is false when neither is set, so callers fall back to the
+// name/price heuristic.
+func (p ProviderConfig) EffectiveModelFree(model string) (free bool, known bool) {
+	if p.ModelFree != nil {
+		if v, ok := p.ModelFree[model]; ok {
+			return v, true
+		}
+	}
+	if p.Free != nil {
+		return *p.Free, true
+	}
+	return false, false
+}
+
+// EffectiveQuotaMode returns the normalized quota mode ("provider" unless
+// explicitly "model").
+func (p ProviderConfig) EffectiveQuotaMode() string {
+	if strings.EqualFold(strings.TrimSpace(p.QuotaMode), "model") {
+		return "model"
+	}
+	return "provider"
+}
+
+// APIKeyExpiryDate parses APIKeyExpiresAt in strict "YYYY-MM-DD" form.
+func (p ProviderConfig) APIKeyExpiryDate() (time.Time, bool) {
+	raw := strings.TrimSpace(p.APIKeyExpiresAt)
+	if raw == "" {
+		return time.Time{}, false
+	}
+	t, err := time.Parse("2006-01-02", raw)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t, true
+}
+
+// floatPtr is a small helper for building optional pointer fields in tests/code.
+func floatPtr(v float64) *float64 { return &v }
 
 func (p ProviderConfig) EffectiveSource() string {
 	switch strings.ToLower(strings.TrimSpace(p.Source)) {
 	case SourceImported:
 		return SourceImported
-	case SourceFreeLLMVault:
-		return SourceFreeLLMVault
-	case SourceFreeLLMCurated:
-		return SourceFreeLLMCurated
 	default:
 		return SourceManual
 	}
-}
-
-func (p ProviderConfig) IsCloudManaged() bool {
-	s := p.EffectiveSource()
-	return s == SourceFreeLLMVault || s == SourceFreeLLMCurated
 }
 
 func (p ProviderConfig) EffectiveAuthType() string {
@@ -268,10 +359,10 @@ func IsLocalNoAuthEndpoint(rawURL string) bool {
 }
 
 // HasRequiredCredentials reports whether the provider has the credentials
-// needed to be enabled and serve requests. Providers without required
-// credentials (such as seeded placeholders or keyless curated imports)
-// must never be active. Local loopback endpoints on non-GCP/non-AI-Studio
-// providers are allowed without an API key.
+// needed to be enabled and serve requests. API keys are optional for every
+// provider type (keyless local or custom endpoints may legitimately accept
+// unauthenticated requests); GCP Vertex AI still requires an API key or
+// service-account JSON because its adapter cannot authenticate without one.
 func (p ProviderConfig) HasRequiredCredentials() bool {
 	typ := strings.ToLower(strings.TrimSpace(p.Type))
 	name := strings.ToLower(strings.TrimSpace(p.Name))
@@ -282,13 +373,7 @@ func (p ProviderConfig) HasRequiredCredentials() bool {
 		}
 		return strings.TrimSpace(p.APIKey) != ""
 	}
-	if strings.TrimSpace(p.APIKey) != "" || strings.TrimSpace(p.CredentialsJSON) != "" {
-		return true
-	}
-	if typ == "google_ai_studio" || typ == "ai_studio" {
-		return false
-	}
-	return IsLocalNoAuthEndpoint(p.BaseURL)
+	return true
 }
 
 // IsProviderNameActive reports whether providerName is enabled in ActiveProviders
@@ -590,19 +675,11 @@ func (h ModelHealth) IsServingDisabled() bool {
 
 // IsServingDisabledForModel reports whether this model should be treated as disabled
 // for serving. Supported multimodal models cannot be verified with chat probes, so
-// only explicit disables (Disabled=true) or cloud deprecations disable them; stale
-// pre-multimodal skip records (!Available with empty error) and historical chat-probe
-// errors do not block multimodal serving.
+// stale pre-multimodal skip records (!Available with empty error) and historical
+// chat-probe errors do not block multimodal serving; only explicit disables do.
 func (h ModelHealth) IsServingDisabledForModel(modelName string) bool {
 	if IsSupportedMultimodalModelName(modelName) {
-		if h.Disabled {
-			return true
-		}
-		trimmedErr := strings.TrimSpace(h.Error)
-		if !h.Available && strings.HasPrefix(trimmedErr, "cloud_deprecated:") {
-			return true
-		}
-		return false
+		return h.Disabled
 	}
 	return h.IsServingDisabled()
 }
@@ -804,14 +881,13 @@ func LoadConfig(path string) (*Config, error) {
 		DefaultModel: getEnv("DEFAULT_MODEL", "auto"),
 		// No provider is enabled by default; fresh installs start clean without
 		// credential-less placeholder providers unless explicitly supplied via env.
-		ActiveProviders:  []string{},
-		AffinityPolicy:   "sticky",
-		AllowLAN:         os.Getenv("ALLOW_LAN") == "true",
-		AutoFallback:     BoolPtr(true),
-		LaunchAtLogin:    BoolPtr(true),
-		MinimizeToTray:   BoolPtr(true),
-		TelemetryEnabled: BoolPtr(true),
-		Providers:        defaultProviders,
+		ActiveProviders: []string{},
+		AffinityPolicy:  "sticky",
+		AllowLAN:        os.Getenv("ALLOW_LAN") == "true",
+		AutoFallback:    BoolPtr(true),
+		LaunchAtLogin:   BoolPtr(true),
+		MinimizeToTray:  BoolPtr(true),
+		Providers:       defaultProviders,
 	}
 
 	if path == "" {
@@ -914,9 +990,6 @@ func mergeConfig(dst *Config, src Config, rawMaps ...map[string]interface{}) {
 	}
 	if src.MinimizeToTray != nil {
 		dst.MinimizeToTray = BoolPtr(*src.MinimizeToTray)
-	}
-	if src.TelemetryEnabled != nil {
-		dst.TelemetryEnabled = BoolPtr(*src.TelemetryEnabled)
 	}
 	if hasRawKey(raw, "providers") || len(src.Providers) > 0 {
 		dst.Providers = src.Providers
@@ -1186,7 +1259,7 @@ func DetectSystemLanguage() string {
 	return "en"
 }
 
-const macLaunchAgentLabel = "net.freellm.lapwing"
+const macLaunchAgentLabel = "net.openlapwing.lapwing"
 
 func buildDarwinLaunchAgentPlist(exe string) (string, error) {
 	var escExe bytes.Buffer

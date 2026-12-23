@@ -371,7 +371,7 @@ func TestLaunchAtLoginEscapingAndLabelAlignment(t *testing.T) {
 		t.Fatal(err)
 	}
 	plistStr := string(plistBytes)
-	if !strings.Contains(plistStr, "<string>net.freellm.lapwing</string>") {
+	if !strings.Contains(plistStr, "<string>net.openlapwing.lapwing</string>") {
 		t.Fatalf("plist Label not aligned with CFBundleIdentifier:\n%s", plistStr)
 	}
 	if !strings.Contains(plistStr, "Lapwing &amp; &lt;Gateway&gt;.app") {
@@ -488,77 +488,41 @@ func TestLaunchAtLoginSkipsRewriteWhenUnchangedAndUpdatesOnMove(t *testing.T) {
 	}
 }
 
-func TestTelemetryEnabledDefaultsCloneSaveLoadAndBackup(t *testing.T) {
-	var nilCfg *Config
-	if !nilCfg.IsTelemetryEnabled() {
-		t.Fatal("nil Config.IsTelemetryEnabled() must default to true")
-	}
-	emptyCfg := &Config{}
-	if !emptyCfg.IsTelemetryEnabled() {
-		t.Fatal("nil TelemetryEnabled field must default to true")
-	}
-
-	orig := &Config{
-		Host:             "127.0.0.1",
-		Port:             "8399",
-		DefaultModel:     "auto",
-		TelemetryEnabled: BoolPtr(false),
-	}
-	if orig.IsTelemetryEnabled() {
-		t.Fatal("expected IsTelemetryEnabled() == false when explicitly disabled")
-	}
-	cloned := orig.Clone()
-	if cloned.IsTelemetryEnabled() {
-		t.Fatal("Clone() dropped TelemetryEnabled=false")
-	}
-	*cloned.TelemetryEnabled = true
-	if orig.IsTelemetryEnabled() {
-		t.Fatal("Clone() aliased TelemetryEnabled pointer with original config")
-	}
-
+// TestLegacyTelemetryEnabledKeyIgnoredOnLoad verifies that a config.toml
+// written by an older build containing a telemetry_enabled key still loads
+// without error (the key is ignored) and is dropped on the next save.
+func TestLegacyTelemetryEnabledKeyIgnoredOnLoad(t *testing.T) {
 	tmpDir := t.TempDir()
 	t.Setenv("GATEWAY_HOME", tmpDir)
 	t.Setenv("GATEWAY_DATA_DIR", tmpDir)
 	cfgPath := filepath.Join(tmpDir, "config.toml")
-	t.Setenv("GATEWAY_CONFIG", cfgPath)
-
-	// Missing file defaults TelemetryEnabled to true.
-	defaultLoaded, err := LoadConfig(cfgPath)
+	legacy := "host = \"127.0.0.1\"\nport = \"8399\"\ndefault_model = \"auto\"\ntelemetry_enabled = false\n"
+	if err := os.WriteFile(cfgPath, []byte(legacy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadConfig(cfgPath)
 	if err != nil {
-		t.Fatalf("LoadConfig default failed: %v", err)
+		t.Fatalf("LoadConfig with legacy telemetry_enabled key failed: %v", err)
 	}
-	if !defaultLoaded.IsTelemetryEnabled() {
-		t.Fatal("expected LoadConfig default TelemetryEnabled to be true")
+	if err := SaveConfig(cfgPath, loaded); err != nil {
+		t.Fatalf("SaveConfig failed: %v", err)
 	}
-
-	// Save false and reload -> must persist as false.
-	defaultLoaded.TelemetryEnabled = BoolPtr(false)
-	if err := SaveConfig(cfgPath, defaultLoaded); err != nil {
-		t.Fatalf("SaveConfig(false) failed: %v", err)
-	}
-	reloadedFalse, err := LoadConfig(cfgPath)
+	raw, err := os.ReadFile(cfgPath)
 	if err != nil {
-		t.Fatalf("LoadConfig after false save failed: %v", err)
+		t.Fatal(err)
 	}
-	if reloadedFalse.IsTelemetryEnabled() {
-		t.Fatal("expected reloaded TelemetryEnabled to be false")
+	if strings.Contains(string(raw), "telemetry_enabled") {
+		t.Fatalf("expected legacy telemetry_enabled key to be dropped on save, got:\n%s", raw)
 	}
 
-	// Backup round-trip in replace mode preserves TelemetryEnabled=false.
-	rawBackup, _, err := ExportEncryptedBackup(reloadedFalse, "", false)
-	if err != nil {
-		t.Fatalf("ExportEncryptedBackup failed: %v", err)
+	// An old backup payload carrying telemetry_enabled must still decode
+	// (encoding/json ignores unknown fields) and merge without error.
+	var payload BackupPayload
+	if err := json.Unmarshal([]byte(`{"host":"127.0.0.1","port":"8399","default_model":"auto","active_providers":[],"providers":[],"telemetry_enabled":false}`), &payload); err != nil {
+		t.Fatalf("decode legacy backup payload: %v", err)
 	}
-	_, payload, err := ParseAndDecryptBackup(rawBackup, "")
-	if err != nil {
-		t.Fatalf("ParseAndDecryptBackup failed: %v", err)
-	}
-	merged, err := MergeImportedConfig(&Config{TelemetryEnabled: BoolPtr(true)}, payload, "replace", false)
-	if err != nil {
-		t.Fatalf("MergeImportedConfig failed: %v", err)
-	}
-	if merged.IsTelemetryEnabled() {
-		t.Fatal("expected backup replace to preserve TelemetryEnabled=false")
+	if _, err := MergeImportedConfig(&Config{}, &payload, "replace", false); err != nil {
+		t.Fatalf("MergeImportedConfig with legacy payload failed: %v", err)
 	}
 }
 
@@ -573,11 +537,11 @@ func TestProviderHasRequiredCredentialsAndSanitizeActiveProviders(t *testing.T) 
 		{"gcp with api_key but credentials_json mode", ProviderConfig{Name: "gcp", Type: "gcp_vertex_ai", AuthType: "credentials_json", APIKey: "sk-1"}, false},
 		{"gcp with credentials_json", ProviderConfig{Name: "gcp", Type: "gcp_vertex_ai", AuthType: "credentials_json", CredentialsJSON: `{"type":"service_account"}`}, true},
 		{"gcp with api_key", ProviderConfig{Name: "gcp", Type: "gcp_vertex_ai", AuthType: "api_key", APIKey: "AIza-test"}, true},
-		{"empty aistudio", ProviderConfig{Name: "aistudio", Type: "google_ai_studio"}, false},
-		{"empty aistudio with localhost url still rejected", ProviderConfig{Name: "aistudio", Type: "google_ai_studio", BaseURL: "http://127.0.0.1:11434"}, false},
+		{"empty aistudio", ProviderConfig{Name: "aistudio", Type: "google_ai_studio"}, true},
+		{"empty aistudio with localhost url", ProviderConfig{Name: "aistudio", Type: "google_ai_studio", BaseURL: "http://127.0.0.1:11434"}, true},
 		{"keyed aistudio", ProviderConfig{Name: "aistudio", Type: "google_ai_studio", APIKey: "AIza-test"}, true},
-		{"keyless remote openai", ProviderConfig{Name: "nim", Type: "openai_chat", Source: SourceFreeLLMCurated, BaseURL: "https://integrate.api.nvidia.com/v1"}, false},
-		{"keyed remote openai", ProviderConfig{Name: "nim", Type: "openai_chat", Source: SourceFreeLLMCurated, BaseURL: "https://integrate.api.nvidia.com/v1", APIKey: "nvapi-123"}, true},
+		{"keyless remote openai", ProviderConfig{Name: "nim", Type: "openai_chat", Source: SourceManual, BaseURL: "https://integrate.api.nvidia.com/v1"}, true},
+		{"keyed remote openai", ProviderConfig{Name: "nim", Type: "openai_chat", Source: SourceManual, BaseURL: "https://integrate.api.nvidia.com/v1", APIKey: "nvapi-123"}, true},
 		{"local ollama 127.0.0.1 no auth", ProviderConfig{Name: "ollama", Type: "openai_chat", BaseURL: "http://127.0.0.1:11434/v1"}, true},
 		{"local lmstudio localhost no auth", ProviderConfig{Name: "lmstudio", Type: "openai_chat", BaseURL: "http://localhost:1234/v1"}, true},
 		{"local ipv6 loopback no auth", ProviderConfig{Name: "vllm", Type: "openai_chat", BaseURL: "http://[::1]:8000/v1"}, true},
@@ -591,22 +555,22 @@ func TestProviderHasRequiredCredentialsAndSanitizeActiveProviders(t *testing.T) 
 		})
 	}
 
-	// Explicit ActiveProviders strips keyless entries while preserving keyed and local loopback providers.
+	// Explicit ActiveProviders strips only providers that still require credentials (GCP Vertex).
 	cfg := &Config{
 		ActiveProviders: []string{"gcp", "aistudio", "nim-empty", "nim-keyed", "ollama"},
 		Providers: []ProviderConfig{
 			{Name: "gcp", Type: "gcp_vertex_ai"},
 			{Name: "aistudio", Type: "google_ai_studio"},
-			{Name: "nim-empty", Type: "openai_chat", Source: SourceFreeLLMCurated, BaseURL: "https://integrate.api.nvidia.com/v1"},
-			{Name: "nim-keyed", Type: "openai_chat", Source: SourceFreeLLMCurated, BaseURL: "https://integrate.api.nvidia.com/v1", APIKey: "nvapi-ok"},
+			{Name: "nim-empty", Type: "openai_chat", Source: SourceManual, BaseURL: "https://integrate.api.nvidia.com/v1"},
+			{Name: "nim-keyed", Type: "openai_chat", Source: SourceManual, BaseURL: "https://integrate.api.nvidia.com/v1", APIKey: "nvapi-ok"},
 			{Name: "ollama", Type: "openai_chat", BaseURL: "http://127.0.0.1:11434/v1"},
 		},
 	}
 	if !cfg.SanitizeActiveProviders() {
 		t.Fatal("expected SanitizeActiveProviders to report changed=true")
 	}
-	if got := strings.Join(cfg.ActiveProviders, ","); got != "nim-keyed,ollama" {
-		t.Fatalf("expected ActiveProviders=[nim-keyed ollama], got %v", cfg.ActiveProviders)
+	if got := strings.Join(cfg.ActiveProviders, ","); got != "aistudio,nim-empty,nim-keyed,ollama" {
+		t.Fatalf("expected keyless non-Vertex providers preserved, got %v", cfg.ActiveProviders)
 	}
 	if cfg.SanitizeActiveProviders() {
 		t.Fatal("second SanitizeActiveProviders should be idempotent (changed=false)")
@@ -689,8 +653,8 @@ func TestDeactivateProviderHandlesExplicitAndNilActiveProviders(t *testing.T) {
 	if !cfgNil.DeactivateProvider("p1") {
 		t.Fatal("expected DeactivateProvider on nil ActiveProviders to materialize and remove p1")
 	}
-	if cfgNil.ActiveProviders == nil || strings.Join(cfgNil.ActiveProviders, ",") != "p2" {
-		t.Fatalf("expected materialized ActiveProviders=[p2], got %#v", cfgNil.ActiveProviders)
+	if cfgNil.ActiveProviders == nil || strings.Join(cfgNil.ActiveProviders, ",") != "p2,no-key" {
+		t.Fatalf("expected materialized ActiveProviders=[p2 no-key], got %#v", cfgNil.ActiveProviders)
 	}
 }
 
@@ -727,7 +691,7 @@ func TestSystemProxyParsersAndAutoProxyPrecedence(t *testing.T) {
 	if got := macCfg.proxyForRequest(reqLinkLocal); got != nil {
 		t.Fatalf("expected CIDR 169.254/16 bypass, got %v", got)
 	}
-	reqExt, _ := http.NewRequest("GET", "https://telemetry.freellm.net/v1/events", nil)
+	reqExt, _ := http.NewRequest("GET", "https://events.example.com/v1/events", nil)
 	if got := macCfg.proxyForRequest(reqExt); got == nil || got.String() != "http://127.0.0.1:7890" {
 		t.Fatalf("expected external HTTPS request to use macOS proxy, got %v", got)
 	}
@@ -784,9 +748,9 @@ func TestSystemProxyParsersAndAutoProxyPrecedence(t *testing.T) {
 	}
 
 	// NO_PROXY must bypass both env proxy and OS system proxy (including bare domain suffix & IPv6 CIDR).
-	t.Setenv("NO_PROXY", "freellm.net,fe80::/10")
+	t.Setenv("NO_PROXY", "example.com,fe80::/10")
 	if got, err := AutoProxyFunc(reqExt); err != nil || got != nil {
-		t.Fatalf("expected NO_PROXY=freellm.net to bypass both env and OS system proxy, got %v err=%v", got, err)
+		t.Fatalf("expected NO_PROXY=example.com to bypass both env and OS system proxy, got %v err=%v", got, err)
 	}
 	reqIPv6LL, _ := http.NewRequest("GET", "http://[fe80::1]/status", nil)
 	if got, err := AutoProxyFunc(reqIPv6LL); err != nil || got != nil {
@@ -866,7 +830,7 @@ func TestMigrateSeedDefaultModel(t *testing.T) {
 		want string
 	}{
 		{"seed no providers", &Config{DefaultModel: seed}, "auto"},
-		{"seed keyless gemini", &Config{DefaultModel: seed, ActiveProviders: []string{"aistudio"}, Providers: []ProviderConfig{geminiKeyless}}, "auto"},
+		{"seed keyless gemini stays seed", &Config{DefaultModel: seed, ActiveProviders: []string{"aistudio"}, Providers: []ProviderConfig{geminiKeyless}}, seed},
 		{"seed other provider verified", &Config{DefaultModel: seed, ActiveProviders: []string{"groq"}, Providers: []ProviderConfig{otherVerified}}, "auto"},
 		{"seed other provider untested stays seed", &Config{DefaultModel: seed, ActiveProviders: []string{"groq"}, Providers: []ProviderConfig{otherUntested}}, seed},
 		{"seed other provider only non-chat verified stays seed", &Config{DefaultModel: seed, ActiveProviders: []string{"groq"}, Providers: []ProviderConfig{otherOnlyNonChatVerified}}, seed},

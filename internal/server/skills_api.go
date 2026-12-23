@@ -9,12 +9,12 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/open-free-llm-api/lapwing/internal/agent"
+	"github.com/openlapwing/openlapwing/internal/agent"
 )
 
 func (s *Server) canonicalGatewayBaseURL() (string, bool) {
 	base := strings.TrimSuffix(s.canonicalMCPEndpoint(), "/mcp")
-	cfg := s.GetConfig()
+	cfg := s.ConfigSnapshot()
 	hasAPIKey := cfg != nil && strings.TrimSpace(cfg.APIKey) != ""
 	return base, hasAPIKey
 }

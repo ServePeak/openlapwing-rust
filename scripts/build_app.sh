@@ -58,7 +58,7 @@ cat << EOF > "$APP_DIR/Contents/Info.plist"
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
-    <string>net.freellm.lapwing</string>
+    <string>net.openlapwing.lapwing</string>
     <key>CFBundleName</key>
     <string>OpenLapwing</string>
     <key>CFBundleDisplayName</key>
@@ -73,17 +73,6 @@ cat << EOF > "$APP_DIR/Contents/Info.plist"
     <string>11.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
-    <key>CFBundleURLTypes</key>
-    <array>
-        <dict>
-            <key>CFBundleURLName</key>
-            <string>net.freellm.lapwing</string>
-            <key>CFBundleURLSchemes</key>
-            <array>
-                <string>lapwing</string>
-            </array>
-        </dict>
-    </array>
 </dict>
 </plist>
 EOF

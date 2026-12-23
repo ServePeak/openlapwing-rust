@@ -14,8 +14,11 @@ const (
 
 type RouteTarget struct {
 	Provider string `json:"provider,omitempty" toml:"provider,omitempty"`
-	Model    string `json:"model" toml:"model"`
-	Enabled  *bool  `json:"enabled,omitempty" toml:"enabled,omitempty"`
+	Model    string `json:"model,omitempty" toml:"model,omitempty"`
+	// Route, when set, references another route by ID instead of a concrete
+	// provider/model target. Mutually exclusive with Model.
+	Route   string `json:"route,omitempty" toml:"route,omitempty"`
+	Enabled *bool  `json:"enabled,omitempty" toml:"enabled,omitempty"`
 }
 
 func (rt RouteTarget) IsEnabled() bool {
@@ -114,7 +117,8 @@ func NormalizeRoute(rc RouteConfig) RouteConfig {
 	cleaned := make([]RouteTarget, 0, len(out.Targets))
 	for _, t := range out.Targets {
 		m := strings.TrimSpace(t.Model)
-		if m == "" {
+		r := strings.TrimSpace(t.Route)
+		if m == "" && r == "" {
 			continue
 		}
 		enabled := true
@@ -124,6 +128,7 @@ func NormalizeRoute(rc RouteConfig) RouteConfig {
 		cleaned = append(cleaned, RouteTarget{
 			Provider: strings.TrimSpace(t.Provider),
 			Model:    m,
+			Route:    r,
 			Enabled:  BoolPtr(enabled),
 		})
 	}
@@ -171,6 +176,19 @@ func ValidateRoute(rc RouteConfig) error {
 	}
 
 	for _, t := range norm.Targets {
+		if strings.TrimSpace(t.Route) != "" && strings.TrimSpace(t.Model) != "" {
+			return fmt.Errorf("route %q target cannot set both route %q and model %q", norm.ID, strings.TrimSpace(t.Route), strings.TrimSpace(t.Model))
+		}
+		if strings.TrimSpace(t.Route) != "" {
+			ref := strings.TrimSpace(t.Route)
+			if strings.EqualFold(ref, "auto") {
+				return fmt.Errorf("route %q target route cannot reference \"auto\"", norm.ID)
+			}
+			if strings.EqualFold(ref, norm.ID) {
+				return fmt.Errorf("route %q references itself (route cycle: %s -> %s)", norm.ID, norm.ID, ref)
+			}
+			continue
+		}
 		if strings.EqualFold(t.Model, "auto") {
 			return fmt.Errorf("route %q target model cannot reference \"auto\"", norm.ID)
 		}
@@ -189,6 +207,96 @@ func ValidateRoutes(routes []RouteConfig) error {
 			return fmt.Errorf("duplicate route id %q", strings.TrimSpace(rc.ID))
 		}
 		seen[key] = true
+	}
+
+	// Resolve nested-route references against the full list (case-insensitive)
+	// and reject cycles (self, indirect) with the cycle named.
+	normByLower := make(map[string]RouteConfig, len(routes))
+	for _, rc := range routes {
+		norm := NormalizeRoute(rc)
+		normByLower[strings.ToLower(norm.ID)] = norm
+	}
+	graph := make(map[string][]string, len(routes))
+	for _, rc := range routes {
+		norm := NormalizeRoute(rc)
+		from := strings.ToLower(norm.ID)
+		for _, t := range norm.Targets {
+			ref := strings.TrimSpace(t.Route)
+			if ref == "" {
+				continue
+			}
+			if strings.TrimSpace(t.Model) != "" {
+				return fmt.Errorf("route %q target cannot set both route %q and model %q", norm.ID, ref, strings.TrimSpace(t.Model))
+			}
+			if strings.EqualFold(ref, "auto") {
+				return fmt.Errorf("route %q target route cannot reference \"auto\"", norm.ID)
+			}
+			to := strings.ToLower(ref)
+			if _, ok := normByLower[to]; !ok {
+				return fmt.Errorf("route %q target references unknown route %q", norm.ID, ref)
+			}
+			graph[from] = append(graph[from], to)
+		}
+	}
+	if cycle := findRouteCycle(graph); len(cycle) > 0 {
+		// Present the cycle using canonical route IDs where available.
+		names := make([]string, len(cycle))
+		for i, key := range cycle {
+			if rc, ok := normByLower[key]; ok {
+				names[i] = rc.ID
+			} else {
+				names[i] = key
+			}
+		}
+		return fmt.Errorf("route reference cycle detected: %s", strings.Join(names, " -> "))
+	}
+	return nil
+}
+
+// findRouteCycle returns one cycle (with the start repeated at the end) from
+// the route-reference graph, or nil when acyclic.
+func findRouteCycle(graph map[string][]string) []string {
+	const (
+		white = 0 // unvisited
+		gray  = 1 // on stack
+		black = 2 // done
+	)
+	state := make(map[string]int, len(graph))
+	var stack []string
+	var cycle []string
+	var visit func(node string) bool
+	visit = func(node string) bool {
+		state[node] = gray
+		stack = append(stack, node)
+		for _, next := range graph[node] {
+			switch state[next] {
+			case gray:
+				// Extract the cycle from the stack.
+				idx := 0
+				for i, s := range stack {
+					if s == next {
+						idx = i
+						break
+					}
+				}
+				cycle = append(append([]string(nil), stack[idx:]...), next)
+				return true
+			case white:
+				if visit(next) {
+					return true
+				}
+			}
+		}
+		stack = stack[:len(stack)-1]
+		state[node] = black
+		return false
+	}
+	for node := range graph {
+		if state[node] == white {
+			if visit(node) {
+				return cycle
+			}
+		}
 	}
 	return nil
 }

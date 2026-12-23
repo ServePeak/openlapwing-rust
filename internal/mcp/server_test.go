@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/open-free-llm-api/lapwing/internal/media"
-	"github.com/open-free-llm-api/lapwing/internal/model"
+	"github.com/openlapwing/openlapwing/internal/media"
+	"github.com/openlapwing/openlapwing/internal/model"
 )
 
 type fakeBackend struct {

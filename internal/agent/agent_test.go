@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/open-free-llm-api/lapwing/internal/model"
+	"github.com/openlapwing/openlapwing/internal/model"
 	"github.com/pelletier/go-toml/v2"
 )
 

@@ -10,8 +10,8 @@ import (
 
 	"github.com/egoist/mygo"
 
-	"github.com/open-free-llm-api/lapwing/internal/eventbus"
-	"github.com/open-free-llm-api/lapwing/internal/gateway"
+	"github.com/openlapwing/openlapwing/internal/eventbus"
+	"github.com/openlapwing/openlapwing/internal/gateway"
 )
 
 const (

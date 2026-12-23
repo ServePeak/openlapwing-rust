@@ -388,7 +388,7 @@ type RequestMetric struct {
 	TTFTMs              int64           `json:"ttft_ms,omitempty"`
 	OutputTPS           float64         `json:"output_tps,omitempty"`
 	StatusCode          int             `json:"status_code,omitempty"`
-	Source              string          `json:"source,omitempty"` // "gateway" | "session_log"
+	Source              string          `json:"source,omitempty"` // legacy DB column: "gateway" (rows from removed session-log import are excluded)
 	Success             bool            `json:"success"`
 	ErrorMsg            string          `json:"error_msg,omitempty"`
 	Attempts            []AttemptRecord `json:"attempts,omitempty"`
@@ -402,7 +402,6 @@ type LogsQueryResult struct {
 	Page     int             `json:"page"`
 	PageSize int             `json:"page_size"`
 	Items    []RequestMetric `json:"items"`
-	Clients  []string        `json:"clients"`
 }
 
 type UsageSummary struct {
@@ -429,19 +428,6 @@ type UsageSeriesPoint struct {
 	PromptTokens    int     `json:"prompt_tokens"`
 	CachedTokens    int     `json:"cached_tokens"`
 	CacheHitRate    float64 `json:"cache_hit_rate"`
-}
-
-type ClientUsageStat struct {
-	Client          string  `json:"client"`
-	Requests        int     `json:"requests"`
-	SuccessRequests int     `json:"success_requests"`
-	SuccessRate     float64 `json:"success_rate"`
-	TotalTokens     int     `json:"total_tokens"`
-	PromptTokens    int     `json:"prompt_tokens"`
-	CachedTokens    int     `json:"cached_tokens"`
-	CacheHitRate    float64 `json:"cache_hit_rate"`
-	AvgTPS          float64 `json:"avg_tps"`
-	AvgTTFTMs       int64   `json:"avg_ttft_ms"`
 }
 
 type ProviderUsageStat struct {
@@ -471,28 +457,17 @@ type ModelUsageStat struct {
 }
 
 type LogsAnalyticsFilters struct {
-	Clients     []string `json:"clients"`
 	Providers   []string `json:"providers"`
 	Models      []string `json:"models"`
 	StatusCodes []int    `json:"status_codes"`
 }
 
 type LogsAnalyticsResult struct {
-	Summary    UsageSummary         `json:"summary"`
-	Series     []UsageSeriesPoint   `json:"series"`
-	Clients    []ClientUsageStat    `json:"clients"`
-	Providers  []ProviderUsageStat  `json:"providers"`
-	Models     []ModelUsageStat     `json:"models"`
-	Filters    LogsAnalyticsFilters `json:"filters"`
-	LastSyncAt int64                `json:"last_sync_at"`
-}
-
-type SessionSyncResult struct {
-	Imported     int            `json:"imported"`
-	Skipped      int            `json:"skipped"`
-	ScannedFiles int            `json:"scanned_files"`
-	LastSyncAt   int64          `json:"last_sync_at"`
-	ByClient     map[string]int `json:"by_client,omitempty"`
+	Summary   UsageSummary         `json:"summary"`
+	Series    []UsageSeriesPoint   `json:"series"`
+	Providers []ProviderUsageStat  `json:"providers"`
+	Models    []ModelUsageStat     `json:"models"`
+	Filters   LogsAnalyticsFilters `json:"filters"`
 }
 
 type AgentInfo struct {
@@ -609,7 +584,7 @@ type DashboardData struct {
 	Providers         []ProviderHealth `json:"providers"`
 	DailyStats        []DailySummary   `json:"daily_stats"`
 	HourlyStats       []HourlyPoint    `json:"hourly_stats"`
-	Chart             ChartData        `json:"chart"`
+	Chart             *ChartData       `json:"chart,omitempty"`
 	RecentLogs        []RequestMetric  `json:"recent_logs"`
 }
 

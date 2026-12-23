@@ -9,10 +9,10 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/open-free-llm-api/lapwing/internal/adapter"
-	"github.com/open-free-llm-api/lapwing/internal/config"
-	"github.com/open-free-llm-api/lapwing/internal/metrics"
-	"github.com/open-free-llm-api/lapwing/internal/router"
+	"github.com/openlapwing/openlapwing/internal/adapter"
+	"github.com/openlapwing/openlapwing/internal/config"
+	"github.com/openlapwing/openlapwing/internal/metrics"
+	"github.com/openlapwing/openlapwing/internal/router"
 )
 
 func TestAPILogsConfigAndAgents(t *testing.T) {
@@ -126,41 +126,11 @@ models = ["test-model"]
 		t.Fatalf("restore failed: %s", w6.Body.String())
 	}
 
-	// 7. GET /api/logs/analytics & POST /api/logs/sync
-	wSyncGet := httptest.NewRecorder()
-	reqSyncGet := httptest.NewRequest("GET", "/api/logs/sync", nil)
-	reqSyncGet.RemoteAddr = "127.0.0.1:54321"
-	handler.ServeHTTP(wSyncGet, reqSyncGet)
-	if wSyncGet.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("expected 405 for GET /api/logs/sync, got %d", wSyncGet.Code)
-	}
-
-	wSyncRemote := httptest.NewRecorder()
-	reqSyncRemote := httptest.NewRequest("POST", "/api/logs/sync", nil)
-	reqSyncRemote.RemoteAddr = "198.51.100.10:1234"
-	handler.ServeHTTP(wSyncRemote, reqSyncRemote)
-	if wSyncRemote.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 for non-localhost POST /api/logs/sync, got %d", wSyncRemote.Code)
-	}
-
-	agTranscript := filepath.Join(tmpDir, ".gemini", "antigravity-cli", "brain", "conv-api", ".system_generated", "logs", "transcript.jsonl")
-	_ = os.MkdirAll(filepath.Dir(agTranscript), 0755)
-	_ = os.WriteFile(agTranscript, []byte(`{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-11-20T10:00:00Z","model":"gemini-4-hydrogen-high","input_tokens":120,"cache_read_tokens":380,"output_tokens":40}`+"\n"), 0644)
-
-	wSync := httptest.NewRecorder()
-	reqSync := httptest.NewRequest("POST", "/api/logs/sync", nil)
-	reqSync.RemoteAddr = "127.0.0.1:54321"
-	handler.ServeHTTP(wSync, reqSync)
-	if wSync.Code != http.StatusOK {
-		t.Fatalf("expected 200 for POST /api/logs/sync, got %d: %s", wSync.Code, wSync.Body.String())
-	}
-	var syncRes map[string]interface{}
-	if err := json.Unmarshal(wSync.Body.Bytes(), &syncRes); err != nil {
-		t.Fatal(err)
-	}
-	if int(syncRes["imported"].(float64)) != 1 {
-		t.Fatalf("expected imported=1, got %v", syncRes)
-	}
+	// 7. GET /api/logs/analytics
+	_, _ = mgr.DB().Exec(`
+		INSERT INTO requests (timestamp, date, hour, client, requested_model, provider, model, prompt_tokens, completion_tokens, total_tokens, duration_ms, success, source)
+		VALUES (CURRENT_TIMESTAMP, CURRENT_DATE, '00:00', 'Codex', 'test-model', 'test', 'test-model', 10, 5, 15, 100, 1, 'gateway')
+	`)
 
 	wAnalytics := httptest.NewRecorder()
 	reqAnalytics := httptest.NewRequest("GET", "/api/logs/analytics?range=all", nil)
@@ -175,7 +145,7 @@ models = ["test-model"]
 	}
 	summary := anRes["summary"].(map[string]interface{})
 	if int(summary["total_requests"].(float64)) < 1 {
-		t.Fatalf("expected summary.total_requests >= 1 after sync, got %v", summary)
+		t.Fatalf("expected summary.total_requests >= 1, got %v", summary)
 	}
 	if _, ok := anRes["filters"]; !ok {
 		t.Fatal("expected filters in analytics response")

@@ -1,7 +1,7 @@
 package server
 
 import (
-	"github.com/open-free-llm-api/lapwing/internal/config"
+	"github.com/openlapwing/openlapwing/internal/config"
 	"net/http/httptest"
 	"testing"
 )

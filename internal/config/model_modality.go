@@ -1,6 +1,10 @@
 package config
 
-import "strings"
+import (
+	"strings"
+	"sync"
+	"sync/atomic"
+)
 
 // ModelModality identifies the primary task modality of a model ID.
 type ModelModality string
@@ -41,9 +45,34 @@ func containsBoundaryToken(nl, tok string) bool {
 	}
 }
 
+// Modality detection is a pure function of the model name but is called for
+// every model of every provider on model-listing and media-routing paths
+// (thousands of times per request on large installs). Memoize it in a bounded
+// cache: model names can be user-controlled, so the cache stops growing at
+// modalityCacheMax entries instead of becoming an unbounded memory sink.
+const modalityCacheMax = 8192
+
+var (
+	modalityCache     sync.Map // string -> ModelModality
+	modalityCacheSize atomic.Int64
+)
+
 // DetectModelModality classifies a model ID into its primary modality.
 // Precedence matches legacy classifyModel so e.g. image-to-video resolves to video.
 func DetectModelModality(name string) ModelModality {
+	if cached, ok := modalityCache.Load(name); ok {
+		return cached.(ModelModality)
+	}
+	m := detectModelModality(name)
+	if modalityCacheSize.Load() < modalityCacheMax {
+		if _, loaded := modalityCache.LoadOrStore(name, m); !loaded {
+			modalityCacheSize.Add(1)
+		}
+	}
+	return m
+}
+
+func detectModelModality(name string) ModelModality {
 	nl := strings.ToLower(strings.TrimSpace(name))
 	if nl == "" {
 		return ModalityChat

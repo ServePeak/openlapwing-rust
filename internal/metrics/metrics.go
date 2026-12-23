@@ -19,10 +19,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/open-free-llm-api/lapwing/internal/adapter"
-	"github.com/open-free-llm-api/lapwing/internal/config"
-	"github.com/open-free-llm-api/lapwing/internal/model"
-	"github.com/open-free-llm-api/lapwing/internal/trace"
+	"github.com/openlapwing/openlapwing/internal/adapter"
+	"github.com/openlapwing/openlapwing/internal/config"
+	"github.com/openlapwing/openlapwing/internal/model"
+	"github.com/openlapwing/openlapwing/internal/trace"
 
 	_ "modernc.org/sqlite"
 )
@@ -36,12 +36,9 @@ type Manager struct {
 	clearChan     chan chan error
 	stopChan      chan struct{}
 	doneChan      chan struct{}
-	syncDoneChan  chan struct{}
 	closeOnce     sync.Once
 	queueMu       sync.RWMutex
 	closed        bool
-	syncMu        sync.Mutex
-	lastSyncAt    atomic.Int64
 	retentionDays atomic.Int64
 }
 
@@ -115,8 +112,11 @@ func InitMetrics(dbPath string) (*Manager, error) {
 		db.SetMaxIdleConns(1)
 	} else {
 		_ = os.Chmod(dbPath, 0600)
+		// Bursts may open up to 25 connections, but every SQLite connection keeps
+		// its own page cache alive, so retaining all of them after a burst wastes
+		// tens of MB. Keep only a few warm and let the rest close.
 		db.SetMaxOpenConns(25)
-		db.SetMaxIdleConns(25)
+		db.SetMaxIdleConns(4)
 		db.SetConnMaxLifetime(5 * time.Minute)
 	}
 
@@ -152,7 +152,6 @@ func InitMetrics(dbPath string) (*Manager, error) {
 	_, _ = db.Exec("ALTER TABLE requests ADD COLUMN ttft_ms INTEGER DEFAULT 0;")
 	_, _ = db.Exec("ALTER TABLE requests ADD COLUMN status_code INTEGER DEFAULT 0;")
 	_, _ = db.Exec("ALTER TABLE requests ADD COLUMN source TEXT DEFAULT 'gateway';")
-	_, _ = db.Exec("ALTER TABLE requests ADD COLUMN external_id TEXT DEFAULT '';")
 	_, _ = db.Exec("ALTER TABLE requests ADD COLUMN attempts_json TEXT DEFAULT '';")
 	_, _ = db.Exec("ALTER TABLE requests ADD COLUMN modality TEXT DEFAULT 'chat';")
 	_, _ = db.Exec("ALTER TABLE requests ADD COLUMN media_count INTEGER DEFAULT 0;")
@@ -167,52 +166,25 @@ func InitMetrics(dbPath string) (*Manager, error) {
 	CREATE INDEX IF NOT EXISTS idx_requests_cache ON requests(cache_hit);
 	CREATE INDEX IF NOT EXISTS idx_requests_client ON requests(client);
 	CREATE INDEX IF NOT EXISTS idx_requests_model ON requests(model);
-	CREATE UNIQUE INDEX IF NOT EXISTS idx_requests_external_id ON requests(external_id) WHERE external_id != '';
 	CREATE INDEX IF NOT EXISTS idx_requests_source ON requests(source);
-	CREATE TABLE IF NOT EXISTS session_sync_state (
-		file_path TEXT PRIMARY KEY,
-		mod_time INTEGER NOT NULL,
-		file_size INTEGER NOT NULL,
-		last_offset INTEGER NOT NULL DEFAULT 0,
-		updated_at INTEGER NOT NULL
-	);
 	`
 	_, _ = db.Exec(indexes)
-	_, _ = db.Exec(`UPDATE requests SET provider = '' WHERE source = 'session_log' AND provider != ''`)
-	_, _ = db.Exec(`
-		DELETE FROM requests
-		WHERE source = 'session_log'
-		  AND EXISTS (
-			SELECT 1 FROM requests gw
-			WHERE gw.source = 'gateway'
-			  AND gw.completion_tokens = requests.completion_tokens
-			  AND ABS(strftime('%s', gw.timestamp) - strftime('%s', requests.timestamp)) <= 15
-			  AND (
-				LOWER(COALESCE(gw.client, '')) = LOWER(COALESCE(requests.client, ''))
-				OR (LOWER(COALESCE(requests.client, '')) = 'antigravity' AND LOWER(COALESCE(gw.client, '')) = 'antigravity cli')
-				OR LOWER(COALESCE(gw.client, '')) IN ('', 'unknown', 'other', 'openai', 'openai client', 'node', 'undici', 'axios', 'go-http-client', 'curl')
-			  )
-			  AND (
-				(gw.model != '' AND (gw.model = requests.model OR requests.model LIKE '%/' || gw.model))
-				OR (gw.requested_model != '' AND (gw.requested_model = requests.model OR requests.model LIKE '%/' || gw.requested_model))
-			  )
-		  )
-	`)
+	// Historical rows imported from local CLI session logs (source =
+	// 'session_log') are kept in place but excluded from every usage query;
+	// usage now comes only from requests served by this gateway.
 
 	m := &Manager{
-		db:           db,
-		dbPath:       dbPath,
-		healthMap:    make(map[string]*model.ProviderHealth),
-		batchChan:    make(chan *model.RequestMetric, 20000),
-		clearChan:    make(chan chan error),
-		stopChan:     make(chan struct{}),
-		doneChan:     make(chan struct{}),
-		syncDoneChan: make(chan struct{}),
+		db:        db,
+		dbPath:    dbPath,
+		healthMap: make(map[string]*model.ProviderHealth),
+		batchChan: make(chan *model.RequestMetric, 20000),
+		clearChan: make(chan chan error),
+		stopChan:  make(chan struct{}),
+		doneChan:  make(chan struct{}),
 	}
 	m.retentionDays.Store(365)
 	m.warmupHealthMap()
 	go m.startBatchFlusher()
-	go m.startSessionSyncWorker(60 * time.Second)
 	log.Printf("[Metrics] SQLite ready at %s (WAL mode, batch writer enabled)", dbPath)
 	return m, nil
 }
@@ -245,41 +217,11 @@ func (m *Manager) PruneOldLogs(retentionDays int) (int64, error) {
 	return affected, nil
 }
 
-func (m *Manager) startSessionSyncWorker(interval time.Duration) {
-	defer close(m.syncDoneChan)
-	if interval <= 0 {
-		interval = 60 * time.Second
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	lastPrune := time.Now()
-
-	for {
-		select {
-		case <-m.stopChan:
-			return
-		case <-ticker.C:
-			m.queueMu.RLock()
-			closed := m.closed
-			m.queueMu.RUnlock()
-			if closed {
-				return
-			}
-			_, _ = m.SyncLocalSessionLogs()
-			if time.Since(lastPrune) >= 24*time.Hour {
-				lastPrune = time.Now()
-				if days := int(m.retentionDays.Load()); days > 0 {
-					_, _ = m.PruneOldLogs(days)
-				}
-			}
-		}
-	}
-}
-
 func (m *Manager) startBatchFlusher() {
 	defer close(m.doneChan)
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
+	lastPrune := time.Now()
 
 	var batch []*model.RequestMetric
 	const maxBatchSize = 100
@@ -329,9 +271,7 @@ func (m *Manager) startBatchFlusher() {
 				sourceVal = "gateway"
 			}
 			statusCode := r.StatusCode
-			if sourceVal == "session_log" {
-				statusCode = 0
-			} else if statusCode == 0 {
+			if statusCode == 0 {
 				if r.Success {
 					statusCode = 200
 				} else {
@@ -392,7 +332,6 @@ func (m *Manager) startBatchFlusher() {
 			if m.db != nil {
 				_, clearErr = m.db.Exec("DELETE FROM requests")
 				if clearErr == nil {
-					_, _ = m.db.Exec("DELETE FROM session_sync_state")
 					_, _ = m.db.Exec("DELETE FROM sqlite_sequence WHERE name='requests'")
 					_, _ = m.db.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
 				}
@@ -405,6 +344,12 @@ func (m *Manager) startBatchFlusher() {
 			}
 		case <-ticker.C:
 			flush()
+			if time.Since(lastPrune) >= 24*time.Hour {
+				lastPrune = time.Now()
+				if days := int(m.retentionDays.Load()); days > 0 {
+					_, _ = m.PruneOldLogs(days)
+				}
+			}
 		}
 	}
 }
@@ -450,9 +395,6 @@ func (m *Manager) Close() {
 		close(m.stopChan)
 		m.queueMu.Unlock()
 		<-m.doneChan
-		if m.syncDoneChan != nil {
-			<-m.syncDoneChan
-		}
 		if m.db != nil {
 			_ = m.db.Close()
 		}
@@ -572,9 +514,7 @@ func populateDerivedMetricFields(r *model.RequestMetric) {
 		uncached = 0
 	}
 	r.UncachedInputTokens = uncached
-	if r.Source == "session_log" {
-		r.StatusCode = 0
-	} else if r.StatusCode == 0 {
+	if r.StatusCode == 0 {
 		if r.Success {
 			r.StatusCode = http.StatusOK
 		} else {
@@ -585,13 +525,6 @@ func populateDerivedMetricFields(r *model.RequestMetric) {
 		r.Source = "gateway"
 	}
 	r.OutputTPS = computeOutputTPS(r.CompletionTokens, r.DurationMs, r.TTFTMs)
-}
-
-func (m *Manager) LastSyncAt() int64 {
-	if m == nil {
-		return 0
-	}
-	return m.lastSyncAt.Load()
 }
 
 func (m *Manager) Record(provider, modelName string, inTokens, outTokens, cachedTokens int, dur time.Duration, err error) {
@@ -754,6 +687,7 @@ func (m *Manager) GetDashboardData(cfg *config.Config) model.DashboardData {
 		       COALESCE(MAX(CASE WHEN success=1 AND source='gateway' AND client NOT IN
 		           ('playground', 'health_check', 'provider_test', 'model_test') THEN 1 ELSE 0 END), 0)
 		FROM requests
+		WHERE COALESCE(source, 'gateway') != 'session_log'
 	`).Scan(&data.TotalRequests, &data.GatewayRequests, &data.TotalTokens, &data.CachedTokens, &data.ReasoningTokens, &data.CacheHits, &data.CacheHitRate, &avgLat, &data.SuccessRate, &activity.PlaygroundSucceeded, &activity.ClientSucceeded)
 	if err != nil {
 		log.Printf("[Metrics] GetDashboardData scan error: %v", err)
@@ -769,7 +703,7 @@ func (m *Manager) GetDashboardData(cfg *config.Config) model.DashboardData {
 	_ = m.db.QueryRow(`
 		SELECT COUNT(*), COALESCE(SUM(total_tokens), 0), COALESCE(SUM(cached_tokens), 0), COALESCE(SUM(prompt_tokens), 0)
 		FROM requests
-		WHERE date = ?
+		WHERE date = ? AND COALESCE(source, 'gateway') != 'session_log'
 	`, todayStr).Scan(&data.RequestsToday, &data.TokensToday, &data.CachedTokensToday, &data.PromptTokensToday)
 
 	dailyRows, err := m.db.Query(`
@@ -785,6 +719,7 @@ func (m *Manager) GetDashboardData(cfg *config.Config) model.DashboardData {
 		       COALESCE(SUM(total_tokens), 0),
 		       COALESCE(AVG(CASE WHEN duration_ms > 0 THEN duration_ms END), 0.0)
 		FROM requests
+		WHERE COALESCE(source, 'gateway') != 'session_log'
 		GROUP BY date
 		ORDER BY date DESC
 		LIMIT 30
@@ -802,7 +737,7 @@ func (m *Manager) GetDashboardData(cfg *config.Config) model.DashboardData {
 		}
 	}
 
-	provRows, err := m.db.Query(`SELECT date, provider, COUNT(*) FROM requests GROUP BY date, provider`)
+	provRows, err := m.db.Query(`SELECT date, provider, COUNT(*) FROM requests WHERE COALESCE(source, 'gateway') != 'session_log' GROUP BY date, provider`)
 	if err == nil {
 		defer provRows.Close()
 		provMap := make(map[string]map[string]int)
@@ -840,6 +775,7 @@ func (m *Manager) GetDashboardData(cfg *config.Config) model.DashboardData {
 		       CAST(COALESCE(AVG(duration_ms), 0) AS INTEGER)
 		FROM requests
 		WHERE timestamp >= ?
+		  AND COALESCE(source, 'gateway') != 'session_log'
 		GROUP BY 1
 	`, start24h.UTC().Format("2006-01-02 15:04:05"))
 	if err == nil {
@@ -864,7 +800,8 @@ func (m *Manager) GetDashboardData(cfg *config.Config) model.DashboardData {
 		data.HourlyStats = append(data.HourlyStats, *hourlyMap[slotKey])
 	}
 
-	data.Chart = m.GetChartData("today", "all", "all", cfg, false)
+	// The dashboard chart is served by /api/chart; recomputing it here doubled
+	// the per-poll SQL work for a payload no client consumed.
 
 	// Copy ProviderHealth by value under RLock to avoid mutating shared pointers concurrently.
 	if cfg != nil {
@@ -887,6 +824,7 @@ func (m *Manager) GetDashboardData(cfg *config.Config) model.DashboardData {
 	logRows, err := m.db.Query(`
 		SELECT id, timestamp, date, hour, COALESCE(client, 'Unknown'), COALESCE(requested_model, ''), provider, model, prompt_tokens, completion_tokens, cached_tokens, cache_hit, reasoning_tokens, duration_ms, success, COALESCE(error_msg, ''), COALESCE(ttft_ms, 0), COALESCE(status_code, 0), COALESCE(NULLIF(source, ''), 'gateway')
 		FROM requests
+		WHERE COALESCE(source, 'gateway') != 'session_log'
 		ORDER BY timestamp DESC, id DESC
 		LIMIT 30
 	`)
@@ -909,55 +847,6 @@ func (m *Manager) GetDashboardData(cfg *config.Config) model.DashboardData {
 	return data
 }
 
-var knownAgentClients = []string{
-	"Claude Code",
-	"Codex",
-	"Antigravity",
-	"OpenCode",
-	"OpenClaw",
-	"Hermes Agent",
-	"Pi",
-}
-
-func canonicalAgentClient(client string) (string, bool) {
-	trimmed := strings.TrimSpace(client)
-	for _, known := range knownAgentClients {
-		if strings.EqualFold(trimmed, known) {
-			return known, true
-		}
-	}
-	return "", false
-}
-
-func isKnownAgentClient(client string) bool {
-	_, ok := canonicalAgentClient(client)
-	return ok
-}
-
-func normalizeClientFilterList(raw []string) []string {
-	seen := make(map[string]struct{}, len(knownAgentClients))
-	out := make([]string, 0, len(knownAgentClients)+1)
-	hasOther := false
-	for _, c := range raw {
-		trimmed := strings.TrimSpace(c)
-		if trimmed == "" {
-			continue
-		}
-		if canonical, ok := canonicalAgentClient(trimmed); ok {
-			if _, exists := seen[canonical]; !exists {
-				seen[canonical] = struct{}{}
-				out = append(out, canonical)
-			}
-			continue
-		}
-		hasOther = true
-	}
-	if hasOther {
-		out = append(out, "Other")
-	}
-	return out
-}
-
 func appendWhereCondition(baseWhere, cond string) string {
 	if strings.TrimSpace(baseWhere) == "" {
 		return " WHERE " + cond
@@ -965,9 +854,14 @@ func appendWhereCondition(baseWhere, cond string) string {
 	return baseWhere + " AND " + cond
 }
 
-func buildLogsWhereClause(clientFilter, provFilter, modelFilter, statusFilter, statusCodeFilter, timeRange, keyword string) (string, []interface{}) {
+func buildLogsWhereClause(provFilter, modelFilter, statusFilter, statusCodeFilter, timeRange, keyword string) (string, []interface{}) {
 	var whereClauses []string
 	var args []interface{}
+
+	// Usage is sourced only from requests served by this gateway. Historical
+	// rows imported from local CLI session logs stay in the DB but never
+	// count as usage.
+	whereClauses = append(whereClauses, "COALESCE(source, 'gateway') != 'session_log'")
 
 	switch strings.ToLower(strings.TrimSpace(timeRange)) {
 	case "today":
@@ -980,20 +874,6 @@ func buildLogsWhereClause(clientFilter, provFilter, modelFilter, statusFilter, s
 		whereClauses = append(whereClauses, "timestamp >= datetime('now', '-7 days')")
 	case "30d":
 		whereClauses = append(whereClauses, "timestamp >= datetime('now', '-30 days')")
-	}
-
-	if clientFilter != "" && clientFilter != "all" {
-		if strings.EqualFold(strings.TrimSpace(clientFilter), "other") {
-			placeholders := make([]string, len(knownAgentClients))
-			for i, known := range knownAgentClients {
-				placeholders[i] = "?"
-				args = append(args, strings.ToLower(known))
-			}
-			whereClauses = append(whereClauses, fmt.Sprintf("LOWER(COALESCE(client, '')) NOT IN (%s)", strings.Join(placeholders, ", ")))
-		} else {
-			whereClauses = append(whereClauses, "client = ?")
-			args = append(args, clientFilter)
-		}
 	}
 
 	if provFilter != "" && provFilter != "all" {
@@ -1014,9 +894,6 @@ func buildLogsWhereClause(clientFilter, provFilter, modelFilter, statusFilter, s
 
 	sc := strings.ToLower(strings.TrimSpace(statusCodeFilter))
 	if sc != "" && sc != "all" {
-		if code, _ := strconv.Atoi(sc); sc == "2xx" || sc == "4xx" || sc == "5xx" || code > 0 {
-			whereClauses = append(whereClauses, "COALESCE(source, 'gateway') != 'session_log'")
-		}
 		switch sc {
 		case "2xx":
 			whereClauses = append(whereClauses, "((status_code BETWEEN 200 AND 299) OR (COALESCE(status_code, 0) = 0 AND success = 1))")
@@ -1048,20 +925,19 @@ func buildLogsWhereClause(clientFilter, provFilter, modelFilter, statusFilter, s
 	return " WHERE " + strings.Join(whereClauses, " AND "), args
 }
 
-func (m *Manager) QueryLogs(page, pageSize int, clientFilter, provFilter, modelFilter, statusFilter, timeRange, keyword string) model.LogsQueryResult {
-	return m.QueryLogsWithStatusCode(page, pageSize, clientFilter, provFilter, modelFilter, statusFilter, "", timeRange, keyword)
+func (m *Manager) QueryLogs(page, pageSize int, provFilter, modelFilter, statusFilter, timeRange, keyword string) model.LogsQueryResult {
+	return m.QueryLogsWithStatusCode(page, pageSize, provFilter, modelFilter, statusFilter, "", timeRange, keyword)
 }
 
-func (m *Manager) QueryLogsWithStatusCode(page, pageSize int, clientFilter, provFilter, modelFilter, statusFilter, statusCodeFilter, timeRange, keyword string) model.LogsQueryResult {
-	return m.QueryLogsWithFilters(page, pageSize, clientFilter, provFilter, modelFilter, statusFilter, statusCodeFilter, "", timeRange, keyword)
+func (m *Manager) QueryLogsWithStatusCode(page, pageSize int, provFilter, modelFilter, statusFilter, statusCodeFilter, timeRange, keyword string) model.LogsQueryResult {
+	return m.QueryLogsWithFilters(page, pageSize, provFilter, modelFilter, statusFilter, statusCodeFilter, "", timeRange, keyword)
 }
 
-func (m *Manager) QueryLogsWithFilters(page, pageSize int, clientFilter, provFilter, modelFilter, statusFilter, statusCodeFilter, modalityFilter, timeRange, keyword string) model.LogsQueryResult {
+func (m *Manager) QueryLogsWithFilters(page, pageSize int, provFilter, modelFilter, statusFilter, statusCodeFilter, modalityFilter, timeRange, keyword string) model.LogsQueryResult {
 	res := model.LogsQueryResult{
 		Page:     page,
 		PageSize: pageSize,
 		Items:    make([]model.RequestMetric, 0),
-		Clients:  make([]string, 0),
 	}
 	if m == nil || m.db == nil {
 		return res
@@ -1075,19 +951,7 @@ func (m *Manager) QueryLogsWithFilters(page, pageSize int, clientFilter, provFil
 		res.PageSize = 100
 	}
 
-	var rawClients []string
-	if cRows, err := m.db.Query("SELECT DISTINCT client FROM requests WHERE client IS NOT NULL AND client != '' ORDER BY client ASC"); err == nil {
-		defer cRows.Close()
-		for cRows.Next() {
-			var c string
-			if err := cRows.Scan(&c); err == nil && c != "" {
-				rawClients = append(rawClients, c)
-			}
-		}
-	}
-	res.Clients = normalizeClientFilterList(rawClients)
-
-	whereSQL, args := buildLogsWhereClause(clientFilter, provFilter, modelFilter, statusFilter, statusCodeFilter, timeRange, keyword)
+	whereSQL, args := buildLogsWhereClause(provFilter, modelFilter, statusFilter, statusCodeFilter, timeRange, keyword)
 	if mf := strings.ToLower(strings.TrimSpace(modalityFilter)); mf != "" && mf != "all" {
 		whereSQL = appendWhereCondition(whereSQL, "COALESCE(NULLIF(modality, ''), 'chat') = ?")
 		args = append(args, mf)
@@ -1134,37 +998,23 @@ func (m *Manager) QueryLogsWithFilters(page, pageSize int, clientFilter, provFil
 	return res
 }
 
-func (m *Manager) QueryLogsAnalytics(clientFilter, provFilter, modelFilter, statusFilter, statusCodeFilter, timeRange, keyword string, modalityFilter ...string) model.LogsAnalyticsResult {
+func (m *Manager) QueryLogsAnalytics(provFilter, modelFilter, statusFilter, statusCodeFilter, timeRange, keyword string, modalityFilter ...string) model.LogsAnalyticsResult {
 	res := model.LogsAnalyticsResult{
 		Series:    make([]model.UsageSeriesPoint, 0),
-		Clients:   make([]model.ClientUsageStat, 0),
 		Providers: make([]model.ProviderUsageStat, 0),
 		Models:    make([]model.ModelUsageStat, 0),
 		Filters: model.LogsAnalyticsFilters{
-			Clients:     make([]string, 0),
 			Providers:   make([]string, 0),
 			Models:      make([]string, 0),
 			StatusCodes: make([]int, 0),
 		},
-		LastSyncAt: m.LastSyncAt(),
 	}
 	if m == nil || m.db == nil {
 		return res
 	}
 
 	// 1. Filters within selected timeRange
-	timeWhereSQL, timeArgs := buildLogsWhereClause("", "", "", "", "", timeRange, "")
-	var rawClients []string
-	if cRows, err := m.db.Query("SELECT DISTINCT client FROM requests"+appendWhereCondition(timeWhereSQL, "client IS NOT NULL AND client != ''")+" ORDER BY client ASC", timeArgs...); err == nil {
-		defer cRows.Close()
-		for cRows.Next() {
-			var v string
-			if err := cRows.Scan(&v); err == nil && v != "" {
-				rawClients = append(rawClients, v)
-			}
-		}
-	}
-	res.Filters.Clients = normalizeClientFilterList(rawClients)
+	timeWhereSQL, timeArgs := buildLogsWhereClause("", "", "", "", timeRange, "")
 	if pRows, err := m.db.Query("SELECT DISTINCT provider FROM requests"+appendWhereCondition(timeWhereSQL, "provider IS NOT NULL AND provider != ''")+" ORDER BY provider ASC", timeArgs...); err == nil {
 		defer pRows.Close()
 		for pRows.Next() {
@@ -1196,7 +1046,7 @@ func (m *Manager) QueryLogsAnalytics(clientFilter, provFilter, modelFilter, stat
 		}
 	}
 	sort.Strings(res.Filters.Models)
-	if sRows, err := m.db.Query("SELECT DISTINCT COALESCE(NULLIF(status_code, 0), CASE WHEN success=1 THEN 200 ELSE 500 END) AS sc FROM requests"+appendWhereCondition(timeWhereSQL, "COALESCE(source, 'gateway') != 'session_log'")+" ORDER BY sc ASC", timeArgs...); err == nil {
+	if sRows, err := m.db.Query("SELECT DISTINCT COALESCE(NULLIF(status_code, 0), CASE WHEN success=1 THEN 200 ELSE 500 END) AS sc FROM requests"+timeWhereSQL+" ORDER BY sc ASC", timeArgs...); err == nil {
 		defer sRows.Close()
 		for sRows.Next() {
 			var code int
@@ -1206,7 +1056,7 @@ func (m *Manager) QueryLogsAnalytics(clientFilter, provFilter, modelFilter, stat
 		}
 	}
 
-	whereSQL, args := buildLogsWhereClause(clientFilter, provFilter, modelFilter, statusFilter, statusCodeFilter, timeRange, keyword)
+	whereSQL, args := buildLogsWhereClause(provFilter, modelFilter, statusFilter, statusCodeFilter, timeRange, keyword)
 	if len(modalityFilter) > 0 {
 		if mf := strings.ToLower(strings.TrimSpace(modalityFilter[0])); mf != "" && mf != "all" {
 			whereSQL = appendWhereCondition(whereSQL, "COALESCE(NULLIF(modality, ''), 'chat') = ?")
@@ -1364,51 +1214,8 @@ func (m *Manager) QueryLogsAnalytics(clientFilter, provFilter, modelFilter, stat
 		res.Series = append(res.Series, *pt)
 	}
 
-	// 4. Client (Agent) rollups (includes both gateway and local session_log)
-	clientSQL := fmt.Sprintf(`
-		SELECT COALESCE(NULLIF(client, ''), 'Other'),
-		       COUNT(*),
-		       COALESCE(SUM(CASE WHEN success=1 THEN 1 ELSE 0 END), 0),
-		       COALESCE(SUM(total_tokens), 0),
-		       COALESCE(SUM(prompt_tokens), 0),
-		       COALESCE(SUM(cached_tokens), 0),
-		       COALESCE(SUM(CASE WHEN completion_tokens > 0 AND ttft_ms > 0 AND (duration_ms - ttft_ms) >= 200 THEN completion_tokens ELSE 0 END), 0),
-		       COALESCE(SUM(CASE WHEN completion_tokens > 0 AND ttft_ms > 0 AND (duration_ms - ttft_ms) >= 200 THEN (duration_ms - ttft_ms) ELSE 0 END), 0),
-		       COALESCE(AVG(CASE WHEN ttft_ms > 0 THEN ttft_ms END), 0.0)
-		FROM requests
-		%s
-		GROUP BY COALESCE(NULLIF(client, ''), 'Other')
-		ORDER BY COUNT(*) DESC, COALESCE(SUM(total_tokens), 0) DESC
-	`, whereSQL)
-	if cRows, err := m.db.Query(clientSQL, args...); err == nil {
-		defer cRows.Close()
-		for cRows.Next() {
-			var st model.ClientUsageStat
-			var cValidOut, cValidGenMs int64
-			var cAvgTTFT float64
-			if err := cRows.Scan(&st.Client, &st.Requests, &st.SuccessRequests, &st.TotalTokens, &st.PromptTokens, &st.CachedTokens, &cValidOut, &cValidGenMs, &cAvgTTFT); err == nil {
-				if st.Requests > 0 {
-					st.SuccessRate = float64(st.SuccessRequests) * 100.0 / float64(st.Requests)
-				}
-				if st.PromptTokens > 0 {
-					st.CacheHitRate = float64(st.CachedTokens) * 100.0 / float64(st.PromptTokens)
-				}
-				if cValidOut > 0 && cValidGenMs > 0 {
-					st.AvgTPS = float64(cValidOut) * 1000.0 / float64(cValidGenMs)
-				}
-				st.AvgTTFTMs = int64(math.Round(cAvgTTFT))
-				res.Clients = append(res.Clients, st)
-			}
-		}
-	}
-
-	// 5. Provider rollups (gateway requests with real providers only)
-	provWhere := whereSQL
-	if provWhere == "" {
-		provWhere = "WHERE source != 'session_log' AND provider != ''"
-	} else {
-		provWhere += " AND source != 'session_log' AND provider != ''"
-	}
+	// 4. Provider rollups (directly logged gateway requests with real providers only)
+	provWhere := appendWhereCondition(whereSQL, "provider != ''")
 	provSQL := fmt.Sprintf(`
 		SELECT provider,
 		       COUNT(*),
@@ -1513,7 +1320,7 @@ func (m *Manager) GetChartData(rangeType, providerFilter, modelFilter string, cf
 			}
 		}
 	}
-	pRows, _ := m.db.Query("SELECT DISTINCT provider FROM requests")
+	pRows, _ := m.db.Query("SELECT DISTINCT provider FROM requests WHERE COALESCE(source, 'gateway') != 'session_log'")
 	if pRows != nil {
 		defer pRows.Close()
 		for pRows.Next() {
@@ -1523,7 +1330,7 @@ func (m *Manager) GetChartData(rangeType, providerFilter, modelFilter string, cf
 			}
 		}
 	}
-	mRows, _ := m.db.Query("SELECT DISTINCT model FROM requests")
+	mRows, _ := m.db.Query("SELECT DISTINCT model FROM requests WHERE COALESCE(source, 'gateway') != 'session_log'")
 	if mRows != nil {
 		defer mRows.Close()
 		for mRows.Next() {
@@ -1609,7 +1416,7 @@ func (m *Manager) GetChartData(rangeType, providerFilter, modelFilter string, cf
 		}
 	}
 
-	whereClause := dateFilter
+	whereClause := dateFilter + " AND COALESCE(source, 'gateway') != 'session_log'"
 	if gatewayOnly {
 		whereClause += " AND COALESCE(NULLIF(source, ''), 'gateway') = 'gateway'"
 	}
@@ -1724,17 +1531,14 @@ func (m *Manager) ClearLogs() error {
 			if _, err := m.db.Exec("DELETE FROM requests"); err != nil {
 				return err
 			}
-			_, _ = m.db.Exec("DELETE FROM session_sync_state")
 		}
 	} else {
 		if _, err := m.db.Exec("DELETE FROM requests"); err != nil {
 			return err
 		}
-		_, _ = m.db.Exec("DELETE FROM session_sync_state")
 		_, _ = m.db.Exec("DELETE FROM sqlite_sequence WHERE name='requests'")
 		_, _ = m.db.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
 	}
-	m.lastSyncAt.Store(0)
 	m.mu.Lock()
 	m.healthMap = make(map[string]*model.ProviderHealth)
 	m.mu.Unlock()
@@ -1766,7 +1570,7 @@ func deriveProviderHealthFromModelStatus(prov config.ProviderConfig) model.Provi
 			}
 			continue
 		}
-		if st.Disabled || (!st.Available && strings.HasPrefix(st.Error, "cloud_deprecated:")) {
+		if st.Disabled {
 			continue
 		}
 		if st.UpdatedAt > latestUpdated {

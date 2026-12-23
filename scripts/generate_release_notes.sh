@@ -3,7 +3,7 @@ set -euo pipefail
 
 TAG="${1:?usage: generate_release_notes.sh <tag> [output-file]}"
 OUT="${2:-dist/release/release-notes.md}"
-REPO="${RELEASE_REPO:-open-free-llm-api/openlapwing}"
+REPO="${RELEASE_REPO:-openlapwing/openlapwing}"
 
 PREV_TAG="$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)"
 SECTION="$(awk -v tag="## [${TAG}]" '

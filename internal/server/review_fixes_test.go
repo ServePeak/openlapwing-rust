@@ -12,11 +12,11 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/open-free-llm-api/lapwing/internal/adapter"
-	"github.com/open-free-llm-api/lapwing/internal/agent"
-	"github.com/open-free-llm-api/lapwing/internal/config"
-	"github.com/open-free-llm-api/lapwing/internal/metrics"
-	"github.com/open-free-llm-api/lapwing/internal/router"
+	"github.com/openlapwing/openlapwing/internal/adapter"
+	"github.com/openlapwing/openlapwing/internal/agent"
+	"github.com/openlapwing/openlapwing/internal/config"
+	"github.com/openlapwing/openlapwing/internal/metrics"
+	"github.com/openlapwing/openlapwing/internal/router"
 )
 
 func TestAnthropicMessages_NonStreamStreamToolsAndClaudeAgentTest(t *testing.T) {
@@ -317,7 +317,7 @@ func TestConfigMaskingClearProxySSRFCSRFAndLogsClear(t *testing.T) {
 	if _, err := col.DB().Exec(`INSERT INTO requests (timestamp, date, hour, client, requested_model, provider, model, prompt_tokens, completion_tokens, total_tokens, duration_ms, success, error_msg) VALUES ('2026-01-01 12:00:00', '2026-01-01', '12:00', 'Codex', 'gpt-4.1', 'openai-main', 'gpt-4.1', 10, 20, 30, 50, 1, '')`); err != nil {
 		t.Fatal(err)
 	}
-	if logsBefore := col.QueryLogs(1, 10, "", "", "", "", "", ""); logsBefore.Total != 1 {
+	if logsBefore := col.QueryLogs(1, 10, "", "", "", "", ""); logsBefore.Total != 1 {
 		t.Fatalf("expected 1 log before clear, got %d", logsBefore.Total)
 	}
 	wClear := httptest.NewRecorder()
@@ -327,7 +327,7 @@ func TestConfigMaskingClearProxySSRFCSRFAndLogsClear(t *testing.T) {
 	if wClear.Code != http.StatusOK {
 		t.Fatalf("POST /api/logs/clear failed: %d", wClear.Code)
 	}
-	if logsAfter := col.QueryLogs(1, 10, "", "", "", "", "", ""); logsAfter.Total != 0 {
+	if logsAfter := col.QueryLogs(1, 10, "", "", "", "", ""); logsAfter.Total != 0 {
 		t.Fatalf("expected 0 logs after /api/logs/clear, got %d", logsAfter.Total)
 	}
 

@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/open-free-llm-api/lapwing/internal/model"
+	"github.com/openlapwing/openlapwing/internal/model"
 )
 
 func initMediaTasksSchema(db *sql.DB) error {

@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/open-free-llm-api/lapwing/internal/trace"
+	"github.com/openlapwing/openlapwing/internal/trace"
 )
 
 // resolveCloudflareWorkersAIModelsURL detects Cloudflare Workers AI base URLs

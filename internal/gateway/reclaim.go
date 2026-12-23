@@ -14,9 +14,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/open-free-llm-api/lapwing/internal/cloud"
-	"github.com/open-free-llm-api/lapwing/internal/config"
-	"github.com/open-free-llm-api/lapwing/internal/server"
+	"github.com/openlapwing/openlapwing/internal/config"
+	"github.com/openlapwing/openlapwing/internal/server"
 )
 
 type portListener struct {
@@ -45,16 +44,6 @@ func IsNewerVersion(currentVersion, runningVersion string) bool {
 	return server.CompareSemVer(cur, run) > 0
 }
 
-func hasDeepLinkArg(args []string) bool {
-	prefix := strings.ToLower(cloud.DeepLinkScheme) + "://"
-	for _, arg := range args {
-		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(arg)), prefix) {
-			return true
-		}
-	}
-	return false
-}
-
 func resolveLocalGatewayPort(configPath string) int {
 	portStr := config.DefaultPort
 	if cfg, err := config.LoadConfig(configPath); err == nil && cfg != nil && strings.TrimSpace(cfg.Port) != "" {
@@ -72,20 +61,16 @@ func resolveLocalGatewayPort(configPath string) int {
 // ReclaimOlderDesktopInstance checks before acquiring the desktop single-instance lock whether
 // an older Lapwing version is already running on the configured gateway port.
 //
-// When a strictly older Lapwing instance is detected (and the launch is not a lapwing:// deep-link
-// handoff), it requests graceful shutdown via /api/gateway/stop and waits for the old process to
-// exit completely (freeing both the TCP port and the desktop single-instance lock) before falling
-// back to SIGTERM/SIGKILL.
+// When a strictly older Lapwing instance is detected, it requests graceful shutdown via
+// /api/gateway/stop and waits for the old process to exit completely (freeing both the TCP
+// port and the desktop single-instance lock) before falling back to SIGTERM/SIGKILL.
 //
 // Return values:
 //   - ("", nil): no older version needed to be replaced (normal startup or same/newer instance).
 //   - (oldVersion, nil): older version was stopped cleanly and the new version can take over.
 //   - (oldVersion, err): an older version was detected but could not be stopped; caller should
 //     alert the user to quit the older version manually instead of silently waking it.
-func ReclaimOlderDesktopInstance(configPath, currentVersion string, args []string) (upgradedFrom string, err error) {
-	if hasDeepLinkArg(args) {
-		return "", nil
-	}
+func ReclaimOlderDesktopInstance(configPath, currentVersion string) (upgradedFrom string, err error) {
 	port := resolveLocalGatewayPort(configPath)
 	if port <= 0 {
 		return "", nil

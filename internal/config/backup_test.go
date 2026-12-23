@@ -351,3 +351,56 @@ func TestBackupRedactsMCPStdioArgsAndCredentialQueryParams(t *testing.T) {
 		t.Fatalf("non-secret query param should be preserved: %v", redactedArgs)
 	}
 }
+
+func TestMergeImportedConfigPreservesLocalProviderSettings(t *testing.T) {
+	payg := 12.5
+	monthly := 99.0
+	current := &Config{
+		Providers: []ProviderConfig{
+			{
+				Name:            "kado",
+				Type:            "openai_compatible",
+				BaseURL:         "https://api.kado.so/v1",
+				APIKey:          "sk-local-kado",
+				Models:          []string{"kado"},
+				CustomHeaders:   map[string]string{"X-Kado-Test": "1"},
+				CustomBody:      map[string]json.RawMessage{"safety_identifier": json.RawMessage(`"usr_local"`)},
+				ModelFree:       map[string]bool{"kado": true},
+				Free:            BoolPtr(true),
+				QuotaMode:       "model",
+				APIKeyExpiresAt: "2027-01-01",
+				PaygAmount:      &payg,
+				MonthlyAmount:   &monthly,
+			},
+		},
+	}
+	imported := &BackupPayload{
+		Providers: []ProviderConfig{
+			{
+				Name:    "kado",
+				Type:    "openai_compatible",
+				BaseURL: "https://api.kado.so/v1",
+				Models:  []string{"kado", "kado-mini"},
+			},
+		},
+	}
+
+	merged, err := MergeImportedConfig(current, imported, "merge", false)
+	if err != nil {
+		t.Fatalf("MergeImportedConfig failed: %v", err)
+	}
+	if len(merged.Providers) != 1 {
+		t.Fatalf("expected 1 provider, got %+v", merged.Providers)
+	}
+	p := merged.Providers[0]
+	if p.CustomHeaders["X-Kado-Test"] != "1" || string(p.CustomBody["safety_identifier"]) != `"usr_local"` {
+		t.Fatalf("backup merge dropped local custom request fields: headers=%v body=%v", p.CustomHeaders, p.CustomBody)
+	}
+	if !p.ModelFree["kado"] || p.Free == nil || !*p.Free || p.QuotaMode != "model" || p.APIKeyExpiresAt != "2027-01-01" ||
+		p.PaygAmount == nil || *p.PaygAmount != payg || p.MonthlyAmount == nil || *p.MonthlyAmount != monthly {
+		t.Fatalf("backup merge dropped local provider metadata: %+v", p)
+	}
+	if p.APIKey != "sk-local-kado" {
+		t.Fatalf("expected local API key preserved for matching endpoint, got %q", p.APIKey)
+	}
+}

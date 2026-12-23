@@ -9,31 +9,43 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/open-free-llm-api/lapwing/internal/config"
-	"github.com/open-free-llm-api/lapwing/internal/model"
+	"github.com/openlapwing/openlapwing/internal/config"
+	"github.com/openlapwing/openlapwing/internal/model"
 )
 
 type GoogleAIStudioAdapter struct{}
 
 func buildAIStudioTargetURL(prov config.ProviderConfig, cleanModel string, stream bool) string {
 	action := "generateContent"
-	escapedKey := url.QueryEscape(prov.APIKey)
-	query := "key=" + escapedKey
+	key := strings.TrimSpace(prov.APIKey)
+	query := ""
+	if key != "" {
+		query = "key=" + url.QueryEscape(key)
+	}
 	if stream {
 		action = "streamGenerateContent"
-		query = "alt=sse&key=" + escapedKey
+		if query != "" {
+			query = "alt=sse&" + query
+		} else {
+			query = "alt=sse"
+		}
 	}
 	base := strings.TrimRight(strings.TrimSpace(prov.BaseURL), "/")
 	if base == "" {
 		base = "https://generativelanguage.googleapis.com"
 	}
+	var target string
 	if strings.Contains(base, "/models") {
-		return fmt.Sprintf("%s/%s:%s?%s", base, cleanModel, action, query)
+		target = fmt.Sprintf("%s/%s:%s", base, cleanModel, action)
+	} else if strings.HasSuffix(base, "/v1beta") || strings.HasSuffix(base, "/v1") {
+		target = fmt.Sprintf("%s/models/%s:%s", base, cleanModel, action)
+	} else {
+		target = fmt.Sprintf("%s/v1beta/models/%s:%s", base, cleanModel, action)
 	}
-	if strings.HasSuffix(base, "/v1beta") || strings.HasSuffix(base, "/v1") {
-		return fmt.Sprintf("%s/models/%s:%s?%s", base, cleanModel, action, query)
+	if query != "" {
+		target += "?" + query
 	}
-	return fmt.Sprintf("%s/v1beta/models/%s:%s?%s", base, cleanModel, action, query)
+	return target
 }
 
 func redactQueryKeyErr(err error, apiKey string) error {
@@ -60,6 +72,10 @@ func (a *GoogleAIStudioAdapter) Execute(ctx context.Context, client *http.Client
 	if err != nil {
 		return nil, err
 	}
+	bodyBytes, err = ApplyCustomBody(bodyBytes, prov.CustomBody)
+	if err != nil {
+		return nil, err
+	}
 
 	httpReq, err := http.NewRequestWithContext(ctx, "POST", targetURL, bytes.NewReader(bodyBytes))
 	if err != nil {
@@ -68,6 +84,7 @@ func (a *GoogleAIStudioAdapter) Execute(ctx context.Context, client *http.Client
 	httpReq.Header.Set("Content-Type", "application/json")
 	applyForwardUserAgent(ctx, httpReq)
 	ApplyOpenCodeGoHeaders(ctx, httpReq)
+	ApplyCustomHeaders(httpReq, prov)
 
 	resp, err := client.Do(httpReq)
 	if err != nil {
@@ -96,6 +113,10 @@ func (a *GoogleAIStudioAdapter) ExecuteStream(ctx context.Context, client *http.
 	if err != nil {
 		return nil, err
 	}
+	bodyBytes, err = ApplyCustomBody(bodyBytes, prov.CustomBody)
+	if err != nil {
+		return nil, err
+	}
 
 	httpReq, err := http.NewRequestWithContext(ctx, "POST", targetURL, bytes.NewReader(bodyBytes))
 	if err != nil {
@@ -104,6 +125,7 @@ func (a *GoogleAIStudioAdapter) ExecuteStream(ctx context.Context, client *http.
 	httpReq.Header.Set("Content-Type", "application/json")
 	applyForwardUserAgent(ctx, httpReq)
 	ApplyOpenCodeGoHeaders(ctx, httpReq)
+	ApplyCustomHeaders(httpReq, prov)
 
 	resp, err := client.Do(httpReq)
 	if err != nil {

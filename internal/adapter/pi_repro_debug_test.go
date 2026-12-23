@@ -6,7 +6,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/open-free-llm-api/lapwing/internal/model"
+	"github.com/openlapwing/openlapwing/internal/model"
 )
 
 func TestDebugPiRepro(t *testing.T) {

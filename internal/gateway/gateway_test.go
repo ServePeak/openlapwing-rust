@@ -212,16 +212,13 @@ db_path = %q
 	<-serveErr
 }
 
-func TestGatewaySetupWithOptionsWiresAppModeAndTelemetryLifecycle(t *testing.T) {
+func TestGatewaySetupWithOptionsWiresAppModeLifecycle(t *testing.T) {
 	tmpHome := t.TempDir()
 	tmpData := t.TempDir()
 	t.Setenv("HOME", tmpHome)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmpHome, ".config"))
 	t.Setenv("GATEWAY_HOME", tmpData)
 	t.Setenv("GATEWAY_DATA_DIR", tmpData)
-	t.Setenv("DO_NOT_TRACK", "")
-	t.Setenv("LAPWING_TELEMETRY", "")
-	t.Setenv("LAPWING_TELEMETRY_ENDPOINT", "")
 
 	probeLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -248,29 +245,27 @@ func TestGatewaySetupWithOptionsWiresAppModeAndTelemetryLifecycle(t *testing.T) 
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- gw.Serve(ln) }()
 
-	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/api/telemetry/preview", freePort))
+	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/api/health", freePort))
 	if err != nil {
-		t.Fatalf("GET /api/telemetry/preview failed: %v", err)
+		t.Fatalf("GET /api/health failed: %v", err)
 	}
-	var preview struct {
-		InstallID     string `json:"install_id"`
-		SamplePayload struct {
-			Properties map[string]interface{} `json:"properties"`
-		} `json:"sample_payload"`
+	var health struct {
+		Status  string `json:"status"`
+		AppMode string `json:"app_mode"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&preview); err != nil {
+	if err := json.NewDecoder(resp.Body).Decode(&health); err != nil {
 		_ = resp.Body.Close()
-		t.Fatalf("decode preview: %v", err)
+		t.Fatalf("decode health: %v", err)
 	}
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200, got %d", resp.StatusCode)
 	}
-	if preview.InstallID == "" {
-		t.Fatal("expected non-empty install_id")
+	if health.Status != "ok" {
+		t.Fatalf("expected status=ok, got %q", health.Status)
 	}
-	if preview.SamplePayload.Properties["app_mode"] != "desktop" {
-		t.Fatalf("expected app_mode=desktop, got %v", preview.SamplePayload.Properties["app_mode"])
+	if health.AppMode != "desktop" {
+		t.Fatalf("expected app_mode=desktop, got %q", health.AppMode)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

@@ -10,10 +10,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/open-free-llm-api/lapwing/internal/adapter"
-	"github.com/open-free-llm-api/lapwing/internal/config"
-	"github.com/open-free-llm-api/lapwing/internal/metrics"
-	"github.com/open-free-llm-api/lapwing/internal/router"
+	"github.com/openlapwing/openlapwing/internal/adapter"
+	"github.com/openlapwing/openlapwing/internal/config"
+	"github.com/openlapwing/openlapwing/internal/metrics"
+	"github.com/openlapwing/openlapwing/internal/router"
 )
 
 func postJSONLocal(t *testing.T, handler http.Handler, path string, body interface{}) *httptest.ResponseRecorder {
@@ -295,7 +295,7 @@ func TestBackupEndToEndExportAndImportIntoFreshServer(t *testing.T) {
 	}
 
 	// Verify in-memory config restored providers & secrets without overwriting device port/proxy
-	gotCfg := dstSrv.GetConfig()
+	gotCfg := dstSrv.ConfigSnapshot()
 	if gotCfg.Port != "9400" || gotCfg.ProxyURL != "http://127.0.0.1:9999" {
 		t.Fatalf("local device settings were overwritten: port=%q proxy=%q", gotCfg.Port, gotCfg.ProxyURL)
 	}
@@ -346,8 +346,8 @@ func TestBackupEndToEndExportAndImportIntoFreshServer(t *testing.T) {
 	if !impDevRes.RestartRequired {
 		t.Fatal("expected restart_required=true when imported Port (8399) != listenPort (9400)")
 	}
-	if dstSrv.GetConfig().Port != "8399" || dstSrv.GetConfig().ProxyURL != "http://127.0.0.1:7890" {
-		t.Fatalf("expected device settings updated, got port=%q proxy=%q", dstSrv.GetConfig().Port, dstSrv.GetConfig().ProxyURL)
+	if dstSrv.ConfigSnapshot().Port != "8399" || dstSrv.ConfigSnapshot().ProxyURL != "http://127.0.0.1:7890" {
+		t.Fatalf("expected device settings updated, got port=%q proxy=%q", dstSrv.ConfigSnapshot().Port, dstSrv.ConfigSnapshot().ProxyURL)
 	}
 }
 
@@ -388,7 +388,7 @@ func TestPostConfigPreservesSetupCompletedWhenOmitted(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("partial POST /api/config failed: %d %s", w.Code, w.Body.String())
 	}
-	if !srv.GetConfig().SetupCompleted {
+	if !srv.ConfigSnapshot().SetupCompleted {
 		t.Fatal("partial POST /api/config wiped SetupCompleted to false in memory")
 	}
 	reloaded, err := config.LoadConfig(cfgPath)
@@ -400,7 +400,7 @@ func TestPostConfigPreservesSetupCompletedWhenOmitted(t *testing.T) {
 	}
 }
 
-func TestPostConfigAndBackupImportStripKeylessActiveProviders(t *testing.T) {
+func TestPostConfigAndBackupImportKeepKeylessNonVertexActiveProviders(t *testing.T) {
 	tmpDir := t.TempDir()
 	t.Setenv("HOME", tmpDir)
 	t.Setenv("GATEWAY_DATA_DIR", tmpDir)
@@ -424,24 +424,24 @@ func TestPostConfigAndBackupImportStripKeylessActiveProviders(t *testing.T) {
 	srv := NewServer(cfg, router.NewRouter(cfg, http.DefaultClient, mgr, adapter.NewRegistry()), mgr, http.DefaultClient, nil, cfgPath)
 	handler := srv.Routes()
 
-	// 1. POST /api/config attempting to activate keyless gcp/aistudio/curated alongside keyed + local Ollama
-	//    must strip all keyless remote providers while keeping keyed and local loopback ones active.
+	// 1. POST /api/config activating keyless gcp/aistudio/openai-compatible alongside keyed + local Ollama
+	//    must strip only keyless Vertex providers (gcp), keeping every other provider active.
 	w := postJSONLocal(t, handler, "/api/config", map[string]interface{}{
 		"active_providers": []string{"gcp", "aistudio", "nim-empty", "nim-keyed", "ollama"},
 		"providers": []map[string]interface{}{
 			{"name": "gcp", "type": "gcp_vertex_ai", "auth_type": "api_key", "models": []string{"gemini-2.5-flash"}},
 			{"name": "aistudio", "type": "google_ai_studio", "models": []string{"gemini-2.5-flash"}},
-			{"name": "nim-empty", "type": "openai_chat", "source": "freellm_curated", "base_url": "https://integrate.api.nvidia.com/v1", "models": []string{"meta/llama-3.3-70b-instruct"}},
-			{"name": "nim-keyed", "type": "openai_chat", "source": "freellm_curated", "base_url": "https://integrate.api.nvidia.com/v1", "api_key": "nvapi-valid", "models": []string{"meta/llama-3.3-70b-instruct"}},
+			{"name": "nim-empty", "type": "openai_chat", "source": "manual", "base_url": "https://integrate.api.nvidia.com/v1", "models": []string{"meta/llama-3.3-70b-instruct"}},
+			{"name": "nim-keyed", "type": "openai_chat", "source": "manual", "base_url": "https://integrate.api.nvidia.com/v1", "api_key": "nvapi-valid", "models": []string{"meta/llama-3.3-70b-instruct"}},
 			{"name": "ollama", "type": "openai_chat", "base_url": "http://127.0.0.1:11434/v1", "models": []string{"qwen3:8b"}},
 		},
 	})
 	if w.Code != http.StatusOK {
 		t.Fatalf("POST /api/config failed: %d %s", w.Code, w.Body.String())
 	}
-	gotActive := strings.Join(srv.GetConfig().ActiveProviders, ",")
-	if gotActive != "nim-keyed,ollama" {
-		t.Fatalf("expected active_providers=[nim-keyed ollama], got %v", srv.GetConfig().ActiveProviders)
+	gotActive := strings.Join(srv.ConfigSnapshot().ActiveProviders, ",")
+	if gotActive != "aistudio,nim-empty,nim-keyed,ollama" {
+		t.Fatalf("expected keyless non-Vertex providers preserved, got %v", srv.ConfigSnapshot().ActiveProviders)
 	}
 
 	// Verify SQLite SSOT persisted the sanitized active_providers list.
@@ -449,12 +449,12 @@ func TestPostConfigAndBackupImportStripKeylessActiveProviders(t *testing.T) {
 	if err := config.LoadSecretsAndProvidersFromDB(mgr.DB(), fromDB); err != nil {
 		t.Fatalf("LoadSecretsAndProvidersFromDB failed: %v", err)
 	}
-	if strings.Join(fromDB.ActiveProviders, ",") != "nim-keyed,ollama" {
-		t.Fatalf("SQLite active_providers not sanitized: %v", fromDB.ActiveProviders)
+	if strings.Join(fromDB.ActiveProviders, ",") != "aistudio,nim-empty,nim-keyed,ollama" {
+		t.Fatalf("SQLite active_providers not persisted correctly: %v", fromDB.ActiveProviders)
 	}
 
 	// 2. Export WITHOUT secrets (include_secrets=false) and import into a fresh server in replace mode:
-	//    nim-keyed loses its key in a secretless export, so only local ollama may remain active after import.
+	//    all non-Vertex providers stay active because API keys are optional; only keyless GCP is dropped.
 	wExp := postJSONLocal(t, handler, "/api/backup/export", map[string]interface{}{
 		"include_secrets": false,
 	})
@@ -491,8 +491,8 @@ func TestPostConfigAndBackupImportStripKeylessActiveProviders(t *testing.T) {
 	if wImp.Code != http.StatusOK {
 		t.Fatalf("secretless backup import failed: %d %s", wImp.Code, wImp.Body.String())
 	}
-	if got := strings.Join(dstSrv.GetConfig().ActiveProviders, ","); got != "ollama" {
-		t.Fatalf("expected only local ollama active after secretless backup import, got %v", dstSrv.GetConfig().ActiveProviders)
+	if got := strings.Join(dstSrv.ConfigSnapshot().ActiveProviders, ","); got != "aistudio,nim-empty,nim-keyed,ollama" {
+		t.Fatalf("expected non-Vertex exported providers active after secretless backup import, got %v", dstSrv.ConfigSnapshot().ActiveProviders)
 	}
 
 	// 3. When all providers are manually disabled (non-nil empty ActiveProviders slice),
@@ -504,7 +504,7 @@ func TestPostConfigAndBackupImportStripKeylessActiveProviders(t *testing.T) {
 	if wDisableAll.Code != http.StatusOK {
 		t.Fatalf("disable all providers failed: %d %s", wDisableAll.Code, wDisableAll.Body.String())
 	}
-	if cur := srv.GetConfig().ActiveProviders; cur == nil || len(cur) != 0 {
+	if cur := srv.ConfigSnapshot().ActiveProviders; cur == nil || len(cur) != 0 {
 		t.Fatalf("expected non-nil empty ActiveProviders after disabling all, got %#v", cur)
 	}
 	wPartial := postJSONLocal(t, handler, "/api/config", map[string]interface{}{
@@ -513,7 +513,7 @@ func TestPostConfigAndBackupImportStripKeylessActiveProviders(t *testing.T) {
 	if wPartial.Code != http.StatusOK {
 		t.Fatalf("partial POST /api/config failed: %d %s", wPartial.Code, wPartial.Body.String())
 	}
-	if cur := srv.GetConfig().ActiveProviders; cur == nil || len(cur) != 0 {
+	if cur := srv.ConfigSnapshot().ActiveProviders; cur == nil || len(cur) != 0 {
 		t.Fatalf("partial POST /api/config re-enabled manually disabled providers: %#v", cur)
 	}
 }

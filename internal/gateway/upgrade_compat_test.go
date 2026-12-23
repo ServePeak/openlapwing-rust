@@ -12,17 +12,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/open-free-llm-api/lapwing/internal/adapter"
-	"github.com/open-free-llm-api/lapwing/internal/config"
-	"github.com/open-free-llm-api/lapwing/internal/model"
-	"github.com/open-free-llm-api/lapwing/internal/updater"
+	"github.com/openlapwing/openlapwing/internal/adapter"
+	"github.com/openlapwing/openlapwing/internal/config"
+	"github.com/openlapwing/openlapwing/internal/model"
 
 	_ "modernc.org/sqlite"
 )
 
 // TestUpgradeFromV0116DatabaseAndConfig verifies that an existing v0.1.16 user
 // installation (legacy SQLite schema without modality/media_tasks/mcp_servers,
-// legacy config.toml without telemetry_enabled/setup_completed, legacy
+// legacy config.toml without setup_completed, legacy
 // ui_settings.json, legacy chat-probe failures on multimodal models, and a
 // v0.1.16 encrypted backup without mcp_servers) upgrades cleanly without data
 // loss or regressions.
@@ -37,7 +36,7 @@ func TestUpgradeFromV0116DatabaseAndConfig(t *testing.T) {
 	t.Setenv("GATEWAY_DATA_DIR", dataDir)
 	t.Setenv("GATEWAY_API_KEY", "")
 
-	// 1. Seed exact v0.1.16 config.toml (no telemetry_enabled, no setup_completed).
+	// 1. Seed exact v0.1.16 config.toml (no setup_completed).
 	cfgPath := filepath.Join(dataDir, "config.toml")
 	legacyConfigToml := `host = '127.0.0.1'
 port = '18416'
@@ -177,7 +176,7 @@ providers = []
 	}
 
 	// Verify historical v0.1.16 request migrated cleanly with default modality='chat' and preserves SetupActivity.
-	logsRes := gw.MetricsMgr.QueryLogsWithFilters(1, 20, "", "", "", "", "", "chat", "all", "")
+	logsRes := gw.MetricsMgr.QueryLogsWithFilters(1, 20, "", "", "", "", "chat", "all", "")
 	if logsRes.Total != 1 || len(logsRes.Items) != 1 {
 		t.Fatalf("expected 1 migrated chat log row, got total=%d items=%d", logsRes.Total, len(logsRes.Items))
 	}
@@ -255,20 +254,5 @@ providers = []
 	hcRes := gw.MetricsMgr.TriggerHealthCheck(context.Background(), cfgWithMedia, &http.Client{Timeout: 50 * time.Millisecond}, map[string]adapter.UpstreamAdapter{})
 	if !strings.Contains(hcRes["fal-media"], "SKIPPED") {
 		t.Fatalf("expected pure-media provider to be SKIPPED in TriggerHealthCheck, got %q", hcRes["fal-media"])
-	}
-
-	// Verify updater asset names expected by installed v0.1.16 clients remain intact.
-	expectedAssets := map[[3]string]string{
-		{"desktop", "darwin", "arm64"}:  "openlapwing-desktop-macos.zip",
-		{"desktop", "darwin", "amd64"}:  "openlapwing-desktop-macos.zip",
-		{"desktop", "windows", "amd64"}: "openlapwing-desktop-windows-x64.exe",
-		{"cli", "darwin", "arm64"}:      "openlapwing-cli-macos",
-		{"cli", "linux", "amd64"}:       "openlapwing-cli-linux-x64",
-		{"cli", "windows", "amd64"}:     "openlapwing-cli-windows-x64.exe",
-	}
-	for k, want := range expectedAssets {
-		if got := updater.ExpectedAssetName(k[0], k[1], k[2]); got != want {
-			t.Fatalf("ExpectedAssetName(%v) = %q, want %q", k, got, want)
-		}
 	}
 }

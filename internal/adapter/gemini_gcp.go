@@ -24,8 +24,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/open-free-llm-api/lapwing/internal/config"
-	"github.com/open-free-llm-api/lapwing/internal/model"
+	"github.com/openlapwing/openlapwing/internal/config"
+	"github.com/openlapwing/openlapwing/internal/model"
 )
 
 type GCPVertexAIAdapter struct{}
@@ -511,39 +511,50 @@ func buildGCPAPIKeyTargetURL(prov config.ProviderConfig, cleanModel string, stre
 		return "", err
 	}
 	action := "generateContent"
-	escapedKey := url.QueryEscape(prov.APIKey)
-	query := "key=" + escapedKey
+	key := strings.TrimSpace(prov.APIKey)
+	query := ""
+	if key != "" {
+		query = "key=" + url.QueryEscape(key)
+	}
 	if stream {
 		action = "streamGenerateContent"
-		query = "alt=sse&key=" + escapedKey
+		if query != "" {
+			query = "alt=sse&" + query
+		} else {
+			query = "alt=sse"
+		}
 	}
 	projectID := strings.TrimSpace(prov.ProjectID)
 	if projectID != "" && !gcpProjectIDRegex.MatchString(strings.ToLower(projectID)) {
 		return "", fmt.Errorf("GCP Vertex AI HTTP 400: invalid project_id %q", projectID)
 	}
+	suffix := ""
+	if query != "" {
+		suffix = "?" + query
+	}
 	if base := strings.TrimRight(strings.TrimSpace(prov.BaseURL), "/"); base != "" {
 		if strings.Contains(base, "/models") {
-			return fmt.Sprintf("%s/%s:%s?%s", base, cleanModel, action, query), nil
+			return fmt.Sprintf("%s/%s:%s%s", base, cleanModel, action, suffix), nil
 		}
 		if strings.EqualFold(base, "https://aiplatform.googleapis.com") && location != "global" {
 			base = vertexAIHostForLocation(location)
 		}
 		if projectID == "" {
-			return fmt.Sprintf("%s/v1/publishers/google/models/%s:%s?%s", base, cleanModel, action, query), nil
+			return fmt.Sprintf("%s/v1/publishers/google/models/%s:%s%s", base, cleanModel, action, suffix), nil
 		}
-		return fmt.Sprintf("%s/v1/projects/%s/locations/%s/publishers/google/models/%s:%s?%s",
-			base, projectID, location, cleanModel, action, query), nil
+		return fmt.Sprintf("%s/v1/projects/%s/locations/%s/publishers/google/models/%s:%s%s",
+			base, projectID, location, cleanModel, action, suffix), nil
 	}
 	host := vertexAIHostForLocation(location)
 	if projectID == "" {
 		return fmt.Sprintf(
-			"%s/v1/publishers/google/models/%s:%s?%s",
-			host, cleanModel, action, query,
+			"%s/v1/publishers/google/models/%s:%s%s",
+			host, cleanModel, action, suffix,
 		), nil
 	}
 	return fmt.Sprintf(
-		"%s/v1/projects/%s/locations/%s/publishers/google/models/%s:%s?%s",
-		host, projectID, location, cleanModel, action, query,
+		"%s/v1/projects/%s/locations/%s/publishers/google/models/%s:%s%s",
+		host, projectID, location, cleanModel, action, suffix,
 	), nil
 }
 
@@ -743,6 +754,10 @@ func (a *GCPVertexAIAdapter) Execute(ctx context.Context, client *http.Client, p
 	if err != nil {
 		return nil, err
 	}
+	bodyBytes, err = ApplyCustomBody(bodyBytes, prov.CustomBody)
+	if err != nil {
+		return nil, err
+	}
 
 	httpReq, err := http.NewRequestWithContext(ctx, "POST", targetURL, bytes.NewReader(bodyBytes))
 	if err != nil {
@@ -757,6 +772,7 @@ func (a *GCPVertexAIAdapter) Execute(ctx context.Context, client *http.Client, p
 		httpReq.Header.Set("x-goog-user-project", userProject)
 	}
 	applyForwardUserAgent(ctx, httpReq)
+	ApplyCustomHeaders(httpReq, prov)
 
 	resp, err := client.Do(httpReq)
 	if err != nil {
@@ -788,6 +804,10 @@ func (a *GCPVertexAIAdapter) ExecuteStream(ctx context.Context, client *http.Cli
 	if err != nil {
 		return nil, err
 	}
+	bodyBytes, err = ApplyCustomBody(bodyBytes, prov.CustomBody)
+	if err != nil {
+		return nil, err
+	}
 
 	httpReq, err := http.NewRequestWithContext(ctx, "POST", targetURL, bytes.NewReader(bodyBytes))
 	if err != nil {
@@ -802,6 +822,7 @@ func (a *GCPVertexAIAdapter) ExecuteStream(ctx context.Context, client *http.Cli
 		httpReq.Header.Set("x-goog-user-project", userProject)
 	}
 	applyForwardUserAgent(ctx, httpReq)
+	ApplyCustomHeaders(httpReq, prov)
 
 	resp, err := client.Do(httpReq)
 	if err != nil {

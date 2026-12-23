@@ -124,7 +124,6 @@ func TestGatewayFullBootEmbeddedUIAndAllV017Features(t *testing.T) {
 port = "0"
 default_model = "auto"
 setup_completed = true
-telemetry_enabled = false
 active_providers = ["openai-demo", "fal-demo", "seeapi-demo"]
 
 [[providers]]

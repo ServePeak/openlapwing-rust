@@ -8,10 +8,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/open-free-llm-api/lapwing/internal/adapter"
-	"github.com/open-free-llm-api/lapwing/internal/config"
-	"github.com/open-free-llm-api/lapwing/internal/metrics"
-	"github.com/open-free-llm-api/lapwing/internal/model"
+	"github.com/openlapwing/openlapwing/internal/adapter"
+	"github.com/openlapwing/openlapwing/internal/config"
+	"github.com/openlapwing/openlapwing/internal/metrics"
+	"github.com/openlapwing/openlapwing/internal/model"
 )
 
 // One user request must produce exactly one request log row, however many
@@ -162,7 +162,7 @@ func TestFinalRecordExactlyOneRowPerRequest(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer mgr2.Close()
-			logs := mgr2.QueryLogs(1, 10, "", "", "", "", "all", "")
+			logs := mgr2.QueryLogs(1, 10, "", "", "", "all", "")
 			if logs.Total != 1 || len(logs.Items) != 1 {
 				t.Fatalf("expected exactly 1 log row, got total=%d items=%d", logs.Total, len(logs.Items))
 			}
@@ -214,7 +214,7 @@ func TestFinalRecordNoteUnusableSuccessDoesNotFeedHealth(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer mgr2.Close()
-	logs := mgr2.QueryLogs(1, 10, "", "", "", "", "all", "")
+	logs := mgr2.QueryLogs(1, 10, "", "", "", "all", "")
 	if logs.Total != 1 || len(logs.Items) != 1 || logs.Items[0].Success {
 		t.Fatalf("expected 1 failed log row for unusable-200 terminal failure, got %+v", logs)
 	}

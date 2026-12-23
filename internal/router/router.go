@@ -15,11 +15,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/open-free-llm-api/lapwing/internal/adapter"
-	"github.com/open-free-llm-api/lapwing/internal/config"
-	"github.com/open-free-llm-api/lapwing/internal/metrics"
-	"github.com/open-free-llm-api/lapwing/internal/model"
-	"github.com/open-free-llm-api/lapwing/internal/trace"
+	"github.com/openlapwing/openlapwing/internal/adapter"
+	"github.com/openlapwing/openlapwing/internal/config"
+	"github.com/openlapwing/openlapwing/internal/metrics"
+	"github.com/openlapwing/openlapwing/internal/model"
+	"github.com/openlapwing/openlapwing/internal/trace"
 )
 
 // AffinityRecord binds a session fingerprint to its recently used provider and model.
@@ -470,16 +470,6 @@ func isExplicitDiagnosticProbeClient(client string) bool {
 	return c == "model_test" || c == "provider_test" || c == "health_check"
 }
 
-// providerMissingRequiredCredentials reports whether a cloud-curated provider
-// lacks credentials. (Config boot, POST /api/config, backup import, and cloud
-// sync all enforce HasRequiredCredentials() on ActiveProviders for every
-// provider type; this check provides additional defense-in-depth in routing.)
-func providerMissingRequiredCredentials(p config.ProviderConfig) bool {
-	return p.EffectiveSource() == config.SourceFreeLLMCurated &&
-		strings.TrimSpace(p.APIKey) == "" &&
-		strings.TrimSpace(p.CredentialsJSON) == ""
-}
-
 func (r *Router) findCandidatesForModel(cfg *config.Config, targetModel, cleanModel string, includeDisabled bool) []config.ProviderConfig {
 	providerByName := make(map[string]config.ProviderConfig)
 	for _, p := range cfg.Providers {
@@ -492,7 +482,7 @@ func (r *Router) findCandidatesForModel(cfg *config.Config, targetModel, cleanMo
 	activeNames := effectiveActiveNames(cfg)
 	for _, name := range activeNames {
 		prov, exists := providerByName[name]
-		if !exists || providerMissingRequiredCredentials(prov) || adapter.IsMediaOnlyProviderType(prov.Type) {
+		if !exists || adapter.IsMediaOnlyProviderType(prov.Type) {
 			continue
 		}
 
@@ -715,7 +705,7 @@ func (r *Router) resolveRouteWithOptions(targetModel string, noFallback bool, af
 	var firstFrozenProv *config.ProviderConfig
 	var firstFrozenModel string
 	for _, name := range activeNames {
-		if firstProv, ok := providerByName[name]; ok && !providerMissingRequiredCredentials(firstProv) {
+		if firstProv, ok := providerByName[name]; ok {
 			if fallbackModel, okM := r.getCheapFallbackAvailableModel(cfg, firstProv); okM {
 				if r.pool != nil && r.pool.frozenRemaining(firstProv.Name, now) > 0 {
 					if firstFrozenProv == nil {
@@ -783,11 +773,11 @@ func (e *RateLimitFrozenError) Error() string {
 // RetryAfterDuration lets the HTTP layer emit a Retry-After header.
 func (e *RateLimitFrozenError) RetryAfterDuration() time.Duration { return e.RetryAfter }
 
-// IsRateLimitFrozen identifies freeze errors for telemetry classification.
+// IsRateLimitFrozen identifies freeze errors.
 func (e *RateLimitFrozenError) IsRateLimitFrozen() bool { return true }
 
 // IsLocalFrozenFastFail reports whether this error was rejected locally without
-// making any upstream network call (so telemetry skips inflating upstream 429s).
+// making any upstream network call.
 func (e *RateLimitFrozenError) IsLocalFrozenFastFail() bool { return e.LocalFastFail }
 
 func isFreezeBypassClient(client string) bool {
@@ -806,7 +796,7 @@ func (r *Router) autoPoolAllFrozenError(cfg *config.Config, activeNames []string
 	var minRem time.Duration
 	for _, name := range activeNames {
 		p, ok := providerByName[name]
-		if !ok || providerMissingRequiredCredentials(p) || adapter.IsMediaOnlyProviderType(p.Type) {
+		if !ok || adapter.IsMediaOnlyProviderType(p.Type) {
 			continue
 		}
 		hasVerified := false
@@ -1164,7 +1154,7 @@ func (r *Router) getFallbackCandidates(cfg *config.Config, tried map[string]bool
 		}
 		for _, p := range cfg.Providers {
 			if p.Name == provName {
-				if providerMissingRequiredCredentials(p) || r.pool.frozenRemaining(p.Name, time.Now()) > 0 {
+				if r.pool.frozenRemaining(p.Name, time.Now()) > 0 {
 					break
 				}
 				if verifiedOnly {
@@ -1496,6 +1486,27 @@ func (r *Router) frozenErrorIfQuotaFrozen(lastErr error, tried map[string]bool) 
 	return &RateLimitFrozenError{Providers: names, RetryAfter: minRem, LocalFastFail: false}
 }
 
+// logOutboundProviderRequest reports what will actually be sent to an
+// upstream provider when verbose logging is on. Only the NAMES of custom
+// headers and body fields are logged, never their values, so secrets such as
+// API keys or user identifiers never reach the logs.
+func logOutboundProviderRequest(verbose bool, prov config.ProviderConfig, modelName string) {
+	if !verbose {
+		return
+	}
+	headerNames := make([]string, 0, len(prov.CustomHeaders))
+	for name := range prov.CustomHeaders {
+		headerNames = append(headerNames, name)
+	}
+	sort.Strings(headerNames)
+	bodyNames := make([]string, 0, len(prov.CustomBody))
+	for name := range prov.CustomBody {
+		bodyNames = append(bodyNames, name)
+	}
+	sort.Strings(bodyNames)
+	log.Printf("[Router] outbound provider=%s model=%s custom_headers=%v custom_body=%v", prov.Name, modelName, headerNames, bodyNames)
+}
+
 func (r *Router) ExecuteWithRouting(ctx context.Context, targetModel string, req model.CodexRequest) (*model.ModelResult, error) {
 	cfg := r.getConfig()
 	originalRequestedModel := targetModel
@@ -1618,6 +1629,7 @@ func (r *Router) ExecuteWithRouting(ctx context.Context, targetModel string, req
 
 		startTime := time.Now()
 		releaseLease := r.pool.acquireLease(cand, actualModel)
+		logOutboundProviderRequest(cfg.VerboseLogging, cand, actualModel)
 		res, execErr := adp.Execute(ctx, r.client, cand, actualModel, req)
 		releaseLease()
 		dur := time.Since(startTime)
@@ -1658,6 +1670,9 @@ func (r *Router) ExecuteWithRouting(ctx context.Context, targetModel string, req
 				continue
 			}
 			r.pool.markSuccess(cand.Name, actualModel)
+			if r.pool != nil && res != nil {
+				r.pool.recordTokens(cand, actualModel, int64(res.InputTokens), int64(res.OutputTokens))
+			}
 			if opts.wantTools {
 				r.pool.clearToolRejections(cand.Name, actualModel)
 			}
@@ -1714,11 +1729,15 @@ func (r *Router) ExecuteWithRouting(ctx context.Context, targetModel string, req
 			if altModel := r.getInProviderFallbackModel(cand, actualModel, verifiedOnly); altModel != "" && r.pool.frozenRemaining(cand.Name, time.Now()) == 0 {
 				log.Printf("[Router] rate limited (429) on provider=%s model=%s, retrying with model=%s", cand.Name, actualModel, altModel)
 				startTime2 := time.Now()
+				logOutboundProviderRequest(cfg.VerboseLogging, cand, altModel)
 				res2, execErr2 := adp.Execute(ctx, r.client, cand, altModel, req)
 				dur2 := time.Since(startTime2)
 				execErr2 = trace.Redact(execErr2, redactSecrets...)
 				if execErr2 == nil {
 					r.pool.markSuccess(cand.Name, altModel)
+					if r.pool != nil && res2 != nil {
+						r.pool.recordTokens(cand, altModel, int64(res2.InputTokens), int64(res2.OutputTokens))
+					}
 					applyToolCallRescue(res2, req.Tools)
 					attempts = appendAttempt(attempts, cand.Name, altModel, "ok", http.StatusOK, dur2, nil)
 					res2.ProviderUsed = cand.Name
@@ -1784,6 +1803,7 @@ func (r *Router) ExecuteWithRouting(ctx context.Context, targetModel string, req
 			}
 			startTime := time.Now()
 			releaseLease := r.pool.acquireLease(cand, fallbackModel)
+			logOutboundProviderRequest(cfg.VerboseLogging, cand, fallbackModel)
 			res, execErr := adp.Execute(ctx, r.client, cand, fallbackModel, req)
 			releaseLease()
 			dur := time.Since(startTime)
@@ -1807,6 +1827,9 @@ func (r *Router) ExecuteWithRouting(ctx context.Context, targetModel string, req
 					continue
 				}
 				r.pool.markSuccess(cand.Name, fallbackModel)
+				if r.pool != nil && res != nil {
+					r.pool.recordTokens(cand, fallbackModel, int64(res.InputTokens), int64(res.OutputTokens))
+				}
 				if opts.wantTools {
 					r.pool.clearToolRejections(cand.Name, fallbackModel)
 				}
@@ -2005,6 +2028,7 @@ func (r *Router) ExecuteStreamWithRouting(ctx context.Context, targetModel strin
 			return nil
 		})
 		releaseLease := r.pool.acquireLease(cand, actualModel)
+		logOutboundProviderRequest(cfg.VerboseLogging, cand, actualModel)
 		res, execErr := adp.ExecuteStream(ctx, r.client, cand, actualModel, req, func(chunk model.StreamChunk) error {
 			chunksSent++
 			chunk.ProviderUsed = cand.Name
@@ -2056,6 +2080,9 @@ func (r *Router) ExecuteStreamWithRouting(ctx context.Context, targetModel strin
 				continue
 			}
 			r.pool.markSuccess(cand.Name, actualModel)
+			if r.pool != nil && res != nil {
+				r.pool.recordTokens(cand, actualModel, int64(res.InputTokens), int64(res.OutputTokens))
+			}
 			if opts.wantTools {
 				r.pool.clearToolRejections(cand.Name, actualModel)
 			}
@@ -2130,6 +2157,7 @@ func (r *Router) ExecuteStreamWithRouting(ctx context.Context, targetModel strin
 					return nil
 				})
 				releaseLease2 := r.pool.acquireLease(cand, altModel)
+				logOutboundProviderRequest(cfg.VerboseLogging, cand, altModel)
 				res2, execErr2 := adp.ExecuteStream(ctx, r.client, cand, altModel, req, func(chunk model.StreamChunk) error {
 					chunk.ProviderUsed = cand.Name
 					chunk.ExecutedModel = altModel
@@ -2145,6 +2173,9 @@ func (r *Router) ExecuteStreamWithRouting(ctx context.Context, targetModel strin
 				execErr2 = trace.Redact(execErr2, redactSecrets...)
 				if execErr2 == nil {
 					r.pool.markSuccess(cand.Name, altModel)
+					if r.pool != nil && res2 != nil {
+						r.pool.recordTokens(cand, altModel, int64(res2.InputTokens), int64(res2.OutputTokens))
+					}
 					if opts.wantTools {
 						r.pool.clearToolRejections(cand.Name, altModel)
 					}
@@ -2230,6 +2261,7 @@ func (r *Router) ExecuteStreamWithRouting(ctx context.Context, targetModel strin
 				return nil
 			})
 			releaseLease := r.pool.acquireLease(cand, fallbackModel)
+			logOutboundProviderRequest(cfg.VerboseLogging, cand, fallbackModel)
 			res, execErr := adp.ExecuteStream(ctx, r.client, cand, fallbackModel, req, func(chunk model.StreamChunk) error {
 				chunksSent++
 				chunk.ProviderUsed = cand.Name
@@ -2266,6 +2298,9 @@ func (r *Router) ExecuteStreamWithRouting(ctx context.Context, targetModel strin
 					continue
 				}
 				r.pool.markSuccess(cand.Name, fallbackModel)
+				if r.pool != nil && res != nil {
+					r.pool.recordTokens(cand, fallbackModel, int64(res.InputTokens), int64(res.OutputTokens))
+				}
 				if opts.wantTools {
 					r.pool.clearToolRejections(cand.Name, fallbackModel)
 				}

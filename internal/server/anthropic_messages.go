@@ -9,8 +9,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/open-free-llm-api/lapwing/internal/model"
-	"github.com/open-free-llm-api/lapwing/internal/telemetry"
+	"github.com/openlapwing/openlapwing/internal/model"
 )
 
 type anthropicMessagesRequest struct {
@@ -663,7 +662,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	cfg := s.GetConfig()
+	cfg := s.ConfigSnapshot()
 	codexReq := convertAnthropicToCodexRequest(anthReq, cfg.DefaultModel)
 	codexReq.Client = detectClient(r, false)
 	if codexReq.Client == "OpenAI Client" || codexReq.Client == "" {
@@ -690,7 +689,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	res, err := s.executeLLMWithTelemetry(r.Context(), telemetry.ProtocolAnthropicMessages, codexReq)
+	res, err := s.router.ExecuteWithRouting(r.Context(), codexReq.Model, codexReq)
 	if err != nil {
 		s.prepareFrozenErrorResponse(w, r, err)
 		statusCode, errType, _ := classifyUpstreamError(err)
@@ -941,7 +940,7 @@ func (s *Server) handleAnthropicStream(w http.ResponseWriter, r *http.Request, c
 		}
 	}()
 
-	res, err := s.executeLLMStreamWithTelemetry(r.Context(), telemetry.ProtocolAnthropicMessages, codexReq, func(chunk model.StreamChunk) error {
+	res, err := s.router.ExecuteStreamWithRouting(r.Context(), codexReq.Model, codexReq, func(chunk model.StreamChunk) error {
 		streamMu.Lock()
 		defer streamMu.Unlock()
 

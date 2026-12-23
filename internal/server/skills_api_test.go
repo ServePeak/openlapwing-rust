@@ -14,7 +14,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/open-free-llm-api/lapwing/internal/agent"
+	"github.com/openlapwing/openlapwing/internal/agent"
 )
 
 func TestSkillsAPI(t *testing.T) {

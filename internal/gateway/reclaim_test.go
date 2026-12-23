@@ -237,7 +237,7 @@ func TestIsNewerVersion(t *testing.T) {
 	}
 }
 
-func TestReclaimOlderDesktopInstanceVersionAndDeepLinkGuards(t *testing.T) {
+func TestReclaimOlderDesktopInstanceVersionGuards(t *testing.T) {
 	tmpHome := t.TempDir()
 	tmpData := t.TempDir()
 	t.Setenv("HOME", tmpHome)
@@ -285,23 +285,19 @@ func TestReclaimOlderDesktopInstanceVersionAndDeepLinkGuards(t *testing.T) {
 	}
 
 	// Same version must NOT stop running instance.
-	if from, err := ReclaimOlderDesktopInstance(cfgPath, "0.1.7", nil); err != nil || from != "" {
+	if from, err := ReclaimOlderDesktopInstance(cfgPath, "0.1.7"); err != nil || from != "" {
 		t.Fatalf("same version should not reclaim running instance, got from=%q err=%v", from, err)
 	}
 	// Older version accidentally launched must NOT stop newer running instance.
-	if from, err := ReclaimOlderDesktopInstance(cfgPath, "0.1.6", nil); err != nil || from != "" {
+	if from, err := ReclaimOlderDesktopInstance(cfgPath, "0.1.6"); err != nil || from != "" {
 		t.Fatalf("older version should not reclaim newer running instance, got from=%q err=%v", from, err)
-	}
-	// Deep-link launch must hand off via single-instance lock without stopping the running instance.
-	if from, err := ReclaimOlderDesktopInstance(cfgPath, "0.1.8", []string{"lapwing://v1/import?data=abc"}); err != nil || from != "" {
-		t.Fatalf("deep-link launch should not reclaim running instance, got from=%q err=%v", from, err)
 	}
 	if got := stopCalls.Load(); got != 0 {
 		t.Fatalf("expected 0 stop requests for guarded launches, got %d", got)
 	}
 
 	// Strictly newer normal launch MUST gracefully stop 0.1.7 and report upgradedFrom="0.1.7".
-	from, err := ReclaimOlderDesktopInstance(cfgPath, "0.1.8", nil)
+	from, err := ReclaimOlderDesktopInstance(cfgPath, "0.1.8")
 	if err != nil || from != "0.1.7" {
 		t.Fatalf("expected newer version to replace 0.1.7, got from=%q err=%v", from, err)
 	}

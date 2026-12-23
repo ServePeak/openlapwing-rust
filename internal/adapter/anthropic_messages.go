@@ -10,8 +10,8 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/open-free-llm-api/lapwing/internal/config"
-	"github.com/open-free-llm-api/lapwing/internal/model"
+	"github.com/openlapwing/openlapwing/internal/config"
+	"github.com/openlapwing/openlapwing/internal/model"
 )
 
 type AnthropicMessagesAdapter struct{}
@@ -691,6 +691,10 @@ func (a *AnthropicMessagesAdapter) Execute(ctx context.Context, client *http.Cli
 	if err != nil {
 		return nil, err
 	}
+	bodyBytes, err = ApplyCustomBody(bodyBytes, prov.CustomBody)
+	if err != nil {
+		return nil, err
+	}
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(bodyBytes))
 	if err != nil {
@@ -704,6 +708,7 @@ func (a *AnthropicMessagesAdapter) Execute(ctx context.Context, client *http.Cli
 	applyForwardUserAgent(ctx, httpReq)
 	applyForwardAnthropicBeta(ctx, httpReq)
 	ApplyOpenCodeGoHeaders(ctx, httpReq)
+	ApplyCustomHeaders(httpReq, prov)
 
 	resp, err := client.Do(httpReq)
 	if err != nil {
@@ -788,6 +793,10 @@ func (a *AnthropicMessagesAdapter) ExecuteStream(ctx context.Context, client *ht
 	if err != nil {
 		return nil, err
 	}
+	bodyBytes, err = ApplyCustomBody(bodyBytes, prov.CustomBody)
+	if err != nil {
+		return nil, err
+	}
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(bodyBytes))
 	if err != nil {
@@ -802,6 +811,7 @@ func (a *AnthropicMessagesAdapter) ExecuteStream(ctx context.Context, client *ht
 	applyForwardUserAgent(ctx, httpReq)
 	applyForwardAnthropicBeta(ctx, httpReq)
 	ApplyOpenCodeGoHeaders(ctx, httpReq)
+	ApplyCustomHeaders(httpReq, prov)
 
 	resp, err := client.Do(httpReq)
 	if err != nil {

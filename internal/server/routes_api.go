@@ -7,14 +7,15 @@ import (
 	"strings"
 	"time"
 
-	"github.com/open-free-llm-api/lapwing/internal/adapter"
-	"github.com/open-free-llm-api/lapwing/internal/config"
-	"github.com/open-free-llm-api/lapwing/internal/router"
+	"github.com/openlapwing/openlapwing/internal/adapter"
+	"github.com/openlapwing/openlapwing/internal/config"
+	"github.com/openlapwing/openlapwing/internal/router"
 )
 
 type RouteTargetStatus struct {
 	Provider          string   `json:"provider,omitempty"`
 	Model             string   `json:"model"`
+	Route             string   `json:"route,omitempty"`
 	Enabled           bool     `json:"enabled"`
 	Available         bool     `json:"available"`
 	MatchedProviders  []string `json:"matched_providers,omitempty"`
@@ -24,26 +25,32 @@ type RouteTargetStatus struct {
 	FrozenRemainingMs int64    `json:"frozen_remaining_ms,omitempty"`
 	FrozenUntilUnixMs int64    `json:"frozen_until_unix_ms,omitempty"`
 	FrozenReason      string   `json:"frozen_reason,omitempty"`
+	// leafTargets holds expanded leaf targets for nested-route references
+	// (modality inference and route metadata only; not serialized).
+	leafTargets []config.RouteTarget
 }
 
 type RouteStatusItem struct {
-	ID                string              `json:"id"`
-	Description       string              `json:"description,omitempty"`
-	Strategy          string              `json:"strategy"`
-	Enabled           bool                `json:"enabled"`
-	Builtin           bool                `json:"builtin"`
-	OverridesModel    bool                `json:"overrides_model"`
-	Available         bool                `json:"available"`
-	AllFrozen         bool                `json:"all_frozen,omitempty"`
-	FrozenRemainingMs int64               `json:"frozen_remaining_ms,omitempty"`
-	AvailableTargets  int                 `json:"available_targets"`
-	EnabledTargets    int                 `json:"enabled_targets"`
-	TotalTargets      int                 `json:"total_targets"`
-	PoolProviders     int                 `json:"pool_providers,omitempty"`
-	PoolModels        int                 `json:"pool_models,omitempty"`
-	Modality          string              `json:"modality,omitempty"`
-	Modalities        []string            `json:"modalities,omitempty"`
-	Targets           []RouteTargetStatus `json:"targets"`
+	ID                string `json:"id"`
+	Description       string `json:"description,omitempty"`
+	Strategy          string `json:"strategy"`
+	Enabled           bool   `json:"enabled"`
+	Builtin           bool   `json:"builtin"`
+	OverridesModel    bool   `json:"overrides_model"`
+	Available         bool   `json:"available"`
+	AllFrozen         bool   `json:"all_frozen,omitempty"`
+	FrozenRemainingMs int64  `json:"frozen_remaining_ms,omitempty"`
+	AvailableTargets  int    `json:"available_targets"`
+	EnabledTargets    int    `json:"enabled_targets"`
+	TotalTargets      int    `json:"total_targets"`
+	PoolProviders     int    `json:"pool_providers,omitempty"`
+	PoolModels        int    `json:"pool_models,omitempty"`
+	// ContextLength is the minimum known context window across the route's
+	// resolved targets (unknown contexts are ignored); omitted when none is known.
+	ContextLength int                 `json:"context_length,omitempty"`
+	Modality      string              `json:"modality,omitempty"`
+	Modalities    []string            `json:"modalities,omitempty"`
+	Targets       []RouteTargetStatus `json:"targets"`
 }
 
 // MediaPoolStatus summarizes the live built-in "auto" pool for a single
@@ -63,9 +70,20 @@ func inferRouteModalities(isAuto bool, strategy string, targets []RouteTargetSta
 	collect := func(onlyEnabled bool) []string {
 		seen := make(map[string]bool)
 		out := make([]string, 0, len(targets))
+		addModel := func(m string) {
+			mod := string(config.DetectModelModality(m))
+			if !seen[mod] {
+				seen[mod] = true
+				out = append(out, mod)
+			}
+		}
+		_ = addModel
 		for _, t := range targets {
 			if onlyEnabled && !t.Enabled {
 				continue
+			}
+			for _, leaf := range t.leafTargets {
+				addModel(leaf.Model)
 			}
 			m := strings.TrimSpace(t.Model)
 			if m == "" {
@@ -175,6 +193,42 @@ func evaluateRoutesStatusWithFrozen(cfg *config.Config, autoPool []router.AutoPo
 	}
 	activePoolProviders, activePoolModels := router.CountVerifiedAutoPool(cfg)
 
+	routeByLower := make(map[string]config.RouteConfig, len(cfg.Routes))
+	for _, rc := range cfg.Routes {
+		norm := config.NormalizeRoute(rc)
+		routeByLower[strings.ToLower(norm.ID)] = norm
+	}
+	// collectLeafTargets expands nested route references (depth-capped and
+	// cycle-guarded) into concrete provider/model targets for status display.
+	var collectLeafTargets func(routeID string, visited map[string]bool, depth int) []config.RouteTarget
+	collectLeafTargets = func(routeID string, visited map[string]bool, depth int) []config.RouteTarget {
+		if depth > 10 || strings.EqualFold(strings.TrimSpace(routeID), "auto") {
+			return nil
+		}
+		key := strings.ToLower(strings.TrimSpace(routeID))
+		if visited[key] {
+			return nil
+		}
+		nested, ok := routeByLower[key]
+		if !ok || !nested.IsEnabled() {
+			return nil
+		}
+		visited[key] = true
+		defer delete(visited, key)
+		var out []config.RouteTarget
+		for _, lt := range nested.Targets {
+			if !lt.IsEnabled() {
+				continue
+			}
+			if strings.TrimSpace(lt.Route) != "" {
+				out = append(out, collectLeafTargets(lt.Route, visited, depth+1)...)
+				continue
+			}
+			out = append(out, lt)
+		}
+		return out
+	}
+
 	effective := cfg.EffectiveRoutes()
 	items := make([]RouteStatusItem, 0, len(effective))
 	for _, rc := range effective {
@@ -189,6 +243,7 @@ func evaluateRoutesStatusWithFrozen(cfg *config.Config, autoPool []router.AutoPo
 			ts := RouteTargetStatus{
 				Provider: t.Provider,
 				Model:    t.Model,
+				Route:    strings.TrimSpace(t.Route),
 				Enabled:  tEnabled,
 			}
 			if !tEnabled {
@@ -197,6 +252,69 @@ func evaluateRoutesStatusWithFrozen(cfg *config.Config, autoPool []router.AutoPo
 				continue
 			}
 			enabledCount++
+
+			if strings.TrimSpace(t.Route) != "" {
+				refLower := strings.ToLower(strings.TrimSpace(t.Route))
+				nested, exists := routeByLower[refLower]
+				switch {
+				case strings.EqualFold(strings.TrimSpace(t.Route), "auto") || !exists:
+					ts.Reason = "route_missing"
+				case !nested.IsEnabled():
+					ts.Reason = "route_disabled"
+				default:
+					leaves := collectLeafTargets(t.Route, map[string]bool{}, 0)
+					var matched []string
+					var unfrozen []string
+					var minFrozen router.FrozenProviderStatus
+					hasMinFrozen := false
+					for _, leaf := range leaves {
+						ts.leafTargets = append(ts.leafTargets, leaf)
+						candidates := []config.ProviderConfig{}
+						if leaf.Provider != "" {
+							if p, ok := providerByLower[strings.ToLower(leaf.Provider)]; ok {
+								candidates = append(candidates, p)
+							}
+						} else {
+							candidates = cfg.Providers
+						}
+						for _, p := range candidates {
+							if !activeSet[strings.ToLower(p.Name)] || !p.HasRequiredCredentials() {
+								continue
+							}
+							if ok, exact := providerOffersModel(p, leaf.Model); ok && !isProviderModelDisabled(p, exact) {
+								matched = append(matched, p.Name)
+								if fp, isFrozen := frozenByLower[strings.ToLower(p.Name)]; isFrozen {
+									if !hasMinFrozen || fp.RemainingMs < minFrozen.RemainingMs {
+										minFrozen = fp
+										hasMinFrozen = true
+									}
+								} else {
+									unfrozen = append(unfrozen, p.Name)
+								}
+							}
+						}
+					}
+					if len(unfrozen) > 0 {
+						ts.Available = true
+						ts.MatchedProviders = unfrozen
+						availCount++
+					} else if len(matched) > 0 && hasMinFrozen {
+						ts.Available = false
+						ts.MatchedProviders = matched
+						ts.Reason = "frozen"
+						ts.Frozen = true
+						ts.FrozenRemainingMs = minFrozen.RemainingMs
+						ts.FrozenUntilUnixMs = minFrozen.UntilUnixMs
+						ts.FrozenReason = minFrozen.Reason
+					} else if len(leaves) == 0 {
+						ts.Reason = "route_disabled"
+					} else {
+						ts.Reason = "no_matching_provider"
+					}
+				}
+				targetStatuses = append(targetStatuses, ts)
+				continue
+			}
 
 			if t.Provider != "" {
 				p, exists := providerByLower[strings.ToLower(t.Provider)]
@@ -336,6 +454,9 @@ func evaluateRoutesStatusWithFrozen(cfg *config.Config, autoPool []router.AutoPo
 		}
 
 		primaryMod, mods := inferRouteModalities(isAuto, strategy, targetStatuses)
+		// Reuse the same min-of-known-context aggregation as /v1/models route
+		// entries so the Routes page shows the route-level context window.
+		contextLength, _ := routeTargetModelMetadata(cfg, targetStatuses)
 		items = append(items, RouteStatusItem{
 			ID:                rc.ID,
 			Description:       rc.Description,
@@ -351,6 +472,7 @@ func evaluateRoutesStatusWithFrozen(cfg *config.Config, autoPool []router.AutoPo
 			TotalTargets:      len(targetStatuses),
 			PoolProviders:     poolProviders,
 			PoolModels:        poolModels,
+			ContextLength:     contextLength,
 			Modality:          primaryMod,
 			Modalities:        mods,
 			Targets:           targetStatuses,
@@ -359,7 +481,121 @@ func evaluateRoutesStatusWithFrozen(cfg *config.Config, autoPool []router.AutoPo
 	return items
 }
 
-func buildRouteModelEntry(item RouteStatusItem, now int64, activeProviders []string) map[string]interface{} {
+// routeTargetModelMetadata aggregates the smallest known context window and the
+// cheapest known price across a route's resolved provider/model targets. The
+// context window is the minimum known value because a route can only serve as
+// much context as its smallest target; targets with an unknown context are
+// skipped rather than treated as zero. It is best-effort: unresolved targets
+// simply contribute nothing.
+func routeTargetModelMetadata(cfg *config.Config, targets []RouteTargetStatus) (int, *config.ModelPrice) {
+	if cfg == nil || len(targets) == 0 {
+		return 0, nil
+	}
+	byName := make(map[string]*config.ProviderConfig, len(cfg.Providers))
+	for i := range cfg.Providers {
+		byName[strings.ToLower(cfg.Providers[i].Name)] = &cfg.Providers[i]
+	}
+	minContext := 0
+	hasContext := false
+	seenContext := make(map[string]bool)
+	var cheapest *config.ModelPrice
+	cheapestSum := 0.0
+	hasPrice := false
+	addContext := func(providerName, modelID string) {
+		p := byName[strings.ToLower(strings.TrimSpace(providerName))]
+		if p == nil || modelID == "" {
+			return
+		}
+		ctx := p.ModelContext[modelID]
+		if ctx <= 0 {
+			return
+		}
+		key := strings.ToLower(p.Name) + "\x00" + modelID
+		if seenContext[key] {
+			return
+		}
+		seenContext[key] = true
+		if !hasContext || ctx < minContext {
+			minContext = ctx
+			hasContext = true
+		}
+	}
+	addPrice := func(providerName, modelID string) {
+		p := byName[strings.ToLower(strings.TrimSpace(providerName))]
+		if p == nil || modelID == "" {
+			return
+		}
+		price, ok := p.ModelPricing[modelID]
+		if !ok {
+			return
+		}
+		sum := 0.0
+		known := false
+		if price.InputPer1M != nil {
+			sum += *price.InputPer1M
+			known = true
+		}
+		if price.OutputPer1M != nil {
+			sum += *price.OutputPer1M
+			known = true
+		}
+		if known && (!hasPrice || sum < cheapestSum) {
+			cp := price.Clone()
+			cheapest = &cp
+			cheapestSum = sum
+			hasPrice = true
+		}
+	}
+	// eachProvider calls fn for every provider that can serve modelID: the
+	// pinned provider when one is set, otherwise every provider listing it.
+	eachProvider := func(providerName, modelID string, fn func(providerName, modelID string)) {
+		if modelID == "" {
+			return
+		}
+		if strings.TrimSpace(providerName) != "" {
+			if p := byName[strings.ToLower(strings.TrimSpace(providerName))]; p != nil {
+				fn(p.Name, modelID)
+			}
+			return
+		}
+		for i := range cfg.Providers {
+			p := &cfg.Providers[i]
+			for _, m := range p.Models {
+				if strings.EqualFold(m, modelID) {
+					fn(p.Name, modelID)
+				}
+			}
+		}
+	}
+	addResolved := func(providerName, modelID string) {
+		eachProvider(providerName, modelID, func(pName, mID string) {
+			addContext(pName, mID)
+			addPrice(pName, mID)
+		})
+	}
+	for _, t := range targets {
+		if !t.Enabled {
+			continue
+		}
+		if len(t.leafTargets) > 0 {
+			// Nested route reference: aggregate its expanded final targets.
+			for _, leaf := range t.leafTargets {
+				eachProvider(leaf.Provider, leaf.Model, addContext)
+			}
+			continue
+		}
+		if len(t.MatchedProviders) > 0 {
+			for _, mp := range t.MatchedProviders {
+				addResolved(mp, t.Model)
+			}
+			continue
+		}
+		addResolved(t.Provider, t.Model)
+	}
+	return minContext, cheapest
+}
+
+func buildRouteModelEntry(item RouteStatusItem, now int64, cfg *config.Config) map[string]interface{} {
 	providers := make([]string, 0)
 	seen := make(map[string]bool)
 	if item.Builtin && item.Strategy == config.RouteStrategyAutoPool {
@@ -409,7 +645,9 @@ func buildRouteModelEntry(item RouteStatusItem, now int64, activeProviders []str
 				if !t.Enabled {
 					continue
 				}
-				if t.Provider != "" {
+				if t.Route != "" {
+					parts = append(parts, "route:"+t.Route)
+				} else if t.Provider != "" {
 					parts = append(parts, t.Provider+"/"+t.Model)
 				} else {
 					parts = append(parts, t.Model)
@@ -452,11 +690,13 @@ func buildRouteModelEntry(item RouteStatusItem, now int64, activeProviders []str
 	if item.Builtin {
 		entry["is_auto"] = true
 	}
+	minContext, cheapest := routeTargetModelMetadata(cfg, item.Targets)
+	applyModelMetadata(entry, minContext, cheapest)
 	return entry
 }
 
 func (s *Server) persistRoutes(nextRoutes []config.RouteConfig) (*config.Config, error) {
-	curCfg := s.GetConfig()
+	curCfg := s.ConfigSnapshot()
 	updated := curCfg.Clone()
 	updated.Routes = config.NormalizeRoutes(nextRoutes)
 
@@ -549,7 +789,7 @@ func (s *Server) handleAPIRoutes(w http.ResponseWriter, r *http.Request) {
 
 	switch r.Method {
 	case http.MethodGet:
-		cfg := s.GetConfig()
+		cfg := s.ConfigSnapshot()
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{
 			"routes":           s.currentRoutesStatus(cfg),
 			"media_pools":      s.currentMediaPools(cfg),
@@ -574,7 +814,7 @@ func (s *Server) handleAPIRoutes(w http.ResponseWriter, r *http.Request) {
 		}
 
 		s.configWriteMu.Lock()
-		curCfg := s.GetConfig()
+		curCfg := s.ConfigSnapshot()
 		for _, existing := range curCfg.Routes {
 			if strings.EqualFold(strings.TrimSpace(existing.ID), incoming.ID) {
 				s.configWriteMu.Unlock()
@@ -592,7 +832,6 @@ func (s *Server) handleAPIRoutes(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		syncedRunning := s.syncConfiguredAgentsWithPrev(curCfg, updated)
-		s.trackRouteSaved(incoming.EffectiveStrategy(), len(incoming.Targets))
 		w.WriteHeader(http.StatusCreated)
 		resp := map[string]interface{}{
 			"status": "ok",
@@ -633,7 +872,7 @@ func (s *Server) handleAPIRoutes(w http.ResponseWriter, r *http.Request) {
 		}
 
 		s.configWriteMu.Lock()
-		curCfg := s.GetConfig()
+		curCfg := s.ConfigSnapshot()
 		next := make([]config.RouteConfig, 0, len(curCfg.Routes)+1)
 		replaced := false
 		for _, existing := range curCfg.Routes {
@@ -666,7 +905,6 @@ func (s *Server) handleAPIRoutes(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		syncedRunning := s.syncConfiguredAgentsWithPrev(curCfg, updated)
-		s.trackRouteSaved(incoming.EffectiveStrategy(), len(incoming.Targets))
 		resp := map[string]interface{}{
 			"status": "ok",
 			"routes": s.currentRoutesStatus(updated),
@@ -689,7 +927,7 @@ func (s *Server) handleAPIRoutes(w http.ResponseWriter, r *http.Request) {
 		}
 
 		s.configWriteMu.Lock()
-		curCfg := s.GetConfig()
+		curCfg := s.ConfigSnapshot()
 		next := make([]config.RouteConfig, 0, len(curCfg.Routes))
 		removed := false
 		for _, existing := range curCfg.Routes {
@@ -775,7 +1013,7 @@ func (s *Server) handleAPIProviderUnfreeze(w http.ResponseWriter, r *http.Reques
 		}
 	}
 	if s.metrics != nil {
-		cfg := s.GetConfig()
+		cfg := s.ConfigSnapshot()
 		for _, p := range cfg.Providers {
 			if unfreezeAll || strings.EqualFold(p.Name, prov) {
 				s.metrics.SyncProviderHealthFromModelStatus(p)

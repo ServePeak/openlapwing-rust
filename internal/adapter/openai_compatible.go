@@ -10,8 +10,8 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/open-free-llm-api/lapwing/internal/config"
-	"github.com/open-free-llm-api/lapwing/internal/model"
+	"github.com/openlapwing/openlapwing/internal/config"
+	"github.com/openlapwing/openlapwing/internal/model"
 )
 
 type OpenAICompatibleAdapter struct{}
@@ -582,6 +582,10 @@ func (a *OpenAICompatibleAdapter) Execute(ctx context.Context, client *http.Clie
 	if err != nil {
 		return nil, err
 	}
+	bodyBytes, err = ApplyCustomBody(bodyBytes, prov.CustomBody)
+	if err != nil {
+		return nil, err
+	}
 
 	httpReq, err := http.NewRequestWithContext(ctx, "POST", targetURL, bytes.NewReader(bodyBytes))
 	if err != nil {
@@ -593,6 +597,7 @@ func (a *OpenAICompatibleAdapter) Execute(ctx context.Context, client *http.Clie
 	httpReq.Header.Set("Content-Type", "application/json")
 	applyForwardUserAgent(ctx, httpReq)
 	ApplyOpenCodeGoHeaders(ctx, httpReq)
+	ApplyCustomHeaders(httpReq, prov)
 
 	resp, err := client.Do(httpReq)
 	if err != nil {
@@ -695,6 +700,10 @@ func (a *OpenAICompatibleAdapter) ExecuteStream(ctx context.Context, client *htt
 	if err != nil {
 		return nil, err
 	}
+	bodyBytes, err = ApplyCustomBody(bodyBytes, prov.CustomBody)
+	if err != nil {
+		return nil, err
+	}
 
 	httpReq, err := http.NewRequestWithContext(ctx, "POST", targetURL, bytes.NewReader(bodyBytes))
 	if err != nil {
@@ -706,6 +715,7 @@ func (a *OpenAICompatibleAdapter) ExecuteStream(ctx context.Context, client *htt
 	httpReq.Header.Set("Content-Type", "application/json")
 	applyForwardUserAgent(ctx, httpReq)
 	ApplyOpenCodeGoHeaders(ctx, httpReq)
+	ApplyCustomHeaders(httpReq, prov)
 
 	resp, err := client.Do(httpReq)
 	if err != nil {

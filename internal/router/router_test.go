@@ -10,9 +10,9 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/open-free-llm-api/lapwing/internal/adapter"
-	"github.com/open-free-llm-api/lapwing/internal/config"
-	"github.com/open-free-llm-api/lapwing/internal/model"
+	"github.com/openlapwing/openlapwing/internal/adapter"
+	"github.com/openlapwing/openlapwing/internal/config"
+	"github.com/openlapwing/openlapwing/internal/model"
 )
 
 func TestCacheAffinityAndAutoRouting(t *testing.T) {
@@ -299,98 +299,6 @@ func TestRouterRespectsExplicitModelsAutoFallbackAndNonRetryableStreamErrors(t *
 	}
 	if !isQuotaExhausted(errors.New("GCP Vertex AI HTTP 429: too many requests")) {
 		t.Fatal("real HTTP 429 must trigger isQuotaExhausted")
-	}
-}
-
-func TestRouterSkipsKeylessCuratedProviders(t *testing.T) {
-	cfg := &config.Config{
-		DefaultModel:    "shared-model",
-		ActiveProviders: []string{"freellm-nvidia-nim", "freellm-openrouter", "local-ollama"},
-		Providers: []config.ProviderConfig{
-			{
-				Name:    "freellm-nvidia-nim",
-				Source:  config.SourceFreeLLMCurated,
-				Type:    "openai_chat",
-				BaseURL: "https://integrate.api.nvidia.com/v1",
-				APIKey:  "",
-				Models:  []string{"shared-model", "nim-only"},
-			},
-			{
-				Name:    "freellm-openrouter",
-				Source:  config.SourceFreeLLMCurated,
-				Type:    "openai_chat",
-				BaseURL: "https://openrouter.ai/api/v1",
-				APIKey:  "sk-or-configured",
-				Models:  []string{"shared-model"},
-				ModelStatus: map[string]config.ModelHealth{
-					"shared-model": {Available: true},
-				},
-			},
-			{
-				Name:    "local-ollama",
-				Source:  config.SourceManual,
-				Type:    "openai_chat",
-				BaseURL: "http://127.0.0.1:11434/v1",
-				APIKey:  "",
-				Models:  []string{"local-llama"},
-			},
-		},
-		Routes: []config.RouteConfig{
-			{
-				ID:       "coding",
-				Strategy: config.RouteStrategyPriority,
-				Targets: []config.RouteTarget{
-					{Provider: "freellm-nvidia-nim", Model: "shared-model"},
-					{Provider: "freellm-openrouter", Model: "shared-model"},
-				},
-			},
-		},
-	}
-
-	r := NewRouter(cfg, nil, nil, adapter.NewRegistry())
-
-	// Direct model resolution must skip keyless curated provider and pick keyed provider.
-	cands, err := r.ResolveRoute("shared-model", true)
-	if err != nil {
-		t.Fatalf("ResolveRoute(shared-model) failed: %v", err)
-	}
-	if len(cands) != 1 || cands[0].Name != "freellm-openrouter" {
-		t.Fatalf("expected only freellm-openrouter, got %+v", cands)
-	}
-
-	// Auto routing must skip keyless curated provider.
-	autoCands, autoModel, err := r.ResolveRouteWithAffinityKey("auto", false, "sess-keyless")
-	if err != nil {
-		t.Fatalf("ResolveRoute(auto) failed: %v", err)
-	}
-	if len(autoCands) == 0 || autoCands[0].Name == "freellm-nvidia-nim" {
-		t.Fatalf("auto routing picked keyless curated provider: cands=%+v model=%q", autoCands, autoModel)
-	}
-
-	// Named route must skip keyless curated target and fall through to keyed target.
-	routeCands, _, err := r.resolveExecutionCandidates(cfg, "coding", false, "sess-keyless")
-	if err != nil {
-		t.Fatalf("resolveExecutionCandidates(coding) failed: %v", err)
-	}
-	if len(routeCands) != 1 || routeCands[0].Provider.Name != "freellm-openrouter" {
-		t.Fatalf("expected named route to skip keyless curated target, got %+v", routeCands)
-	}
-
-	// Local manual provider without an API key (e.g. Ollama) must remain routable.
-	localCands, err := r.ResolveRoute("local-llama", true)
-	if err != nil || len(localCands) != 1 || localCands[0].Name != "local-ollama" {
-		t.Fatalf("expected manual keyless local provider to remain routable, got cands=%+v err=%v", localCands, err)
-	}
-
-	// Once the curated provider gets an API key, it becomes eligible first.
-	cfg.Providers[0].APIKey = "nvapi-live-key"
-	r.UpdateConfig(cfg)
-	candsAfter, err := r.ResolveRoute("shared-model", true)
-	if err != nil {
-		t.Fatalf("ResolveRoute after keying failed: %v", err)
-	}
-	if len(candsAfter) != 2 || candsAfter[0].Name != "freellm-nvidia-nim" {
-		t.Fatalf("expected keyed freellm-nvidia-nim first, got %+v", candsAfter)
 	}
 }
 

@@ -8,9 +8,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/open-free-llm-api/lapwing/internal/adapter"
-	"github.com/open-free-llm-api/lapwing/internal/config"
-	"github.com/open-free-llm-api/lapwing/internal/router"
+	"github.com/openlapwing/openlapwing/internal/adapter"
+	"github.com/openlapwing/openlapwing/internal/config"
+	"github.com/openlapwing/openlapwing/internal/router"
 )
 
 type cfRoundTripFunc func(*http.Request) (*http.Response, error)
@@ -100,42 +100,5 @@ func TestHandleAPIFetchModelsCloudflareWorkersAI(t *testing.T) {
 	s.Routes().ServeHTTP(wBad, badReq)
 	if wBad.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for placeholder account_id, got %d: %s", wBad.Code, wBad.Body.String())
-	}
-}
-
-func TestCloudflareDeepLinkNormalizationAndAccountIDSubstitution(t *testing.T) {
-	cfg := &config.Config{Host: "127.0.0.1", Port: "8399"}
-	s := NewServer(cfg, router.NewRouter(cfg, http.DefaultClient, nil, adapter.NewRegistry()), nil, http.DefaultClient, nil, t.TempDir()+"/config.toml")
-
-	// Legacy /ai/run with placeholder {account_id} is normalized to /ai/v1 and requires account_id on confirm.
-	rawLink := "lapwing://v1/import?name=Cloudflare+Workers+AI&provider_type=openai_chat&base_url=https%3A%2F%2Fapi.cloudflare.com%2Fclient%2Fv4%2Faccounts%2F%7Baccount_id%7D%2Fai%2Frun&models=%40cf%2Fmeta%2Fllama-3.3-70b-instruct-fp8-fast&api_key=cfut_secret123"
-	if err := s.EnqueueDeepLink(rawLink); err != nil {
-		t.Fatalf("EnqueueDeepLink failed: %v", err)
-	}
-	if s.pendingDeepLink == nil || !strings.HasSuffix(s.pendingDeepLink.BaseURL, "/ai/v1") {
-		t.Fatalf("expected /ai/run normalized to /ai/v1, got %+v", s.pendingDeepLink)
-	}
-	id := s.pendingDeepLink.ID
-
-	// Missing account_id -> 400 Bad Request.
-	wMissing := httptest.NewRecorder()
-	reqMissing := httptest.NewRequest(http.MethodPost, "/api/cloud/deeplink/confirm", strings.NewReader(`{"id":"`+id+`"}`))
-	reqMissing.RemoteAddr = "127.0.0.1:54321"
-	s.Routes().ServeHTTP(wMissing, reqMissing)
-	if wMissing.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 without account_id, got %d: %s", wMissing.Code, wMissing.Body.String())
-	}
-
-	// Valid account_id -> 200 OK with resolved Cloudflare /ai/v1 URL.
-	wOK := httptest.NewRecorder()
-	reqOK := httptest.NewRequest(http.MethodPost, "/api/cloud/deeplink/confirm", strings.NewReader(`{"id":"`+id+`","account_id":"0123456789abcdef0123456789abcdef"}`))
-	reqOK.RemoteAddr = "127.0.0.1:54321"
-	s.Routes().ServeHTTP(wOK, reqOK)
-	if wOK.Code != http.StatusOK {
-		t.Fatalf("expected 200 with valid account_id, got %d: %s", wOK.Code, wOK.Body.String())
-	}
-	provs := s.GetConfig().Providers
-	if len(provs) != 1 || provs[0].BaseURL != "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/ai/v1" {
-		t.Fatalf("unexpected imported provider: %+v", provs)
 	}
 }

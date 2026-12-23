@@ -10,8 +10,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/open-free-llm-api/lapwing/internal/config"
-	"github.com/open-free-llm-api/lapwing/internal/model"
+	"github.com/openlapwing/openlapwing/internal/config"
+	"github.com/openlapwing/openlapwing/internal/model"
 )
 
 func TestSanitizeForwardUserAgent(t *testing.T) {
@@ -41,7 +41,7 @@ func TestSanitizeForwardUserAgent(t *testing.T) {
 		{name: "browser webkit", in: "App/1.0 WebKit/537.36", want: ""},
 		{name: "browser trident", in: "App/1.0 Trident/7.0", want: ""},
 		{name: "go http client", in: "Go-http-client/1.1", want: ""},
-		{name: "self proxy", in: "github.com/open-free-llm-api/lapwing/1.0", want: ""},
+		{name: "self proxy", in: "github.com/openlapwing/openlapwing/1.0", want: ""},
 		{name: "wails webview", in: "Wails/2.9.0", want: ""},
 	}
 	for _, tc := range tests {

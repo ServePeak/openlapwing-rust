@@ -7,7 +7,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/open-free-llm-api/lapwing/internal/model"
+	"github.com/openlapwing/openlapwing/internal/model"
 )
 
 func TestMediaTasksPersistenceUpsertAndPrune(t *testing.T) {
@@ -142,7 +142,7 @@ func TestMediaTasksPersistenceUpsertAndPrune(t *testing.T) {
 	}
 	defer mm2.Close()
 
-	logs := mm2.QueryLogs(1, 20, "", "", "", "", "", "")
+	logs := mm2.QueryLogs(1, 20, "", "", "", "", "")
 	if logs.Total != 1 || len(logs.Items) != 1 {
 		t.Fatalf("expected 1 logged metric, got %+v", logs)
 	}
@@ -150,10 +150,10 @@ func TestMediaTasksPersistenceUpsertAndPrune(t *testing.T) {
 	if item.Modality != "image" || item.MediaCount != 2 || item.TaskID != "task_utf8_1" {
 		t.Fatalf("unexpected metric fields: %+v", item)
 	}
-	if imgLogs := mm2.QueryLogsWithFilters(1, 20, "", "", "", "", "", "image", "", ""); imgLogs.Total != 1 {
+	if imgLogs := mm2.QueryLogsWithFilters(1, 20, "", "", "", "", "image", "", ""); imgLogs.Total != 1 {
 		t.Fatalf("expected 1 image log, got %d", imgLogs.Total)
 	}
-	if vidLogs := mm2.QueryLogsWithFilters(1, 20, "", "", "", "", "", "video", "", ""); vidLogs.Total != 0 {
+	if vidLogs := mm2.QueryLogsWithFilters(1, 20, "", "", "", "", "video", "", ""); vidLogs.Total != 0 {
 		t.Fatalf("expected 0 video logs, got %d", vidLogs.Total)
 	}
 }

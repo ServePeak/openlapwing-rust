@@ -31,7 +31,7 @@ echo "[4/4] Packaging release files and checksums..."
 mkdir -p dist/release
 rm -rf dist/release/*
 
-# macOS: DMG for initial drag-to-Applications install + ditto zip for in-app self-update.
+# macOS: DMG for initial drag-to-Applications install + ditto zip archive.
 # Only run when Contents/MacOS/OpenLapwing is already assembled on a macOS host; on Linux CI,
 # the macOS runner assembles Universal Mach-O via lipo, codesigns, and packages DMG + ZIP.
 if [ -f "dist/OpenLapwing.app/Contents/MacOS/OpenLapwing" ]; then

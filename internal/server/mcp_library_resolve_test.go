@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/open-free-llm-api/lapwing/internal/agent"
-	"github.com/open-free-llm-api/lapwing/internal/config"
+	"github.com/openlapwing/openlapwing/internal/agent"
+	"github.com/openlapwing/openlapwing/internal/config"
 )
 
 func TestMCPLibraryBuiltinReservedAndConflicts(t *testing.T) {

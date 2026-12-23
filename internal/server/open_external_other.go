@@ -7,7 +7,7 @@ import (
 	"os/exec"
 	"runtime"
 
-	"github.com/open-free-llm-api/lapwing/internal/config"
+	"github.com/openlapwing/openlapwing/internal/config"
 )
 
 // sanitizedChildEnvForOpenExternal restores the host environment when running

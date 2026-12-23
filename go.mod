@@ -1,4 +1,4 @@
-module github.com/open-free-llm-api/lapwing
+module github.com/openlapwing/openlapwing
 
 go 1.27.3
 

@@ -66,8 +66,6 @@ jobs:
           VERSION: ${{ steps.get_version.outputs.version }}
           BUILD_TIME: ${{ steps.get_version.outputs.build_time }}
           RELEASE_REPO: ${{ github.repository }}
-          UPDATE_SIGNING_PUBKEY: ${{ vars.LAPWING_UPDATE_SIGNING_PUBKEY || '' }}
-          LAPWING_TELEMETRY_ENDPOINT: ${{ vars.LAPWING_TELEMETRY_ENDPOINT || secrets.LAPWING_TELEMETRY_ENDPOINT || 'https://telemetry.freellm.net' }}
         run: |
           export PATH="$PATH:$(go env GOPATH)/bin"
           go install github.com/tc-hib/go-winres@v0.3.3
@@ -87,8 +85,6 @@ jobs:
           VERSION: ${{ steps.get_version.outputs.version }}
           BUILD_TIME: ${{ steps.get_version.outputs.build_time }}
           RELEASE_REPO: ${{ github.repository }}
-          UPDATE_SIGNING_PUBKEY: ${{ vars.LAPWING_UPDATE_SIGNING_PUBKEY || '' }}
-          LAPWING_TELEMETRY_ENDPOINT: ${{ vars.LAPWING_TELEMETRY_ENDPOINT || secrets.LAPWING_TELEMETRY_ENDPOINT || 'https://telemetry.freellm.net' }}
         run: |
           set -euo pipefail
           source ./scripts/version.sh
@@ -427,20 +423,6 @@ jobs:
           chmod +x openlapwing-desktop-linux-x64.AppImage openlapwing-cli-macos openlapwing-cli-linux-x64
           sha256sum openlapwing-* > checksums.sha256
           cat checksums.sha256
-
-      - name: Sign Checksums (Ed25519, optional)
-        env:
-          LAPWING_UPDATE_SIGNING_KEY: ${{ secrets.LAPWING_UPDATE_SIGNING_KEY }}
-          VERSION: ${{ needs.build-main.outputs.version }}
-        run: |
-          if [ -z "${LAPWING_UPDATE_SIGNING_KEY}" ]; then
-            echo "Skipping checksum signing (LAPWING_UPDATE_SIGNING_KEY not configured)."
-            exit 0
-          fi
-          go run ./scripts/sign_checksums.go sign \
-            --version "${VERSION}" \
-            --in dist/release/checksums.sha256 \
-            --out dist/release/checksums.sha256.sig
 
       - name: Generate Release Notes Body
         env:

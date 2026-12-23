@@ -10,16 +10,14 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/open-free-llm-api/lapwing/internal/adapter"
-	"github.com/open-free-llm-api/lapwing/internal/config"
-	"github.com/open-free-llm-api/lapwing/internal/metrics"
-	"github.com/open-free-llm-api/lapwing/internal/router"
-	"github.com/open-free-llm-api/lapwing/internal/telemetry"
+	"github.com/openlapwing/openlapwing/internal/adapter"
+	"github.com/openlapwing/openlapwing/internal/config"
+	"github.com/openlapwing/openlapwing/internal/metrics"
+	"github.com/openlapwing/openlapwing/internal/router"
 )
 
 type freezeMockRoundTripper func(*http.Request) (*http.Response, error)
@@ -42,38 +40,11 @@ func newFreezeTestServer(t *testing.T, cfg *config.Config, rt http.RoundTripper)
 	return srv, m
 }
 
-func TestAutoAllFrozenReturns429RetryAfterAndCleanTelemetry(t *testing.T) {
+func TestAutoAllFrozenReturns429RetryAfter(t *testing.T) {
 	var upstreamCalls atomic.Int32
-	var posthogMu sync.Mutex
-	var posthogEvents []map[string]interface{}
-
-	phSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		var batch struct {
-			Batch []map[string]interface{} `json:"batch"`
-		}
-		if json.Unmarshal(body, &batch) == nil && len(batch.Batch) > 0 {
-			posthogMu.Lock()
-			posthogEvents = append(posthogEvents, batch.Batch...)
-			posthogMu.Unlock()
-		} else {
-			var single map[string]interface{}
-			if json.Unmarshal(body, &single) == nil && len(single) > 0 {
-				posthogMu.Lock()
-				posthogEvents = append(posthogEvents, single)
-				posthogMu.Unlock()
-			}
-		}
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"status":1}`))
-	}))
-	defer phSrv.Close()
-
-	enabled := true
 	cfg := &config.Config{
-		DefaultModel:     "auto",
-		TelemetryEnabled: &enabled,
-		ActiveProviders:  []string{"p1"},
+		DefaultModel:    "auto",
+		ActiveProviders: []string{"p1"},
 		Providers: []config.ProviderConfig{
 			{
 				Name:    "p1",
@@ -89,7 +60,7 @@ func TestAutoAllFrozenReturns429RetryAfterAndCleanTelemetry(t *testing.T) {
 		},
 	}
 
-	srv, m := newFreezeTestServer(t, cfg, freezeMockRoundTripper(func(req *http.Request) (*http.Response, error) {
+	srv, _ := newFreezeTestServer(t, cfg, freezeMockRoundTripper(func(req *http.Request) (*http.Response, error) {
 		upstreamCalls.Add(1)
 		return &http.Response{
 			StatusCode: http.StatusTooManyRequests,
@@ -97,24 +68,7 @@ func TestAutoAllFrozenReturns429RetryAfterAndCleanTelemetry(t *testing.T) {
 			Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"too many requests"}}`)),
 		}, nil
 	}))
-	// Wire a real telemetry client pointing at our mock PostHog server.
-	tc := telemetry.New(telemetry.Options{
-		DB:             m.DB(),
-		Endpoint:       phSrv.URL,
-		AppMode:        "desktop",
-		Version:        "0.1.16",
-		HTTPClient:     phSrv.Client(),
-		StartupDelay:   time.Hour,
-		LLMFlushPeriod: time.Hour,
-		SnapshotFn:     srv.telemetrySnapshot,
-		LiteSnapshotFn: srv.telemetryLiteSnapshot,
-	})
-	srv.AttachTelemetry(tc)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	srv.StartTelemetry(ctx)
-	t.Cleanup(srv.CloseTelemetry)
-	srv.SetProxyRateLimitRPM(0) // isolate freeze + telemetry behavior
+	srv.SetProxyRateLimitRPM(0) // isolate freeze behavior from the inbound rate limiter
 	h := srv.Routes()
 
 	sendChat := func() *httptest.ResponseRecorder {
@@ -198,30 +152,6 @@ func TestAutoAllFrozenReturns429RetryAfterAndCleanTelemetry(t *testing.T) {
 		t.Fatalf("expected built-in auto route marked all_frozen=true available=false, got %+v", routesBody.Routes)
 	}
 
-	// Flush telemetry and verify PostHog did NOT record the 30 local fast-fails!
-	srv.CloseTelemetry()
-	posthogMu.Lock()
-	defer posthogMu.Unlock()
-	totalReportedReqs := 0
-	sawFrozenCode := false
-	for _, ev := range posthogEvents {
-		name, _ := ev["event"].(string)
-		props, _ := ev["properties"].(map[string]interface{})
-		if name == "lapwing_llm_request" {
-			if rc, ok := props["request_count"].(float64); ok {
-				totalReportedReqs += int(rc)
-			}
-		}
-		if name == "lapwing_llm_error" && props["error_code"] == "rate_limit_frozen" {
-			sawFrozenCode = true
-		}
-	}
-	if totalReportedReqs != 2 {
-		t.Fatalf("PostHog reported request_count = %d (expected 2 real upstream calls, NOT 32); events=%+v", totalReportedReqs, posthogEvents)
-	}
-	if !sawFrozenCode {
-		t.Fatalf("expected PostHog lapwing_llm_error with error_code=rate_limit_frozen; events=%+v", posthogEvents)
-	}
 }
 
 func TestInboundProxyRateLimiterAndFrozenWallBackoff(t *testing.T) {

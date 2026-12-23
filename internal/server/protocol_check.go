@@ -171,7 +171,7 @@ func (s *Server) handleAPIGatewayProtocolCheck(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	cfg := s.GetConfig()
+	cfg := s.ConfigSnapshot()
 	apiKey := ""
 	if cfg != nil {
 		apiKey = strings.TrimSpace(cfg.APIKey)

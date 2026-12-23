@@ -10,9 +10,9 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/open-free-llm-api/lapwing/internal/agent"
-	"github.com/open-free-llm-api/lapwing/internal/mcphub"
-	"github.com/open-free-llm-api/lapwing/internal/model"
+	"github.com/openlapwing/openlapwing/internal/agent"
+	"github.com/openlapwing/openlapwing/internal/mcphub"
+	"github.com/openlapwing/openlapwing/internal/model"
 )
 
 const hubServerName = "lapwing-hub"
@@ -258,7 +258,7 @@ func (s *Server) builtinMCPSpec() agent.MCPServerSpec {
 		Transport: model.MCPTransportHTTP,
 		URL:       s.canonicalMCPEndpoint(),
 	}
-	if cfg := s.GetConfig(); cfg != nil && strings.TrimSpace(cfg.APIKey) != "" {
+	if cfg := s.ConfigSnapshot(); cfg != nil && strings.TrimSpace(cfg.APIKey) != "" {
 		spec.Headers = map[string]string{"Authorization": "Bearer " + strings.TrimSpace(cfg.APIKey)}
 	}
 	return spec
@@ -324,7 +324,7 @@ func (s *Server) handleMCPHub(w http.ResponseWriter, r *http.Request) {
 	// The hub can invoke the user's private MCP tools (with stored credentials): never expose it to the LAN
 	// unless the gateway API key is configured.
 	if !isLocalRequest(r) {
-		if cfg := s.GetConfig(); cfg == nil || strings.TrimSpace(cfg.APIKey) == "" {
+		if cfg := s.ConfigSnapshot(); cfg == nil || strings.TrimSpace(cfg.APIKey) == "" {
 			writeJSONError(w, http.StatusForbidden, "MCP hub requires a gateway API key for non-local access")
 			return
 		}
@@ -455,7 +455,7 @@ func (s *Server) buildMCPLibraryView() (map[string]interface{}, error) {
 		}
 		builtinCells[id] = cs
 	}
-	cfg := s.GetConfig()
+	cfg := s.ConfigSnapshot()
 	return map[string]interface{}{
 		"agents":           agents,
 		"builtin":          map[string]interface{}{"name": builtinMCPName, "endpoint": s.canonicalMCPEndpoint(), "cells": builtinCells},
@@ -667,7 +667,7 @@ func (s *Server) handleAPIMCPLibraryToggle(w http.ResponseWriter, r *http.Reques
 		var err error
 		if req.Enabled {
 			apiKey := ""
-			if cfg := s.GetConfig(); cfg != nil {
+			if cfg := s.ConfigSnapshot(); cfg != nil {
 				apiKey = strings.TrimSpace(cfg.APIKey)
 			}
 			err = agent.ApplyAgentMCP(req.AgentID, s.canonicalMCPEndpoint(), apiKey)
@@ -798,7 +798,7 @@ func (s *Server) handleAPIMCPLibraryResolve(w http.ResponseWriter, r *http.Reque
 		switch req.Prefer {
 		case "library":
 			apiKey := ""
-			if cfg := s.GetConfig(); cfg != nil {
+			if cfg := s.ConfigSnapshot(); cfg != nil {
 				apiKey = strings.TrimSpace(cfg.APIKey)
 			}
 			if err := agent.ApplyAgentMCP(req.AgentID, s.canonicalMCPEndpoint(), apiKey); err != nil {
@@ -1025,7 +1025,7 @@ func (s *Server) handleAPIMCPLibraryAddHub(w http.ResponseWriter, r *http.Reques
 		Description: "Lapwing MCP Hub (find_tools / call_tool across your MCP servers)",
 		HubEnabled:  false, Agents: map[string]bool{},
 	}
-	if cfg := s.GetConfig(); cfg != nil && strings.TrimSpace(cfg.APIKey) != "" {
+	if cfg := s.ConfigSnapshot(); cfg != nil && strings.TrimSpace(cfg.APIKey) != "" {
 		srv.Headers = map[string]string{"Authorization": "Bearer " + strings.TrimSpace(cfg.APIKey)}
 	}
 	if err := s.metrics.UpsertMCPServer(&srv); err != nil {

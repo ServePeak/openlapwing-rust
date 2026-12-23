@@ -20,12 +20,11 @@ import (
 var embeddedBaselineScores []byte
 
 const (
-	DefaultScoresRemoteURL = "https://freellm.net/api/v1/model-scores.json"
-	DefaultRefreshTTL      = 24 * time.Hour
-	defaultRetryBackoff    = 1 * time.Hour
-	defaultFetchTimeout    = 10 * time.Second
-	cacheFileName          = "model_scores_cache.json"
-	maxRemotePayloadBytes  = 2 << 20 // 2 MiB safety cap
+	DefaultRefreshTTL     = 24 * time.Hour
+	defaultRetryBackoff   = 1 * time.Hour
+	defaultFetchTimeout   = 10 * time.Second
+	cacheFileName         = "model_scores_cache.json"
+	maxRemotePayloadBytes = 2 << 20 // 2 MiB safety cap
 )
 
 // ModelScoreEntry represents public benchmark scores and objective capability
@@ -42,7 +41,6 @@ type ModelScoreEntry struct {
 	Categories     []string `json:"categories,omitempty"`
 	Context        int      `json:"context,omitempty"`
 	Free           bool     `json:"free,omitempty"`
-	FreeLLMPath    string   `json:"freellm_path,omitempty"`
 }
 
 func (e ModelScoreEntry) clone() ModelScoreEntry {
@@ -77,8 +75,9 @@ func (e ModelScoreEntry) clone() ModelScoreEntry {
 	return out
 }
 
-// ModelScoresCatalog is the wire format served by freellm.net/api/v1/model-scores.json
-// and embedded as an offline baseline inside the OpenLapwing binary.
+// ModelScoresCatalog is the wire format for a model score catalog, embedded as
+// an offline baseline inside the OpenLapwing binary and optionally refreshed
+// from a remote catalog URL.
 type ModelScoresCatalog struct {
 	Version    string                     `json:"version"`
 	Source     string                     `json:"source"`
@@ -102,7 +101,7 @@ type CatalogMeta struct {
 
 // ScoreStore provides offline-first model score lookups backed by an embedded
 // baseline snapshot, an optional local disk cache, and non-blocking 24h ETag
-// refresh from freellm.net.
+// refresh when a remote catalog URL is configured.
 type ScoreStore struct {
 	dataDir    string
 	remoteURL  string

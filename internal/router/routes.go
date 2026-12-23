@@ -6,8 +6,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/open-free-llm-api/lapwing/internal/adapter"
-	"github.com/open-free-llm-api/lapwing/internal/config"
+	"github.com/openlapwing/openlapwing/internal/adapter"
+	"github.com/openlapwing/openlapwing/internal/config"
 )
 
 type AutoPoolCandidate struct {
@@ -84,6 +84,8 @@ func matchModelOnProvider(p config.ProviderConfig, targetModel string) string {
 	return targetModel
 }
 
+const maxRouteNestingDepth = 10
+
 func (r *Router) expandRouteTargets(cfg *config.Config, route config.RouteConfig, noFallback bool, affinityKey string) ([]resolvedCandidate, error) {
 	activeNames := effectiveActiveNames(cfg)
 	activeSet := make(map[string]bool, len(activeNames))
@@ -96,60 +98,116 @@ func (r *Router) expandRouteTargets(cfg *config.Config, route config.RouteConfig
 		providerByLower[strings.ToLower(p.Name)] = p
 	}
 
-	out := make([]resolvedCandidate, 0, len(route.Targets))
-	seen := make(map[string]bool)
+	routeByLower := make(map[string]config.RouteConfig, len(cfg.Routes))
+	for _, rc := range cfg.Routes {
+		norm := config.NormalizeRoute(rc)
+		routeByLower[strings.ToLower(norm.ID)] = norm
+	}
+
+	candidateKey := func(p config.ProviderConfig, modelName string) string {
+		return strings.ToLower(p.Name) + "\x00" + strings.ToLower(modelName)
+	}
 	enabledTargets := 0
 
-	appendUnique := func(p config.ProviderConfig, modelName string) {
-		key := strings.ToLower(p.Name) + "\x00" + strings.ToLower(modelName)
-		if seen[key] {
-			return
-		}
-		seen[key] = true
-		out = append(out, resolvedCandidate{
-			Provider:  p,
-			Model:     modelName,
-			FromRoute: true,
-		})
-	}
-
-	for _, t := range route.Targets {
-		if !t.IsEnabled() {
-			continue
-		}
-		targetModel := strings.TrimSpace(t.Model)
-		if targetModel == "" {
-			continue
-		}
-		enabledTargets++
-		cleanModel := adapter.NormalizeModel(targetModel)
-
-		if provName := strings.TrimSpace(t.Provider); provName != "" {
-			p, exists := providerByLower[strings.ToLower(provName)]
-			if !exists {
-				continue
+	// collect expands one route's targets into an ordered, deduped candidate
+	// segment. Route targets recurse (depth-capped, path-visited guarded), so
+	// this is loop-safe even if an invalid cyclic config bypasses validation.
+	var collect func(rt config.RouteConfig, visited map[string]bool, depth int) []resolvedCandidate
+	collect = func(rt config.RouteConfig, visited map[string]bool, depth int) []resolvedCandidate {
+		var seg []resolvedCandidate
+		segSeen := make(map[string]bool)
+		appendUnique := func(p config.ProviderConfig, modelName string) {
+			key := candidateKey(p, modelName)
+			if segSeen[key] {
+				return
 			}
-			if !activeSet[strings.ToLower(p.Name)] || providerMissingRequiredCredentials(p) {
-				continue
+			segSeen[key] = true
+			seg = append(seg, resolvedCandidate{
+				Provider:  p,
+				Model:     modelName,
+				FromRoute: true,
+			})
+		}
+		appendCand := func(c resolvedCandidate) {
+			key := candidateKey(c.Provider, c.Model)
+			if segSeen[key] {
+				return
 			}
-			exactModel := matchModelOnProvider(p, targetModel)
-			if !noFallback && isModelDisabledOnProvider(p, exactModel, targetModel, cleanModel) {
-				continue
-			}
-			appendUnique(p, exactModel)
-			continue
+			segSeen[key] = true
+			seg = append(seg, c)
 		}
 
-		cands := r.findCandidatesForModel(cfg, targetModel, cleanModel, noFallback)
-		if len(cands) > 0 {
-			cands = r.applyPolicyToCandidates(cfg, cands, targetModel, affinityKey)
-			cands = r.deprioritizeCooledDown(cands, targetModel)
-			for _, p := range cands {
+		for _, t := range rt.Targets {
+			if !t.IsEnabled() {
+				continue
+			}
+			// Nested route target: route takes precedence over model.
+			if ref := strings.TrimSpace(t.Route); ref != "" {
+				enabledTargets++
+				if depth >= maxRouteNestingDepth || strings.EqualFold(ref, "auto") {
+					continue
+				}
+				lower := strings.ToLower(ref)
+				if visited[lower] {
+					continue
+				}
+				nested, ok := routeByLower[lower]
+				if !ok || !nested.IsEnabled() {
+					continue
+				}
+				visited[lower] = true
+				sub := collect(nested, visited, depth+1)
+				delete(visited, lower)
+				if nested.EffectiveStrategy() == config.RouteStrategyRoundRobin && len(sub) > 1 {
+					offset := int(r.nextRouteRR(nested.ID) % uint64(len(sub)))
+					rotated := make([]resolvedCandidate, 0, len(sub))
+					rotated = append(rotated, sub[offset:]...)
+					rotated = append(rotated, sub[:offset]...)
+					sub = rotated
+				}
+				for _, c := range sub {
+					appendCand(c)
+				}
+				continue
+			}
+			targetModel := strings.TrimSpace(t.Model)
+			if targetModel == "" {
+				continue
+			}
+			enabledTargets++
+			cleanModel := adapter.NormalizeModel(targetModel)
+
+			if provName := strings.TrimSpace(t.Provider); provName != "" {
+				p, exists := providerByLower[strings.ToLower(provName)]
+				if !exists {
+					continue
+				}
+				if !activeSet[strings.ToLower(p.Name)] {
+					continue
+				}
 				exactModel := matchModelOnProvider(p, targetModel)
+				if !noFallback && isModelDisabledOnProvider(p, exactModel, targetModel, cleanModel) {
+					continue
+				}
 				appendUnique(p, exactModel)
+				continue
+			}
+
+			cands := r.findCandidatesForModel(cfg, targetModel, cleanModel, noFallback)
+			if len(cands) > 0 {
+				cands = r.applyPolicyToCandidates(cfg, cands, targetModel, affinityKey)
+				cands = r.deprioritizeCooledDown(cands, targetModel)
+				for _, p := range cands {
+					exactModel := matchModelOnProvider(p, targetModel)
+					appendUnique(p, exactModel)
+				}
 			}
 		}
+		return seg
 	}
+
+	visited := map[string]bool{strings.ToLower(strings.TrimSpace(route.ID)): true}
+	out := collect(config.NormalizeRoute(route), visited, 0)
 
 	if enabledTargets == 0 {
 		return nil, fmt.Errorf("route [%s] has no enabled target models", route.ID)

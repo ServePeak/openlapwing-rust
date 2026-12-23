@@ -11,9 +11,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/open-free-llm-api/lapwing/internal/adapter"
-	"github.com/open-free-llm-api/lapwing/internal/config"
-	"github.com/open-free-llm-api/lapwing/internal/model"
+	"github.com/openlapwing/openlapwing/internal/adapter"
+	"github.com/openlapwing/openlapwing/internal/config"
+	"github.com/openlapwing/openlapwing/internal/model"
 )
 
 const (
@@ -72,12 +72,15 @@ type reliabilityBucket struct {
 }
 
 type poolState struct {
-	mu               sync.Mutex
-	cooldowns        map[string]cooldownEntry
-	reliability      map[string]reliabilityBucket
-	inFlight         map[string]int
-	rpmWindow        map[string][]time.Time
-	dailyCounts      map[string]dailyBucket
+	mu          sync.Mutex
+	cooldowns   map[string]cooldownEntry
+	reliability map[string]reliabilityBucket
+	inFlight    map[string]int
+	rpmWindow   map[string][]time.Time
+	dailyCounts map[string]dailyBucket
+	// Best-effort token counters for TPM/TPD display (never enforced).
+	tpmWindow        map[string][]tokenEntry
+	dailyTokens      map[string]dailyTokenBucket
 	toolRejections   map[string][]time.Time
 	toolBenchedUntil map[string]time.Time
 	rateLimit429s    map[string][]time.Time
@@ -90,6 +93,16 @@ type dailyBucket struct {
 	Count int
 }
 
+type tokenEntry struct {
+	At     time.Time
+	Tokens int64
+}
+
+type dailyTokenBucket struct {
+	Day   string
+	Count int64
+}
+
 func newPoolState() *poolState {
 	return &poolState{
 		cooldowns:        make(map[string]cooldownEntry),
@@ -97,6 +110,8 @@ func newPoolState() *poolState {
 		inFlight:         make(map[string]int),
 		rpmWindow:        make(map[string][]time.Time),
 		dailyCounts:      make(map[string]dailyBucket),
+		tpmWindow:        make(map[string][]tokenEntry),
+		dailyTokens:      make(map[string]dailyTokenBucket),
 		toolRejections:   make(map[string][]time.Time),
 		toolBenchedUntil: make(map[string]time.Time),
 		rateLimit429s:    make(map[string][]time.Time),
@@ -214,6 +229,52 @@ func (ps *poolState) acquireLease(prov config.ProviderConfig, modelName string) 
 			ps.mu.Unlock()
 		})
 	}
+}
+
+// recordTokens adds prompt+completion tokens to the best-effort TPM/TPD
+// counters under both the quota bucket key and the (provider,model) member
+// key, so usage can be reported per provider and per model. Display only:
+// these counters never reject or throttle a request.
+func (ps *poolState) recordTokens(prov config.ProviderConfig, modelName string, promptTokens, completionTokens int64) {
+	ps.recordTokensAt(prov, modelName, promptTokens, completionTokens, time.Now())
+}
+
+func (ps *poolState) recordTokensAt(prov config.ProviderConfig, modelName string, promptTokens, completionTokens int64, now time.Time) {
+	if ps == nil {
+		return
+	}
+	total := promptTokens + completionTokens
+	if total <= 0 {
+		return
+	}
+	mKey := poolMemberKey(prov.Name, modelName)
+	qKey := quotaBucketKey(prov, modelName)
+	day := now.UTC().Format("2006-01-02")
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	keys := []string{qKey}
+	if mKey != qKey {
+		keys = append(keys, mKey)
+	}
+	for _, key := range keys {
+		ps.tpmWindow[key] = append(pruneTokenEntries(ps.tpmWindow[key], now.Add(-1*time.Minute)), tokenEntry{At: now, Tokens: total})
+		db := ps.dailyTokens[key]
+		if db.Day != day {
+			db = dailyTokenBucket{Day: day}
+		}
+		db.Count += total
+		ps.dailyTokens[key] = db
+	}
+}
+
+func pruneTokenEntries(entries []tokenEntry, cutoff time.Time) []tokenEntry {
+	out := entries[:0]
+	for _, e := range entries {
+		if !e.At.Before(cutoff) {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 func pruneOlderThan(ts []time.Time, cutoff time.Time) []time.Time {
@@ -1096,7 +1157,10 @@ func (ps *poolState) reliabilityAt(providerName, modelName string, now time.Time
 }
 
 func (ps *poolState) scoreMember(prov config.ProviderConfig, modelName string, latencyMs int64, isDefaultModel bool) float64 {
-	now := time.Now()
+	return ps.scoreMemberAt(prov, modelName, latencyMs, isDefaultModel, time.Now())
+}
+
+func (ps *poolState) scoreMemberAt(prov config.ProviderConfig, modelName string, latencyMs int64, isDefaultModel bool, now time.Time) float64 {
 	day := now.UTC().Format("2006-01-02")
 	mKey := poolMemberKey(prov.Name, modelName)
 	qKey := quotaBucketKey(prov, modelName)
@@ -1170,6 +1234,143 @@ func isChatCapableModelName(name string) bool {
 	return config.IsChatCapableModelName(name)
 }
 
+// ProviderQuotaUsage is a read-only snapshot of best-effort quota counters
+// for the UI ("used/limit"). Limits come from the provider's QuotaSpec
+// (provider mode) or per-model ModelQuotas (model mode). Nothing here is
+// enforced.
+type ProviderQuotaUsage struct {
+	Provider     string `json:"provider"`
+	Model        string `json:"model,omitempty"`
+	Mode         string `json:"mode"`
+	RPMUsed      int    `json:"rpm_used"`
+	RPMLimit     int    `json:"rpm_limit,omitempty"`
+	RPDUsed      int    `json:"rpd_used"`
+	RPDLimit     int    `json:"rpd_limit,omitempty"`
+	TPMUsed      int64  `json:"tpm_used"`
+	TPMLimit     int64  `json:"tpm_limit,omitempty"`
+	TPDUsed      int64  `json:"tpd_used"`
+	TPDLimit     int64  `json:"tpd_limit,omitempty"`
+	RPMResetMs   int64  `json:"rpm_reset_ms,omitempty"`
+	DailyResetMs int64  `json:"daily_reset_ms,omitempty"`
+}
+
+func (ps *poolState) quotaUsageForKeys(keys []string, limit *config.QuotaSpec, mode string, now time.Time) ProviderQuotaUsage {
+	usage := ProviderQuotaUsage{Mode: mode}
+	if limit != nil {
+		usage.RPMLimit = limit.RPM
+		usage.RPDLimit = limit.RPD
+		usage.TPMLimit = int64(limit.TPM)
+		usage.TPDLimit = int64(limit.TPD)
+	}
+	if ps == nil {
+		return usage
+	}
+	day := now.UTC().Format("2006-01-02")
+	cutoff := now.Add(-1 * time.Minute)
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	var earliestRPM time.Time
+	for _, key := range keys {
+		rpmList := pruneOlderThan(ps.rpmWindow[key], cutoff)
+		ps.rpmWindow[key] = rpmList
+		usage.RPMUsed += len(rpmList)
+		if len(rpmList) > 0 && (earliestRPM.IsZero() || rpmList[0].Before(earliestRPM)) {
+			earliestRPM = rpmList[0]
+		}
+		if db, ok := ps.dailyCounts[key]; ok && db.Day == day {
+			usage.RPDUsed += db.Count
+		}
+		entries := pruneTokenEntries(ps.tpmWindow[key], cutoff)
+		ps.tpmWindow[key] = entries
+		for _, e := range entries {
+			usage.TPMUsed += e.Tokens
+		}
+		if db, ok := ps.dailyTokens[key]; ok && db.Day == day {
+			usage.TPDUsed += db.Count
+		}
+	}
+	if !earliestRPM.IsZero() {
+		if rem := earliestRPM.Add(1 * time.Minute).Sub(now); rem > 0 {
+			usage.RPMResetMs = rem.Milliseconds()
+		}
+	}
+	utcNow := now.UTC()
+	nextMidnight := time.Date(utcNow.Year(), utcNow.Month(), utcNow.Day()+1, 0, 0, 0, 0, time.UTC)
+	if rem := nextMidnight.Sub(utcNow); rem > 0 {
+		usage.DailyResetMs = rem.Milliseconds()
+	}
+	return usage
+}
+
+// QuotaUsageSnapshot returns per-provider (provider mode) or per-model
+// (model mode) used/limit counters for all configured providers.
+func (r *Router) QuotaUsageSnapshot() []ProviderQuotaUsage {
+	if r == nil || r.pool == nil {
+		return nil
+	}
+	cfg := r.getConfig()
+	if cfg == nil {
+		return nil
+	}
+	return r.pool.quotaUsageSnapshot(cfg)
+}
+
+func (ps *poolState) quotaUsageSnapshot(cfg *config.Config) []ProviderQuotaUsage {
+	if ps == nil || cfg == nil {
+		return nil
+	}
+	now := time.Now()
+	out := make([]ProviderQuotaUsage, 0, len(cfg.Providers))
+	for _, prov := range cfg.Providers {
+		mode := prov.EffectiveQuotaMode()
+		if mode == "model" {
+			models := prov.Models
+			if len(models) == 0 {
+				for m := range prov.ModelQuotas {
+					models = append(models, m)
+				}
+				sort.Strings(models)
+			}
+			for _, m := range models {
+				m = strings.TrimSpace(m)
+				if m == "" {
+					continue
+				}
+				usage := ps.quotaUsageForKeys([]string{quotaBucketKey(prov, m)}, effectiveQuotaSpec(prov, m), mode, now)
+				usage.Provider = prov.Name
+				usage.Model = m
+				out = append(out, usage)
+			}
+			continue
+		}
+		seen := make(map[string]bool)
+		var keys []string
+		addKey := func(k string) {
+			if !seen[k] {
+				seen[k] = true
+				keys = append(keys, k)
+			}
+		}
+		for _, m := range prov.Models {
+			if strings.TrimSpace(m) != "" {
+				addKey(quotaBucketKey(prov, m))
+			}
+		}
+		if len(keys) == 0 {
+			addKey(poolMemberKey(prov.Name, ""))
+		}
+		var limit *config.QuotaSpec
+		if prov.QuotaSpec != nil {
+			cp := *prov.QuotaSpec
+			limit = &cp
+		}
+		usage := ps.quotaUsageForKeys(keys, limit, mode, now)
+		usage.Provider = prov.Name
+		out = append(out, usage)
+	}
+	return out
+}
+
 type pooledChoice struct {
 	Provider         config.ProviderConfig
 	Model            string
@@ -1209,7 +1410,7 @@ func CountVerifiedAutoPool(cfg *config.Config) (providers int, models int) {
 	}
 	for _, name := range effectiveActiveNames(cfg) {
 		p, ok := providerByName[name]
-		if !ok || providerMissingRequiredCredentials(p) || adapter.IsMediaOnlyProviderType(p.Type) {
+		if !ok || adapter.IsMediaOnlyProviderType(p.Type) {
 			continue
 		}
 		provCount := 0
@@ -1235,7 +1436,10 @@ func (r *Router) rankPoolChoices(cfg *config.Config, activeNames []string, provi
 // rankAllPoolChoices returns every verified chat-capable (provider, model) pair across
 // active credentialed providers, ranked in live auto-pool priority order.
 func (r *Router) rankAllPoolChoices(cfg *config.Config, activeNames []string, providerByName map[string]config.ProviderConfig, defaultTarget string) []pooledChoice {
-	now := time.Now()
+	return r.rankAllPoolChoicesAt(cfg, activeNames, providerByName, defaultTarget, time.Now())
+}
+
+func (r *Router) rankAllPoolChoicesAt(cfg *config.Config, activeNames []string, providerByName map[string]config.ProviderConfig, defaultTarget string, now time.Time) []pooledChoice {
 	var choices []pooledChoice
 	defProv, defModel := splitExplicitProviderModel(cfg, defaultTarget)
 	if strings.EqualFold(defModel, "auto") {
@@ -1245,7 +1449,7 @@ func (r *Router) rankAllPoolChoices(cfg *config.Config, activeNames []string, pr
 
 	for _, name := range activeNames {
 		p, ok := providerByName[name]
-		if !ok || providerMissingRequiredCredentials(p) || adapter.IsMediaOnlyProviderType(p.Type) {
+		if !ok || adapter.IsMediaOnlyProviderType(p.Type) {
 			continue
 		}
 		for _, m := range p.Models {
@@ -1256,7 +1460,7 @@ func (r *Router) rankAllPoolChoices(cfg *config.Config, activeNames []string, pr
 			cd := r.pool.cooldownRemaining(p.Name, trimmed, now)
 			lat := r.estimateProviderLatency(p, trimmed)
 			isDef := defModel != "" && strings.EqualFold(trimmed, defModel) && (defProv == "" || p.Name == defProv)
-			sc := r.pool.scoreMember(p, trimmed, lat, isDef)
+			sc := r.pool.scoreMemberAt(p, trimmed, lat, isDef, now)
 			choices = append(choices, pooledChoice{
 				Provider:         p,
 				Model:            trimmed,
@@ -1286,7 +1490,7 @@ func (r *Router) rankPoolChoicesForOptions(cfg *config.Config, activeNames []str
 
 	for _, name := range activeNames {
 		p, ok := providerByName[name]
-		if !ok || providerMissingRequiredCredentials(p) || adapter.IsMediaOnlyProviderType(p.Type) {
+		if !ok || adapter.IsMediaOnlyProviderType(p.Type) {
 			continue
 		}
 		// Frozen providers are skipped entirely by the auto pool, not merely

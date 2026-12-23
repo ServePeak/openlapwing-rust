@@ -12,10 +12,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/open-free-llm-api/lapwing/internal/adapter"
-	"github.com/open-free-llm-api/lapwing/internal/config"
-	"github.com/open-free-llm-api/lapwing/internal/metrics"
-	"github.com/open-free-llm-api/lapwing/internal/router"
+	"github.com/openlapwing/openlapwing/internal/adapter"
+	"github.com/openlapwing/openlapwing/internal/config"
+	"github.com/openlapwing/openlapwing/internal/metrics"
+	"github.com/openlapwing/openlapwing/internal/router"
 )
 
 func TestVertexModelProbeUsesSavedCredentialsAndProject(t *testing.T) {
@@ -304,7 +304,7 @@ func TestVertexCredentialsJSONConfigMaskingSecretAndModelProbe(t *testing.T) {
 	if wSave.Code != http.StatusOK {
 		t.Fatalf("POST /api/config failed: %d %s", wSave.Code, wSave.Body.String())
 	}
-	liveCfg := s.GetConfig()
+	liveCfg := s.ConfigSnapshot()
 	if liveCfg.Providers[0].CredentialsJSON != savedCreds || liveCfg.Providers[0].Location != "eu" {
 		t.Fatalf("POST /api/config did not preserve credentials_json or update location: %+v", liveCfg.Providers[0])
 	}
@@ -447,7 +447,7 @@ func TestProviderAndModelProbePersistStatusToSQLite(t *testing.T) {
 	if wNoPersist.Code != http.StatusOK {
 		t.Fatalf("model test failed: %d %s", wNoPersist.Code, wNoPersist.Body.String())
 	}
-	if _, exists := s.GetConfig().Providers[0].ModelStatus["gemini-2.5-pro"]; exists {
+	if _, exists := s.ConfigSnapshot().Providers[0].ModelStatus["gemini-2.5-pro"]; exists {
 		t.Fatalf("expected model test without persist=true not to mutate saved ModelStatus")
 	}
 
@@ -513,7 +513,7 @@ func TestProviderTestFallsBackOnModel404AndPrefersVerified(t *testing.T) {
 	if len(tried) != 2 || tried[0] != "retired/old-model" || tried[1] != "minimaxai/minimax-m2" {
 		t.Fatalf("unexpected probe sequence: %v", tried)
 	}
-	if s.GetConfig().Providers[0].ModelStatus["retired/old-model"].Available {
+	if s.ConfigSnapshot().Providers[0].ModelStatus["retired/old-model"].Available {
 		t.Fatalf("expected 404 model marked unavailable")
 	}
 
@@ -576,8 +576,8 @@ func TestProviderAutoDisabledWhenZeroAvailableModelsAfterProbeOrStatusSave(t *te
 	if w1.Code != http.StatusOK || !strings.Contains(w1.Body.String(), `"provider_disabled":false`) {
 		t.Fatalf("expected provider_disabled=false while chat-b untested, got %d: %s", w1.Code, w1.Body.String())
 	}
-	if len(s.GetConfig().ActiveProviders) != 2 {
-		t.Fatalf("expected modelscope to stay active before all chat models tested, got %v", s.GetConfig().ActiveProviders)
+	if len(s.ConfigSnapshot().ActiveProviders) != 2 {
+		t.Fatalf("expected modelscope to stay active before all chat models tested, got %v", s.ConfigSnapshot().ActiveProviders)
 	}
 
 	// 2. Failing the final chat model (chat-b) leaves 0 available chat models (Qwen/Qwen-Image is non-chat) -> auto-disable modelscope!
@@ -586,8 +586,8 @@ func TestProviderAutoDisabledWhenZeroAvailableModelsAfterProbeOrStatusSave(t *te
 	if w2.Code != http.StatusOK || !strings.Contains(w2.Body.String(), `"provider_disabled":true`) {
 		t.Fatalf("expected provider_disabled=true once all chat models failed, got %d: %s", w2.Code, w2.Body.String())
 	}
-	if got := strings.Join(s.GetConfig().ActiveProviders, ","); got != "backup" {
-		t.Fatalf("expected ActiveProviders=[backup] after auto-disable, got %v", s.GetConfig().ActiveProviders)
+	if got := strings.Join(s.ConfigSnapshot().ActiveProviders, ","); got != "backup" {
+		t.Fatalf("expected ActiveProviders=[backup] after auto-disable, got %v", s.ConfigSnapshot().ActiveProviders)
 	}
 
 	reloaded := &config.Config{DBPath: dbPath}
@@ -604,8 +604,8 @@ func TestProviderAutoDisabledWhenZeroAvailableModelsAfterProbeOrStatusSave(t *te
 	if wSave.Code != http.StatusOK || !strings.Contains(wSave.Body.String(), `"provider_disabled":true`) {
 		t.Fatalf("expected models-status save to auto-disable backup, got %d: %s", wSave.Code, wSave.Body.String())
 	}
-	if len(s.GetConfig().ActiveProviders) != 0 {
-		t.Fatalf("expected empty ActiveProviders after backup disabled, got %v", s.GetConfig().ActiveProviders)
+	if len(s.ConfigSnapshot().ActiveProviders) != 0 {
+		t.Fatalf("expected empty ActiveProviders after backup disabled, got %v", s.ConfigSnapshot().ActiveProviders)
 	}
 
 	// 4. Saving models-status with an omitted model clears its stale available=false entry so toggling a model back on persists.
@@ -614,8 +614,8 @@ func TestProviderAutoDisabledWhenZeroAvailableModelsAfterProbeOrStatusSave(t *te
 	if wReenable.Code != http.StatusOK {
 		t.Fatalf("expected models-status clear to succeed, got %d: %s", wReenable.Code, wReenable.Body.String())
 	}
-	if _, stillFailed := s.GetConfig().Providers[1].ModelStatus["good-model"]; stillFailed {
-		t.Fatalf("expected omitted model to be cleared from ModelStatus, got %+v", s.GetConfig().Providers[1].ModelStatus)
+	if _, stillFailed := s.ConfigSnapshot().Providers[1].ModelStatus["good-model"]; stillFailed {
+		t.Fatalf("expected omitted model to be cleared from ModelStatus, got %+v", s.ConfigSnapshot().Providers[1].ModelStatus)
 	}
 }
 
@@ -662,8 +662,8 @@ func TestDeferAutoDisablePreventsPrematureMidBatchDeactivation(t *testing.T) {
 	if w1.Code != http.StatusOK || !strings.Contains(w1.Body.String(), `"provider_disabled":false`) {
 		t.Fatalf("expected defer_auto_disable to keep batch-prov active mid-batch, got %d: %s", w1.Code, w1.Body.String())
 	}
-	if len(s.GetConfig().ActiveProviders) != 1 || s.GetConfig().ActiveProviders[0] != "batch-prov" {
-		t.Fatalf("expected batch-prov still active mid-batch, got %v", s.GetConfig().ActiveProviders)
+	if len(s.ConfigSnapshot().ActiveProviders) != 1 || s.ConfigSnapshot().ActiveProviders[0] != "batch-prov" {
+		t.Fatalf("expected batch-prov still active mid-batch, got %v", s.ConfigSnapshot().ActiveProviders)
 	}
 
 	// Next model in batch passes -> provider remains active with good-2 verified.
@@ -672,8 +672,8 @@ func TestDeferAutoDisablePreventsPrematureMidBatchDeactivation(t *testing.T) {
 	if w2.Code != http.StatusOK || !strings.Contains(w2.Body.String(), `"status":"healthy"`) {
 		t.Fatalf("expected good-2 healthy, got %d: %s", w2.Code, w2.Body.String())
 	}
-	if len(s.GetConfig().ActiveProviders) != 1 || !s.GetConfig().Providers[0].ModelStatus["good-2"].Available {
-		t.Fatalf("expected batch-prov active with good-2 verified, got active=%v status=%+v", s.GetConfig().ActiveProviders, s.GetConfig().Providers[0].ModelStatus)
+	if len(s.ConfigSnapshot().ActiveProviders) != 1 || !s.ConfigSnapshot().Providers[0].ModelStatus["good-2"].Available {
+		t.Fatalf("expected batch-prov active with good-2 verified, got active=%v status=%+v", s.ConfigSnapshot().ActiveProviders, s.ConfigSnapshot().Providers[0].ModelStatus)
 	}
 }
 
@@ -762,11 +762,11 @@ func TestModelDisabledPreservesProbeAvailability(t *testing.T) {
 	if wProbe.Code != http.StatusOK {
 		t.Fatalf("re-probe paid-pro failed: %d %s", wProbe.Code, wProbe.Body.String())
 	}
-	afterProbe := s.GetConfig().Providers[0].ModelStatus["paid-pro"]
+	afterProbe := s.ConfigSnapshot().Providers[0].ModelStatus["paid-pro"]
 	if !afterProbe.Available || !afterProbe.Disabled {
 		t.Fatalf("expected re-probe to keep available=true and preserve disabled=true, got %+v", afterProbe)
 	}
-	probeOnlyCfg := s.GetConfig().Clone()
+	probeOnlyCfg := s.ConfigSnapshot().Clone()
 	probeOnlyCfg.Providers[0].ModelStatus = map[string]config.ModelHealth{
 		"paid-pro": afterProbe,
 	}
@@ -870,7 +870,7 @@ func TestFailedProbeOnDisabledModelDoesNotDisableProviderAndDeselectSyncsHealth(
 	if wProbe.Code != http.StatusOK {
 		t.Fatalf("probe disabled-chat failed: %d %s", wProbe.Code, wProbe.Body.String())
 	}
-	if !s.GetConfig().IsProviderNameActive("p1") {
+	if !s.ConfigSnapshot().IsProviderNameActive("p1") {
 		t.Fatalf("expected failing probe on already-disabled model not to deactivate provider")
 	}
 
@@ -882,7 +882,7 @@ func TestFailedProbeOnDisabledModelDoesNotDisableProviderAndDeselectSyncsHealth(
 	if wSave.Code != http.StatusOK {
 		t.Fatalf("save models-status failed: %d %s", wSave.Code, wSave.Body.String())
 	}
-	stats := metricsMgr.GetDashboardData(s.GetConfig())
+	stats := metricsMgr.GetDashboardData(s.ConfigSnapshot())
 	for _, h := range stats.Providers {
 		if h.Name == "p1" && h.Status != "idle" {
 			t.Fatalf("expected deselecting failed model to reconcile stale degraded health to idle, got %+v", h)
@@ -977,7 +977,7 @@ func TestProviderTestAdvancesOnTimeoutAndFormatsErrors(t *testing.T) {
 	if wSingle.Code != http.StatusOK {
 		t.Fatalf("single model test failed: %d %s", wSingle.Code, wSingle.Body.String())
 	}
-	for _, ph := range metricsMgr.GetDashboardData(s.GetConfig()).Providers {
+	for _, ph := range metricsMgr.GetDashboardData(s.ConfigSnapshot()).Providers {
 		if ph.Name == "nvidia-nim" && ph.Status != "idle" {
 			t.Fatalf("expected single-model failure with untested models remaining to stay idle, got %+v", ph)
 		}
@@ -1003,7 +1003,7 @@ func TestProviderTestAdvancesOnTimeoutAndFormatsErrors(t *testing.T) {
 	if len(tried) != 3 || tried[0] != "bigcode/starcoder2-15b" || tried[1] != "minimaxai/minimax-m3.1-flash" || tried[2] != "meta/llama-3.1-8b-instruct" {
 		t.Fatalf("unexpected probe sequence: %v", tried)
 	}
-	if gotErr := s.GetConfig().Providers[0].ModelStatus["minimaxai/minimax-m3.1-flash"].Error; !strings.Contains(gotErr, "Request timed out after 15s") {
+	if gotErr := s.ConfigSnapshot().Providers[0].ModelStatus["minimaxai/minimax-m3.1-flash"].Error; !strings.Contains(gotErr, "Request timed out after 15s") {
 		t.Fatalf("expected formatted timeout persisted for timed-out model, got %q", gotErr)
 	}
 
@@ -1014,7 +1014,7 @@ func TestProviderTestAdvancesOnTimeoutAndFormatsErrors(t *testing.T) {
 	if len(tried) != 1 || !strings.Contains(wAuth.Body.String(), `"status":"error"`) {
 		t.Fatalf("expected 401 to stop immediately on first candidate, tried=%v body=%s", tried, wAuth.Body.String())
 	}
-	for _, ph := range metricsMgr.GetDashboardData(s.GetConfig()).Providers {
+	for _, ph := range metricsMgr.GetDashboardData(s.ConfigSnapshot()).Providers {
 		if ph.Name == "auth-fail" && ph.Status == "idle" {
 			t.Fatalf("expected 401 provider test to record degraded health, got %+v", ph)
 		}
@@ -1116,7 +1116,7 @@ func TestProviderTestAutoRefreshesModelsOnEmptyOrAll404(t *testing.T) {
 	if len(staleProbed) != 2 || staleProbed[0] != "retired-model" || staleProbed[1] != "fresh-chat-model" {
 		t.Fatalf("unexpected stale-nim probe sequence (must skip user-disabled-model): %v", staleProbed)
 	}
-	if !s.GetConfig().Providers[0].ModelStatus["user-disabled-model"].Disabled {
+	if !s.ConfigSnapshot().Providers[0].ModelStatus["user-disabled-model"].Disabled {
 		t.Fatalf("expected user-disabled-model to stay disabled after auto-refresh")
 	}
 
@@ -1151,7 +1151,7 @@ func TestProviderTestAutoRefreshesModelsOnEmptyOrAll404(t *testing.T) {
 	if added, updated := s.replaceProviderModels("stale-nim", []string{"", "   "}, savedTs+100); added != 0 || updated != nil {
 		t.Fatalf("expected empty replaceProviderModels to be a no-op, got added=%d updated=%+v", added, updated)
 	}
-	if s.GetConfig().Providers[0].ModelsFetchedAt != savedTs || len(s.GetConfig().Providers[0].Models) != 2 {
+	if s.ConfigSnapshot().Providers[0].ModelsFetchedAt != savedTs || len(s.ConfigSnapshot().Providers[0].Models) != 2 {
 		t.Fatalf("expected empty replaceProviderModels not to mutate state")
 	}
 
@@ -1159,13 +1159,13 @@ func TestProviderTestAutoRefreshesModelsOnEmptyOrAll404(t *testing.T) {
 	explicitTs := int64(1700001234)
 	wStatus1 := httptest.NewRecorder()
 	s.handleAPIProviderModelsStatus(wStatus1, httptest.NewRequest("POST", "/api/providers/models/status", strings.NewReader(`{"provider":"stale-nim","models":["user-disabled-model","fresh-chat-model"],"model_status":{"user-disabled-model":{"available":true,"disabled":true,"updated_at":100}},"models_fetched_at":1700001234}`)))
-	if wStatus1.Code != http.StatusOK || s.GetConfig().Providers[0].ModelsFetchedAt != explicitTs {
-		t.Fatalf("expected models_fetched_at=%d saved, got code=%d ts=%d", explicitTs, wStatus1.Code, s.GetConfig().Providers[0].ModelsFetchedAt)
+	if wStatus1.Code != http.StatusOK || s.ConfigSnapshot().Providers[0].ModelsFetchedAt != explicitTs {
+		t.Fatalf("expected models_fetched_at=%d saved, got code=%d ts=%d", explicitTs, wStatus1.Code, s.ConfigSnapshot().Providers[0].ModelsFetchedAt)
 	}
 	wStatus2 := httptest.NewRecorder()
 	s.handleAPIProviderModelsStatus(wStatus2, httptest.NewRequest("POST", "/api/providers/models/status", strings.NewReader(`{"provider":"stale-nim","models":["user-disabled-model","fresh-chat-model"],"model_status":{"user-disabled-model":{"available":true,"disabled":true,"updated_at":100}}}`)))
-	if wStatus2.Code != http.StatusOK || s.GetConfig().Providers[0].ModelsFetchedAt != explicitTs {
-		t.Fatalf("expected models_fetched_at=%d preserved when omitted, got code=%d ts=%d", explicitTs, wStatus2.Code, s.GetConfig().Providers[0].ModelsFetchedAt)
+	if wStatus2.Code != http.StatusOK || s.ConfigSnapshot().Providers[0].ModelsFetchedAt != explicitTs {
+		t.Fatalf("expected models_fetched_at=%d preserved when omitted, got code=%d ts=%d", explicitTs, wStatus2.Code, s.ConfigSnapshot().Providers[0].ModelsFetchedAt)
 	}
 
 	// 2. Provider with 0 cached models auto-fetches /models once and succeeds.
@@ -1180,7 +1180,7 @@ func TestProviderTestAutoRefreshesModelsOnEmptyOrAll404(t *testing.T) {
 	if emptyFetchCalls != 1 {
 		t.Fatalf("expected exactly 1 /models fetch for empty provider, got %d", emptyFetchCalls)
 	}
-	if s.GetConfig().Providers[1].ModelsFetchedAt <= 0 {
+	if s.ConfigSnapshot().Providers[1].ModelsFetchedAt <= 0 {
 		t.Fatalf("expected empty provider ModelsFetchedAt recorded after auto-fetch")
 	}
 
@@ -1232,7 +1232,7 @@ func TestModelProbeReturnsRetryAfterMsOnRateLimit(t *testing.T) {
 	if !strings.Contains(w.Body.String(), `"retry_after_ms":12000`) {
 		t.Fatalf("expected retry_after_ms=12000 in response, got: %s", w.Body.String())
 	}
-	st := s.GetConfig().Providers[0].ModelStatus["llama-3.3-70b-versatile"]
+	st := s.ConfigSnapshot().Providers[0].ModelStatus["llama-3.3-70b-versatile"]
 	if !st.Available || st.LatencyMs != 95 {
 		t.Fatalf("expected transient 429 to preserve healthy model status, got %+v", st)
 	}
@@ -1398,7 +1398,7 @@ func TestLocalNoAuthAutoFetchAnd429PreservesHealthyProviderMetrics(t *testing.T)
 	if w429.Code != http.StatusOK {
 		t.Fatalf("expected 200 OK wrapper on 429 provider test, got %d: %s", w429.Code, w429.Body.String())
 	}
-	for _, ph := range metricsMgr.GetDashboardData(s.GetConfig()).Providers {
+	for _, ph := range metricsMgr.GetDashboardData(s.ConfigSnapshot()).Providers {
 		if ph.Name == "healthy-groq" && ph.Status != "healthy" {
 			t.Fatalf("expected transient 429 on already-healthy provider to keep metrics healthy, got %+v", ph)
 		}
@@ -1455,7 +1455,7 @@ func TestRecordProviderModelProbeAutoReenablesFailedDisabledModelOnly(t *testing
 	s.recordProviderModelProbe("p1", "manual-healthy", true, 90, "", false)
 	s.recordProviderModelProbe("p1", "manual-untested", true, 95, "", false)
 
-	ms := s.GetConfig().Providers[0].ModelStatus
+	ms := s.ConfigSnapshot().Providers[0].ModelStatus
 	if !ms["auto-disabled"].Available || ms["auto-disabled"].Disabled {
 		t.Fatalf("expected failed auto-disabled model to re-enable on healthy probe, got %+v", ms["auto-disabled"])
 	}
