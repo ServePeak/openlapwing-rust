@@ -14,8 +14,6 @@ import {
   PanelLeftOpen,
 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
-import { CloudSession } from '../api'
-import { CloudAccountMenu } from './CloudAccountMenu'
 
 export type TabType = 'overview' | 'providers' | 'models' | 'routes' | 'agents' | 'mcp' | 'skills' | 'logs' | 'playground' | 'settings'
 
@@ -25,14 +23,7 @@ interface SidebarProps {
   status?: 'online' | 'degraded' | 'offline'
   paused?: boolean
   version?: string
-  updateAvailable?: boolean
-  latestVersion?: string
-  cloudSession?: CloudSession | null
-  onCloudChanged: () => Promise<void>
-  onOpenAccountSettings: () => void
-  onOpenCloudImport?: (mode: 'vault' | 'catalog') => void
   onOpenAbout?: () => void
-  onNotify?: (text: string, type?: 'success' | 'info' | 'error') => void
 }
 
 const SIDEBAR_COLLAPSED_KEY = 'sidebar_collapsed'
@@ -42,14 +33,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onSelectTab,
   paused = false,
   version,
-  updateAvailable = false,
-  latestVersion,
-  cloudSession,
-  onCloudChanged,
-  onOpenAccountSettings,
-  onOpenCloudImport,
   onOpenAbout,
-  onNotify,
 }) => {
   const { t } = useTranslation()
   const versionLabel = version ? `v${version.replace(/^v/, '')}` : ''
@@ -97,23 +81,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
             type="button"
             onClick={onOpenAbout}
             className="relative cursor-pointer"
-            title={
-              updateAvailable && latestVersion
-                ? `OpenLapwing ${versionLabel} · ${t('settings.about_update_available_short', { version: latestVersion })}`
-                : `OpenLapwing${versionLabel ? ` ${versionLabel}` : ''} · ${paused ? t('nav.paused') : t('nav.running')}`
-            }
+            title={`OpenLapwing${versionLabel ? ` ${versionLabel}` : ''} · ${paused ? t('nav.paused') : t('nav.running')}`}
           >
             <img
               src="/icon.png"
               alt="OpenLapwing"
               className="w-9 h-9 rounded-xl shadow-xs shadow-slate-900/10 shrink-0 object-cover"
             />
-            {updateAvailable && (
-              <span
-                className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-rose-500 ring-2 ring-white"
-                aria-label={t('settings.about_update_available_short', { version: latestVersion || '' })}
-              />
-            )}
             <span
               className={`absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full ring-2 ring-white ${paused ? 'bg-amber-500' : 'bg-emerald-500'
                 }`}
@@ -172,21 +146,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 <button
                   type="button"
                   onClick={onOpenAbout}
-                  title={
-                    updateAvailable && latestVersion
-                      ? t('settings.about_update_available_short', { version: latestVersion })
-                      : t('settings.sec_about')
-                  }
-                  className={`relative inline-flex items-center gap-1 text-[10px] font-mono font-medium px-1 py-0.5 rounded-md border leading-none transition-colors shrink-0 whitespace-nowrap cursor-pointer ${
-                    updateAvailable
-                      ? 'bg-sky-50 hover:bg-sky-100 text-brand-accent border-sky-200/90'
-                      : 'bg-slate-100/90 hover:bg-sky-50 text-label-slate-500 hover:text-brand-accent border-slate-200/70 hover:border-sky-200'
-                  }`}
+                  title={t('settings.sec_about')}
+                  className="relative inline-flex items-center gap-1 text-[10px] font-mono font-medium px-1 py-0.5 rounded-md border leading-none transition-colors shrink-0 whitespace-nowrap cursor-pointer bg-slate-100/90 hover:bg-sky-50 text-label-slate-500 hover:text-brand-accent border-slate-200/70 hover:border-sky-200"
                 >
                   <span>{versionLabel}</span>
-                  {updateAvailable && (
-                    <span className="w-1.5 h-1.5 rounded-full bg-rose-500 shrink-0" />
-                  )}
                 </button>
               )}
             </div>
@@ -232,17 +195,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
           )
         })}
       </nav>
-
-      <div className={`${collapsed ? 'p-2.5' : 'p-3.5'} border-t border-slate-100`}>
-        <CloudAccountMenu
-          session={cloudSession}
-          collapsed={collapsed}
-          onChanged={onCloudChanged}
-          onOpenAccountSettings={onOpenAccountSettings}
-          onOpenCloudImport={onOpenCloudImport}
-          onNotify={onNotify}
-        />
-      </div>
     </aside>
   )
 }

@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useMemo, useRef } from 'react'
-import { api, BackupPreviewResponse, CloudAccountState, CloudSession, GatewayConfig, UpdateCheckResult } from '../api'
+import { api, BackupPreviewResponse, GatewayConfig } from '../api'
 import {
   Copy,
   Check,
@@ -19,7 +19,6 @@ import {
   Trash2,
   CheckCircle2,
   AlertCircle,
-  ChevronRight,
   X,
   ShieldCheck,
   Download,
@@ -27,11 +26,7 @@ import {
   Lock,
   Unlock,
   FileText,
-  Cloud,
-  LogOut,
   ExternalLink,
-  Loader2,
-  KeyRound,
   Info,
   Star,
 } from 'lucide-react'
@@ -45,9 +40,6 @@ import {
 import { getProviderIcon } from '../components/ProviderIcons'
 import { ConfirmModal } from '../components/ConfirmModal'
 import { CustomSelect } from '../components/CustomSelect'
-import { TelemetrySettingsCard } from '../components/TelemetrySettingsCard'
-import { CloudLoginFallback } from '../components/CloudLoginFallback'
-import { SelfUpdateCard } from '../components/SelfUpdateCard'
 import { copyToClipboard } from '../utils/clipboard'
 import { formatProviderLabel } from '../utils/providerDisplay'
 
@@ -55,11 +47,6 @@ interface SettingsPageProps {
   onConfigSaved?: () => Promise<void> | void
   initialSection?: string
   onInitialSectionConsumed?: () => void
-  cloudSession?: CloudSession | null
-  onCloudChanged?: () => Promise<void>
-  onOpenCloudImport?: (mode: 'vault' | 'catalog', options?: { upgrade?: boolean }) => void
-  updateInfo?: UpdateCheckResult | null
-  onUpdateChecked?: (res: UpdateCheckResult) => void
   onNotify?: (text: string, type?: 'success' | 'info' | 'error') => void
 }
 
@@ -67,26 +54,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   onConfigSaved,
   initialSection,
   onInitialSectionConsumed,
-  cloudSession,
-  onCloudChanged,
-  onOpenCloudImport,
-  updateInfo,
-  onUpdateChecked,
   onNotify,
 }) => {
   const { t, i18n } = useTranslation()
   const [activeSection, setActiveSection] = useState(initialSection || 'general')
-  const [cloudAccount, setCloudAccount] = useState<CloudAccountState | null>(null)
-  const [cloudBusy, setCloudBusy] = useState(false)
-  const [cloudLiveSession, setCloudLiveSession] = useState<CloudSession | null>(cloudSession || null)
-  const [cloudPendingAuthUrl, setCloudPendingAuthUrl] = useState('')
-
-  useEffect(() => {
-    setCloudLiveSession(cloudSession || null)
-    if (cloudSession?.logged_in) {
-      setCloudPendingAuthUrl('')
-    }
-  }, [cloudSession])
 
   useEffect(() => {
     if (initialSection) {
@@ -95,25 +66,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     }
   }, [initialSection, onInitialSectionConsumed])
 
-  const refreshCloudAccount = async () => {
-    setCloudBusy(true)
-    try {
-      const res = await api.cloudAccount()
-      setCloudLiveSession(res.session)
-      setCloudAccount(res.account_state)
-      await onCloudChanged?.()
-    } catch (e: any) {
-      onNotify?.(e?.message || t('cloud.panel_failed'), 'error')
-    } finally {
-      setCloudBusy(false)
-    }
-  }
-
-  useEffect(() => {
-    if (activeSection === 'cloud' && cloudSession?.logged_in) {
-      void refreshCloudAccount()
-    }
-  }, [activeSection, cloudSession?.logged_in, cloudSession?.user_id, cloudSession?.last_sync_at])
   const [config, setConfig] = useState<GatewayConfig | null>(null)
 
   const [port, setPort] = useState('8399')
@@ -142,8 +94,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     pending_restart?: boolean
   }>({})
   const [copiedAbout, setCopiedAbout] = useState(false)
-  const [localUpdateInfo, setLocalUpdateInfo] = useState<UpdateCheckResult | null>(updateInfo || null)
-  const [checkingUpdate, setCheckingUpdate] = useState(false)
   const [starBannerDismissed, setStarBannerDismissed] = useState<boolean>(() => {
     try {
       return localStorage.getItem('lapwing_about_star_dismissed') === '1'
@@ -152,39 +102,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     }
   })
 
-  useEffect(() => {
-    if (updateInfo) setLocalUpdateInfo(updateInfo)
-  }, [updateInfo])
-
-  const handleCheckForUpdates = async (force = true) => {
-    setCheckingUpdate(true)
-    if (force && localUpdateInfo?.status === 'error') {
-      setLocalUpdateInfo(null)
-    }
-    try {
-      const res = await api.checkForUpdates(force)
-      setLocalUpdateInfo(res)
-      onUpdateChecked?.(res)
-      if (force) {
-        if (res.status === 'update_available' && res.latest_version) {
-          onNotify?.(t('settings.about_update_available_short', { version: res.latest_version }), 'info')
-        } else if (res.status === 'up_to_date') {
-          onNotify?.(t('settings.about_up_to_date'), 'success')
-        } else if (res.status === 'error') {
-          onNotify?.(res.error || t('settings.about_update_failed'), 'error')
-        }
-      }
-      return res
-    } catch (e: any) {
-      if (force) {
-        onNotify?.(e?.message || t('settings.about_update_failed'), 'error')
-      }
-      return null
-    } finally {
-      setCheckingUpdate(false)
-    }
-  }
-
   const [dbPath, setDbPath] = useState('~/.lapwing/gateway.db')
   const [totalLogs, setTotalLogs] = useState(0)
   const [cleaningLogs, setCleaningLogs] = useState(false)
@@ -192,7 +109,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const [launchAtLogin, setLaunchAtLogin] = useState(true)
   const [minimizeToTray, setMinimizeToTray] = useState(true)
   const [verboseLogging, setVerboseLogging] = useState(false)
-  const [telemetryEnabled, setTelemetryEnabled] = useState(true)
 
   const [copied, setCopied] = useState(false)
   const [copiedKey, setCopiedKey] = useState(false)
@@ -237,7 +153,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         if (res.config.minimize_to_tray !== undefined) {
           setMinimizeToTray(res.config.minimize_to_tray)
         }
-        setTelemetryEnabled(res.config.telemetry_enabled ?? true)
       }
 
       if (res && res.lan) {
@@ -625,7 +540,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           verbose_logging: verboseLogging,
           launch_at_login: launchAtLogin,
           minimize_to_tray: minimizeToTray,
-          telemetry_enabled: telemetryEnabled,
         }
         const res = await api.saveConfig(updated)
         setShowApiKey(false)
@@ -700,7 +614,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [saving, port, proxyUrl, apiKey, allowLan, logRetentionDays, verboseLogging, launchAtLogin, minimizeToTray, telemetryEnabled, config])
+  }, [saving, port, proxyUrl, apiKey, allowLan, logRetentionDays, verboseLogging, launchAtLogin, minimizeToTray, config])
 
   const isDirty = useMemo(() => {
     if (!config) return false
@@ -712,8 +626,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       logRetentionDays !== (config.log_retention_days ?? 365) ||
       verboseLogging !== Boolean(config.verbose_logging) ||
       launchAtLogin !== (config.launch_at_login ?? true) ||
-      minimizeToTray !== (config.minimize_to_tray ?? true) ||
-      telemetryEnabled !== (config.telemetry_enabled ?? true)
+      minimizeToTray !== (config.minimize_to_tray ?? true)
     )
   }, [
     config,
@@ -725,7 +638,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     verboseLogging,
     launchAtLogin,
     minimizeToTray,
-    telemetryEnabled,
   ])
 
   const formatHostOS = (os?: string) => {
@@ -740,7 +652,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     { id: 'general', label: t('settings.sec_general'), icon: Sliders },
     { id: 'network', label: t('settings.sec_network'), icon: Network },
     { id: 'storage', label: t('settings.sec_storage'), icon: HardDrive },
-    { id: 'cloud', label: t('cloud.sec_cloud'), icon: Cloud },
     { id: 'about', label: t('settings.sec_about'), icon: Info },
   ]
 
@@ -823,371 +734,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             <span>{sections.find((s) => s.id === activeSection)?.label || t('settings.sec_general')}</span>
             {activeSection !== 'about' && (
               <span className="text-[11px] font-normal text-label-slate-400">
-                {activeSection === 'cloud'
-                  ? t('cloud.instant_effect_tip')
-                  : activeSection === 'general'
+                {activeSection === 'general'
                   ? t('settings.general_instant_effect_tip')
                   : t('settings.auto_save_tip')}
               </span>
             )}
           </h3>
-
-          {activeSection === 'cloud' && (() => {
-            const loggedIn = !!cloudLiveSession?.logged_in
-            const isPro = !!cloudLiveSession?.is_pro
-            const claimed = !!cloudAccount?.catalog_claimed || !!cloudLiveSession?.catalog_claimed
-            const catalogDate = (cloudAccount?.catalog_version || cloudLiveSession?.catalog_version || '').replace(/^(\d{4}-\d{2}-\d{2}).*$/, '$1')
-            const hasCatalogChanges = cloudAccount?.has_catalog_changes
-            const freeProviderCount =
-              cloudAccount?.free_provider_count ??
-              (cloudAccount?.free_catalog_slugs?.length ? cloudAccount.free_catalog_slugs.length : 2)
-
-            return (
-              <div className="space-y-5 max-w-2xl text-xs">
-                {!loggedIn ? (
-                  <div className="rounded-2xl border border-slate-200/80 bg-slate-50/60 p-6 space-y-4">
-                    <div className="flex flex-col sm:flex-row sm:items-center gap-4">
-                      <div className="w-11 h-11 rounded-2xl bg-violet-100/80 text-label-violet-600 flex items-center justify-center shrink-0">
-                        <Cloud className="w-5 h-5" />
-                      </div>
-                      <div className="flex-1 min-w-0 space-y-1">
-                        <h4 className="text-sm font-bold text-label-slate-800">{t('cloud.panel_title')}</h4>
-                        <p className="text-xs text-label-slate-500 leading-relaxed">{t('cloud.panel_intro')}</p>
-                        <p className="text-[11px] text-label-slate-500 flex items-center gap-1">
-                          <Lock className="w-3 h-3 text-label-emerald-600 shrink-0" />
-                          <span>{t('cloud.local_only_privacy_note')}</span>
-                        </p>
-                        <p className="text-[11px] text-label-slate-400 flex items-center gap-1.5 flex-wrap">
-                          <span>{t('cloud.panel_local_free')}</span>
-                          <span aria-hidden="true">·</span>
-                          <button
-                            type="button"
-                            onClick={() => void api.openExternal('https://freellm.net/?utm_source=lapwing&utm_campaign=cloud_intro')}
-                            className="inline-flex items-center gap-0.5 text-label-slate-500 hover:text-label-violet-600 transition-colors cursor-pointer"
-                          >
-                            <span>{t('cloud.panel_visit_site')}</span>
-                            <ExternalLink className="w-2.5 h-2.5" />
-                          </button>
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        disabled={cloudBusy}
-                        onClick={async () => {
-                          setCloudBusy(true)
-                          try {
-                            const res = await api.cloudLogin(true)
-                            if (res?.auth_url) {
-                              setCloudPendingAuthUrl(res.auth_url)
-                            }
-                            notify(t('cloud.panel_login_opened'), 'info')
-                          } catch (e: any) {
-                            notify(e?.message || t('cloud.panel_failed'), 'error')
-                          } finally {
-                            setCloudBusy(false)
-                          }
-                        }}
-                        className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-xs font-semibold shadow-xs transition-all cursor-pointer shrink-0 disabled:opacity-50"
-                      >
-                        {cloudBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ExternalLink className="w-3.5 h-3.5" />}
-                        <span>{t('cloud.panel_login')}</span>
-                      </button>
-                    </div>
-                    {cloudPendingAuthUrl && (
-                      <CloudLoginFallback
-                        authUrl={cloudPendingAuthUrl}
-                        onDismiss={() => setCloudPendingAuthUrl('')}
-                        onNotify={notify}
-                      />
-                    )}
-                  </div>
-                ) : (
-                  <>
-                    <div className="rounded-2xl border border-slate-200/80 bg-slate-50/70 p-4 flex flex-wrap items-center justify-between gap-3">
-                      <div className="flex items-center gap-3 min-w-0">
-                        <div className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${isPro ? 'bg-violet-100 text-label-violet-600' : 'bg-slate-200/80 text-label-slate-600'}`}>
-                          <Cloud className="w-5 h-5" />
-                        </div>
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2">
-                            <span className="font-semibold text-label-slate-900 truncate">
-                              {cloudLiveSession?.email || cloudLiveSession?.name || 'FreeLLM'}
-                            </span>
-                            <span
-                              className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
-                                isPro ? 'bg-violet-100 text-label-violet-700' : 'bg-slate-200/80 text-label-slate-600'
-                              }`}
-                            >
-                              {isPro ? 'Plus' : t('cloud.panel_free')}
-                            </span>
-                          </div>
-                          <p className="text-[11px] text-label-slate-400 mt-0.5">
-                            {catalogDate
-                              ? `${t('cloud.panel_directory_updated')} ${catalogDate}`
-                              : t('cloud.panel_claim_hint')}
-                          </p>
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-2 flex-wrap">
-                        {!isPro && (
-                          <button
-                            type="button"
-                            onClick={() => void api.openExternal('https://freellm.net/pricing?utm_source=lapwing&utm_campaign=settings_upgrade')}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-xs font-semibold shadow-xs transition-all cursor-pointer"
-                          >
-                            <span>{t('cloud.panel_pricing')}</span>
-                            <ExternalLink className="w-3 h-3" />
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => void api.openExternal('https://freellm.net/dashboard?utm_source=lapwing&utm_campaign=settings_vault')}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 bg-panel hover:bg-slate-50 text-label-slate-600 text-xs font-medium transition-colors cursor-pointer"
-                        >
-                          <span>{t('cloud.panel_manage_vault')}</span>
-                          <ExternalLink className="w-3 h-3 text-label-slate-400" />
-                        </button>
-                        <button
-                          type="button"
-                          disabled={cloudBusy}
-                          onClick={() => void refreshCloudAccount()}
-                          title={t('cloud.panel_refresh')}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 bg-panel hover:bg-slate-50 text-label-slate-600 text-xs font-medium transition-colors cursor-pointer disabled:opacity-50"
-                        >
-                          <RefreshCw className={`w-3.5 h-3.5 ${cloudBusy ? 'animate-spin' : ''}`} />
-                          <span>{t('common.refresh')}</span>
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      <button
-                        type="button"
-                        onClick={() => onOpenCloudImport?.('vault')}
-                        className="group text-left p-4 rounded-2xl border border-slate-200/80 bg-panel hover:border-violet-300 hover:bg-violet-50/30 transition-all cursor-pointer flex items-start gap-3"
-                      >
-                        <div className="w-9 h-9 rounded-xl bg-violet-50 text-label-violet-600 flex items-center justify-center shrink-0">
-                          <KeyRound className="w-4 h-4" />
-                        </div>
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-semibold text-label-slate-800 group-hover:text-label-violet-700 transition-colors">
-                              {t('cloud.panel_vault')}
-                            </span>
-                            <ChevronRight className="w-4 h-4 text-slate-300 group-hover:text-label-violet-500 transition-colors shrink-0" />
-                          </div>
-                          <p className="text-[11px] text-label-slate-400 mt-1 leading-relaxed">
-                            {isPro
-                              ? t('cloud.panel_vault_hint_pro')
-                              : cloudAccount && typeof cloudAccount.vault_imported_count === 'number'
-                              ? t('cloud.panel_vault_hint_quota', {
-                                  used: cloudAccount.vault_imported_count,
-                                  limit: cloudAccount.vault_free_limit ?? 5,
-                                })
-                              : t('cloud.panel_vault_hint', { limit: cloudAccount?.vault_free_limit ?? 5 })}
-                          </p>
-                        </div>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => onOpenCloudImport?.('catalog')}
-                        className="group text-left p-4 rounded-2xl border border-slate-200/80 bg-panel hover:border-violet-300 hover:bg-violet-50/30 transition-all cursor-pointer flex items-start gap-3"
-                      >
-                        <div className="w-9 h-9 rounded-xl bg-sky-50 text-label-sky-600 flex items-center justify-center shrink-0">
-                          <Download className="w-4 h-4" />
-                        </div>
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-1.5 min-w-0">
-                              <span className="font-semibold text-label-slate-800 group-hover:text-label-violet-700 transition-colors truncate">
-                                {isPro || claimed ? t('cloud.panel_update') : t('cloud.panel_claim')}
-                              </span>
-                              {!isPro && !claimed && (
-                                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-50 text-label-emerald-700 border border-emerald-200/70 shrink-0">
-                                  {t('cloud.settings_badge_free_count', { count: freeProviderCount })}
-                                </span>
-                              )}
-                              {claimed && hasCatalogChanges === false && (
-                                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-50 text-label-emerald-700 border border-emerald-200/70 shrink-0">
-                                  {t('cloud.settings_badge_up_to_date')}
-                                </span>
-                              )}
-                              {!isPro && claimed && hasCatalogChanges === true && (
-                                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-violet-50 text-label-violet-600 shrink-0">
-                                  Plus
-                                </span>
-                              )}
-                              {isPro && hasCatalogChanges === true && (
-                                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-sky-50 text-label-sky-700 border border-sky-200/70 shrink-0">
-                                  {t('cloud.settings_badge_updates')}
-                                </span>
-                              )}
-                            </div>
-                            <ChevronRight className="w-4 h-4 text-slate-300 group-hover:text-label-violet-500 transition-colors shrink-0" />
-                          </div>
-                          <p className="text-[11px] text-label-slate-400 mt-1 leading-relaxed">
-                            {!isPro && !claimed ? (
-                              t('cloud.settings_catalog_free_initial', { count: freeProviderCount })
-                            ) : claimed && hasCatalogChanges === false ? (
-                              <span>
-                                <span className="text-label-emerald-700 font-medium">
-                                  {t('cloud.settings_catalog_up_to_date')}
-                                </span>
-                                {catalogDate ? ` · ${catalogDate}` : ''}
-                              </span>
-                            ) : !isPro && claimed && hasCatalogChanges === true ? (
-                              <span className="text-label-slate-500">
-                                {t('cloud.settings_catalog_updates_plus')}
-                              </span>
-                            ) : isPro && hasCatalogChanges === true ? (
-                              <span>
-                                <span className="text-label-sky-700 font-medium">
-                                  {t('cloud.settings_catalog_pro_update')}
-                                </span>
-                                {catalogDate ? ` · ${catalogDate}` : ''}
-                              </span>
-                            ) : isPro ? (
-                              <span>
-                                {t('cloud.settings_catalog_pro_full')}
-                                {catalogDate ? ` · ${catalogDate}` : ''}
-                              </span>
-                            ) : catalogDate ? (
-                              `${t('cloud.panel_directory_updated')} ${catalogDate}`
-                            ) : (
-                              t('cloud.panel_claim_hint')
-                            )}
-                          </p>
-                        </div>
-                      </button>
-                    </div>
-
-                    <div className="rounded-2xl border border-slate-200/80 bg-panel p-4 space-y-3">
-                      <div className="flex items-start justify-between gap-4">
-                        <div className="space-y-1">
-                          <div className="flex items-center gap-2">
-                            <span className="font-semibold text-label-slate-800">{t('cloud.panel_auto')}</span>
-                            {!isPro && (
-                              <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-violet-50 text-label-violet-600">
-                                Plus
-                              </span>
-                            )}
-                          </div>
-                          <p className="text-[11px] text-label-slate-400 leading-relaxed">{t('cloud.panel_auto_hint')}</p>
-                        </div>
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-checked={!!cloudLiveSession?.auto_sync}
-                          disabled={cloudBusy}
-                          onClick={async () => {
-                            const next = !cloudLiveSession?.auto_sync
-                            if (next && !isPro) {
-                              onOpenCloudImport?.('catalog', { upgrade: true })
-                              return
-                            }
-                            setCloudBusy(true)
-                            try {
-                              const updated = await api.cloudPreferences(next)
-                              setCloudLiveSession(updated)
-                              await onCloudChanged?.()
-                            } catch (e: any) {
-                              onNotify?.(e?.message || t('cloud.panel_failed'), 'error')
-                            } finally {
-                              setCloudBusy(false)
-                            }
-                          }}
-                          className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors cursor-pointer disabled:opacity-50 ${
-                            cloudLiveSession?.auto_sync ? 'bg-violet-600' : 'bg-slate-200'
-                          }`}
-                        >
-                          <span
-                            className={`inline-block h-3.5 w-3.5 transform rounded-full bg-panel shadow-xs transition-transform ${
-                              cloudLiveSession?.auto_sync ? 'translate-x-4.5' : 'translate-x-1'
-                            }`}
-                          />
-                        </button>
-                      </div>
-
-                      <div className="pt-2.5 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
-                        <span className="text-[11px] text-label-slate-400">
-                          {cloudLiveSession?.last_sync_at
-                            ? `${t('cloud.panel_last_sync')}: ${new Date(cloudLiveSession.last_sync_at * 1000).toLocaleString()}`
-                            : t('cloud.panel_keep_local')}
-                        </span>
-                        {isPro && (
-                          <button
-                            type="button"
-                            disabled={cloudBusy}
-                            onClick={async () => {
-                              setCloudBusy(true)
-                              try {
-                                const syncRes = await api.cloudSync()
-                                await refreshCloudAccount()
-                                const parts: string[] = []
-                                if ((syncRes.added_count ?? 0) > 0) {
-                                  parts.push(t('cloud.toast_part_added_providers', { count: syncRes.added_count }))
-                                }
-                                if ((syncRes.added_models_count ?? 0) > 0) {
-                                  parts.push(t('cloud.toast_part_added_models', { count: syncRes.added_models_count }))
-                                }
-                                if ((syncRes.deprecated_models_count ?? 0) > 0) {
-                                  parts.push(t('cloud.toast_part_deprecated_models', { count: syncRes.deprecated_models_count }))
-                                }
-                                if ((syncRes.deprecated_providers_count ?? 0) > 0) {
-                                  parts.push(t('cloud.toast_part_deprecated_providers', { count: syncRes.deprecated_providers_count }))
-                                }
-                                onNotify?.(
-                                  parts.length > 0
-                                    ? t('cloud.toast_catalog_synced_summary', { summary: parts.join(t('cloud.toast_part_sep')) })
-                                    : t('cloud.panel_synced'),
-                                  'success'
-                                )
-                              } catch (e: any) {
-                                onNotify?.(e?.message || t('cloud.panel_failed'), 'error')
-                              } finally {
-                                setCloudBusy(false)
-                              }
-                            }}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-violet-50 hover:bg-violet-100 text-label-violet-700 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
-                          >
-                            <RefreshCw className={`w-3.5 h-3.5 ${cloudBusy ? 'animate-spin' : ''}`} />
-                            <span>{t('cloud.sync_now')}</span>
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
-                      <p className="text-[11px] text-label-slate-400">{t('cloud.panel_keep_local')}</p>
-                      <button
-                        type="button"
-                        disabled={cloudBusy}
-                        onClick={async () => {
-                          setCloudBusy(true)
-                          try {
-                            await api.cloudLogout()
-                            setCloudLiveSession(null)
-                            setCloudAccount(null)
-                            await onCloudChanged?.()
-                            onNotify?.(t('cloud.panel_signed_out'), 'info')
-                          } catch (e: any) {
-                            onNotify?.(e?.message || t('cloud.panel_failed'), 'error')
-                          } finally {
-                            setCloudBusy(false)
-                          }
-                        }}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 bg-panel hover:border-rose-200 hover:bg-rose-50 text-label-slate-600 hover:text-label-rose-600 text-xs font-medium transition-colors cursor-pointer disabled:opacity-50"
-                      >
-                        <LogOut className="w-3.5 h-3.5" />
-                        <span>{t('cloud.panel_logout')}</span>
-                      </button>
-                    </div>
-                  </>
-                )}
-              </div>
-            )
-          })()}
 
           {activeSection === 'network' && (
             <div className="space-y-6 max-w-2xl text-xs">
@@ -2084,17 +1636,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   </label>
                 </div>
 
-                <TelemetrySettingsCard
-                  enabled={telemetryEnabled}
-                  onToggle={async (next) => {
-                    const prev = telemetryEnabled
-                    setTelemetryEnabled(next)
-                    const outcome = await saveInstantPatch({ telemetry_enabled: next })
-                    if (outcome === 'failed') {
-                      setTelemetryEnabled(prev)
-                    }
-                  }}
-                />
               </div>
             </div>
           )}
@@ -2186,19 +1727,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 </div>
               </div>
 
-              {localUpdateInfo && <SelfUpdateCard info={localUpdateInfo} onNotify={onNotify} />}
-
               <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  disabled={checkingUpdate}
-                  onClick={() => void handleCheckForUpdates(true)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-violet-600 hover:bg-violet-700 disabled:opacity-60 text-white text-xs font-semibold shadow-xs transition-colors cursor-pointer"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdate ? 'animate-spin' : ''}`} />
-                  <span>{checkingUpdate ? t('settings.about_checking_update') : t('settings.about_check_update')}</span>
-                </button>
-
                 <button
                   type="button"
                   onClick={() => void handleCopyAboutInfo()}
@@ -2218,7 +1747,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => void api.openExternal('https://freellm.net/?utm_source=lapwing&utm_campaign=about')}
+                  onClick={() => void api.openExternal('https://openlapwing.org')}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 bg-panel hover:bg-slate-50 text-xs font-semibold text-label-slate-700 transition-colors cursor-pointer"
                 >
                   <Globe className="w-3.5 h-3.5 text-label-slate-500" />
@@ -2237,7 +1766,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   <div className="flex items-center gap-1.5 shrink-0">
                     <button
                       type="button"
-                      onClick={() => void api.openExternal('https://github.com/open-free-llm-api/openlapwing')}
+                      onClick={() => void api.openExternal('https://github.com/openlapwing/openlapwing')}
                       className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl border border-slate-200 bg-panel hover:bg-slate-50 text-xs font-semibold text-label-slate-800 shadow-2xs transition-colors cursor-pointer whitespace-nowrap"
                     >
                       <Star className="w-3.5 h-3.5 text-amber-500" />

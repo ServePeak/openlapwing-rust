@@ -1,6 +1,6 @@
 import React, { useEffect, useState, useMemo, useRef, useCallback } from 'react'
 import { createPortal } from 'react-dom'
-import { api, GatewayConfig, ModelHealth, ModelScoreEntry, ProviderConfig, ProviderHealth, QuotaSpec, LogItem, FrozenProviderStatus } from '../api'
+import { api, GatewayConfig, ModelHealth, ModelPrice, ModelScoreEntry, ProviderConfig, ProviderHealth, QuotaSpec, LogItem, FrozenProviderStatus, ProviderQuotaUsage } from '../api'
 import {
   Plus,
   Edit2,
@@ -29,7 +29,6 @@ import {
   AlertCircle,
   Info,
   HelpCircle,
-  Cloud,
   ChevronDown,
   Snowflake,
   Zap,
@@ -72,9 +71,14 @@ import { CustomSelect } from '../components/CustomSelect'
 import { Checkbox } from '../components/Checkbox'
 import { copyToClipboard } from '../utils/clipboard'
 import { formatProviderLabel } from '../utils/providerDisplay'
-import { FreeProviderQuickBar } from '../components/FreeProviderQuickBar'
 import { FrozenProvidersBanner } from '../components/FrozenProvidersBanner'
 import { formatFreezeRemaining, formatResumeClock, getFreezeReasonLabel } from '../utils/freezeFormat'
+import {
+  formatCustomBody,
+  formatCustomHeaders,
+  parseBodyLines,
+  parseHeaderLines,
+} from '../utils/customRequest'
 
 const normalizeFormProviderType = (rawType?: string): string => {
   const t = (rawType || '').trim().toLowerCase()
@@ -305,135 +309,6 @@ const countdownWithSignal = async (
   }
 }
 
-const toFreeLLMPathSlug = (raw: string) =>
-  raw
-    .trim()
-    .toLowerCase()
-    .replace(/:free$/, '')
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-|-$/g, '')
-
-const buildFreeLLMProviderUrl = (slug: string, campaign?: string): string => {
-  const path = slug ? `/providers/${slug}` : '/providers/'
-  const params = new URLSearchParams({ utm_source: 'lapwing' })
-  if (campaign) params.set('utm_campaign', campaign)
-  return `https://freellm.net${path}?${params.toString()}`
-}
-
-const resolveFreeLLMProviderUrl = (
-  p: {
-    cloudId?: string
-    source?: string
-    name?: string
-    baseUrl?: string
-    type?: string
-  },
-  campaign?: string
-): string => {
-  const url = resolveFreeLLMProviderUrlBase(p, campaign)
-  // The key flow lands on the provider page's "How to get a free API key"
-  // section instead of the top of a long page. Named provider pages only:
-  // the generic /providers/ index has no such section.
-  if (url && campaign === 'get_key') {
-    try {
-      const path = new URL(url).pathname
-      if (path.startsWith('/providers/') && path !== '/providers/') {
-        return `${url}#quick-start`
-      }
-    } catch {
-      // Not a parseable URL: return it untouched.
-    }
-  }
-  return url
-}
-
-const resolveFreeLLMProviderUrlBase = (
-  p: {
-    cloudId?: string
-    source?: string
-    name?: string
-    baseUrl?: string
-    type?: string
-  },
-  campaign?: string
-): string => {
-  if (isLocalNoAuthEndpoint(p.baseUrl)) return ''
-
-  const cid = (p.cloudId || '').trim()
-  if (cid.toLowerCase().startsWith('curated:')) {
-    const slug = toFreeLLMPathSlug(cid.slice('curated:'.length))
-    if (slug) return buildFreeLLMProviderUrl(slug, campaign)
-  }
-
-  const url = (p.baseUrl || '').toLowerCase()
-  const type = (p.type || '').toLowerCase()
-  const domainMap: Array<[string, string]> = [
-    ['openrouter.ai', 'openrouter'],
-    ['groq.com', 'groq'],
-    ['mistral.ai', 'mistral-ai'],
-    ['generativelanguage.googleapis.com', 'google-gemini'],
-    ['cerebras.ai', 'cerebras'],
-    ['integrate.api.nvidia.com', 'nvidia-nim'],
-    ['glhf.chat', 'glhf-chat'],
-    ['chutes.ai', 'chutes-ai'],
-    ['api.x.ai', 'grok-xai'],
-    ['cohere.ai', 'cohere'],
-    ['cohere.com', 'cohere'],
-    ['cloudflare.com', 'cloudflare-workers-ai'],
-    ['models.inference.ai.azure.com', 'github-models'],
-    ['models.github.ai', 'github-models'],
-    ['siliconflow.cn', 'siliconflow'],
-    ['siliconflow.com', 'siliconflow'],
-    ['huggingface.co', 'hugging-face'],
-    ['modelscope.cn', 'modelscope'],
-    ['bigmodel.cn', 'z-ai-zhipu-ai'],
-    ['deepseek.com', 'deepseek'],
-    ['kilo.ai', 'kilo-code'],
-    ['ai21.com', 'ai21-labs'],
-    ['aionlabs.ai', 'aion-labs'],
-    ['llm7.io', 'llm7-io'],
-    ['ollama.com', 'ollama-cloud'],
-    ['dashscope.aliyuncs.com', 'alibaba-cloud-model-studio'],
-    ['dashscope-intl.aliyuncs.com', 'alibaba-cloud-model-studio'],
-    ['nebius.com', 'nebius'],
-    ['nscale.com', 'nscale'],
-    ['ovh.net', 'ovhcloud-ai-endpoints'],
-    ['sambanova.ai', 'sambanova'],
-    ['opencode.ai', 'opencode'],
-    ['agnes-ai.com', 'agnes-ai'],
-    ['cline.bot', 'cline'],
-    ['perch.ai', 'perch-ai'],
-    ['fal.run', 'fal-ai'],
-    ['fal.ai', 'fal-ai'],
-    ['kie.ai', 'kie-ai'],
-    ['replicate.com', 'replicate'],
-    ['seeapi.com', 'seeapi'],
-  ]
-  for (const [host, slug] of domainMap) {
-    if (url.includes(host)) {
-      return buildFreeLLMProviderUrl(slug, campaign)
-    }
-  }
-  if (isAiStudioProviderType(type)) {
-    return buildFreeLLMProviderUrl('google-gemini', campaign)
-  }
-  if (type === 'fal' || type === 'fal_ai') {
-    return buildFreeLLMProviderUrl('fal-ai', campaign)
-  }
-  if (type === 'kie' || type === 'kie_ai') {
-    return buildFreeLLMProviderUrl('kie-ai', campaign)
-  }
-  if (type === 'replicate') {
-    return buildFreeLLMProviderUrl('replicate', campaign)
-  }
-  if (type === 'seeapi' || type === 'see_api') {
-    return buildFreeLLMProviderUrl('seeapi', campaign)
-  }
-  if (p.source === 'freellm_curated' || p.source === 'freellm_vault') {
-    return buildFreeLLMProviderUrl('', campaign)
-  }
-  return ''
-}
 
 const inferProviderAuthType = (p: ProviderConfig): 'api_key' | 'credentials_json' => {
   const raw = (p.auth_type || '').trim().toLowerCase()
@@ -574,36 +449,17 @@ const isMediaOnlyProviderType = (rawType?: string): boolean => {
 }
 
 const resolveProviderKeyGuideUrl = (p: {
-  cloudId?: string
-  source?: string
   name?: string
   baseUrl?: string
   type?: string
   preset?: ProviderPresetId | null
 }): string => {
-  const freeUrl = resolveFreeLLMProviderUrl(p, 'get_key')
-  if (freeUrl) return freeUrl
   if (isLocalNoAuthEndpoint(p.baseUrl)) return ''
 
   const url = (p.baseUrl || '').trim().toLowerCase()
   const type = (p.type || '').trim().toLowerCase()
   if (p.preset === 'cloudflare' || url.includes('cloudflare.com')) {
-    return `${buildFreeLLMProviderUrl('cloudflare-workers-ai', 'get_key')}#quick-start`
-  }
-  if (p.preset === 'fal') {
-    return `${buildFreeLLMProviderUrl('fal-ai', 'get_key')}#quick-start`
-  }
-  if (p.preset === 'kie') {
-    return `${buildFreeLLMProviderUrl('kie-ai', 'get_key')}#quick-start`
-  }
-  if (p.preset === 'replicate') {
-    return `${buildFreeLLMProviderUrl('replicate', 'get_key')}#quick-start`
-  }
-  if (p.preset === 'seeapi') {
-    return `${buildFreeLLMProviderUrl('seeapi', 'get_key')}#quick-start`
-  }
-  if (p.preset === 'mistral' || url.includes('mistral.ai')) {
-    return `${buildFreeLLMProviderUrl('mistral-ai', 'get_key')}#quick-start`
+    return CLOUDFLARE_AI_GUIDE_URL
   }
   if (isVertexProviderType(type)) {
     if (!url || isOfficialVertexHostURL(url)) {
@@ -922,6 +778,139 @@ const resolveModelsPlaceholder = (opts: {
   }
 }
 
+interface QuotaFormValues {
+  rpm: string
+  rpd: string
+  tpm: string
+  tpd: string
+}
+
+const EMPTY_QUOTA_FORM: QuotaFormValues = { rpm: '', rpd: '', tpm: '', tpd: '' }
+
+const quotaSpecToFormValues = (spec?: QuotaSpec): QuotaFormValues => ({
+  rpm: spec?.rpm ? String(spec.rpm) : '',
+  rpd: spec?.rpd ? String(spec.rpd) : '',
+  tpm: spec?.tpm ? String(spec.tpm) : '',
+  tpd: spec?.tpd ? String(spec.tpd) : '',
+})
+
+const formValuesToQuotaSpec = (values: QuotaFormValues): QuotaSpec => {
+  const num = (raw: string): number => {
+    const n = Math.floor(Number(raw))
+    return Number.isFinite(n) && n > 0 ? n : 0
+  }
+  return { rpm: num(values.rpm), rpd: num(values.rpd), tpm: num(values.tpm), tpd: num(values.tpd) }
+}
+
+const parseOptionalAmount = (raw: string): number | undefined => {
+  const trimmed = raw.trim()
+  if (!trimmed) return undefined
+  const n = Number(trimmed)
+  return Number.isFinite(n) && n >= 0 ? n : undefined
+}
+
+const formatQuotaNum = (n: number): string => {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n % 1_000_000 === 0 ? 0 : 1)}M`
+  if (n >= 1_000) return `${(n / 1_000).toFixed(n % 1_000 === 0 ? 0 : 1)}k`
+  return String(n)
+}
+
+const formatUsdAmount = (n?: number): string =>
+  typeof n === 'number' && Number.isFinite(n) ? `$${n.toFixed(2)}` : ''
+
+type ApiKeyExpiryState = 'none' | 'ok' | 'soon' | 'expired'
+
+const getApiKeyExpiryState = (dateStr?: string): { state: ApiKeyExpiryState; days: number } => {
+  const raw = (dateStr || '').trim()
+  if (!raw) return { state: 'none', days: 0 }
+  const parsed = new Date(`${raw}T23:59:59`)
+  if (Number.isNaN(parsed.getTime())) return { state: 'none', days: 0 }
+  const days = Math.ceil((parsed.getTime() - Date.now()) / 86_400_000)
+  if (days < 0) return { state: 'expired', days }
+  if (days <= 7) return { state: 'soon', days }
+  return { state: 'ok', days }
+}
+
+const QUOTA_FIELDS: Array<{ key: keyof QuotaFormValues; label: string }> = [
+  { key: 'rpm', label: 'RPM' },
+  { key: 'rpd', label: 'RPD' },
+  { key: 'tpm', label: 'TPM' },
+  { key: 'tpd', label: 'TPD' },
+]
+
+const formatQuotaSpecShort = (spec?: QuotaSpec): string => {
+  if (!spec) return '—'
+  const parts: string[] = []
+  if (spec.rpm) parts.push(`RPM ${formatQuotaNum(spec.rpm)}`)
+  if (spec.rpd) parts.push(`RPD ${formatQuotaNum(spec.rpd)}`)
+  if (spec.tpm) parts.push(`TPM ${formatQuotaNum(spec.tpm)}`)
+  if (spec.tpd) parts.push(`TPD ${formatQuotaNum(spec.tpd)}`)
+  return parts.length > 0 ? parts.join(' · ') : '—'
+}
+
+// Notice-only API key expiry badge. It never blocks, disables or reroutes a provider.
+const ApiKeyExpiryBadge: React.FC<{ dateStr?: string }> = ({ dateStr }) => {
+  const { t } = useTranslation()
+  const { state, days } = getApiKeyExpiryState(dateStr)
+  if (state === 'expired') {
+    return (
+      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full border border-rose-200/80 bg-rose-50 text-label-rose-700 text-[10px] font-medium whitespace-nowrap">
+        <AlertCircle className="w-2.5 h-2.5 shrink-0" />
+        <span>{t('providers.badge_key_expired', { date: dateStr })}</span>
+      </span>
+    )
+  }
+  if (state === 'soon') {
+    return (
+      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full border border-amber-200/80 bg-amber-50 text-label-amber-800 text-[10px] font-medium whitespace-nowrap">
+        <Clock className="w-2.5 h-2.5 shrink-0" />
+        <span>{t('providers.badge_key_expiring', { days: Math.max(0, days) })}</span>
+      </span>
+    )
+  }
+  return null
+}
+
+const ProviderAmountBadges: React.FC<{ payg?: number; monthly?: number }> = ({ payg, monthly }) => {
+  const { t } = useTranslation()
+  if (payg === undefined && monthly === undefined) return null
+  return (
+    <span className="inline-flex items-center gap-1 flex-wrap">
+      {payg !== undefined && (
+        <span className="px-1.5 py-0.5 rounded-full bg-slate-100 text-label-slate-600 border border-slate-200/70 text-[10px] font-medium whitespace-nowrap">
+          {t('providers.badge_payg', { amount: formatUsdAmount(payg) })}
+        </span>
+      )}
+      {monthly !== undefined && (
+        <span className="px-1.5 py-0.5 rounded-full bg-slate-100 text-label-slate-600 border border-slate-200/70 text-[10px] font-medium whitespace-nowrap">
+          {t('providers.badge_monthly', { amount: formatUsdAmount(monthly) })}
+        </span>
+      )}
+    </span>
+  )
+}
+
+const QuotaUsageChip: React.FC<{ label: string; used: number; limit?: number }> = ({ label, used, limit }) => {
+  if (!limit && !used) return null
+  const pct = limit && limit > 0 ? Math.min(100, Math.round((used / limit) * 100)) : 0
+  const tone = !limit
+    ? 'bg-slate-50 border-slate-200/80 text-label-slate-500'
+    : pct >= 90
+      ? 'bg-rose-50 border-rose-200/80 text-label-rose-700'
+      : pct >= 70
+        ? 'bg-amber-50 border-amber-200/80 text-label-amber-800'
+        : 'bg-emerald-50 border-emerald-200/80 text-label-emerald-700'
+  return (
+    <span className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[10px] font-mono whitespace-nowrap ${tone}`}>
+      <span className="font-sans font-semibold opacity-70">{label}</span>
+      <span>
+        {formatQuotaNum(used)}
+        {limit ? `/${formatQuotaNum(limit)}` : ''}
+      </span>
+    </span>
+  )
+}
+
 interface ProviderItem {
   id: string
   label?: string
@@ -947,9 +936,18 @@ interface ProviderItem {
   hasCredentials?: boolean
   missingApiKey?: boolean
   getApiKeyUrl?: string
-  providerGuideUrl?: string
   location?: string
   apiUrl?: string
+  apiKeyExpiresAt?: string
+  paygAmount?: number
+  monthlyAmount?: number
+  /** Explicit provider-level free override; undefined = auto. */
+  free?: boolean
+  quotaMode?: string
+  quotaSpec?: QuotaSpec
+  modelQuotas?: Record<string, QuotaSpec>
+  customHeadersCount?: number
+  customBodyCount?: number
 }
 
 interface ProvidersPageProps {
@@ -960,8 +958,7 @@ interface ProvidersPageProps {
   openEditNonce?: number
   onEditNonceConsumed?: () => void
   onNavigateTab?: (tab: string, extra?: any) => void
-  onOpenCloudImport?: (mode: 'vault' | 'catalog') => void
-  cloudRefreshNonce?: number
+  refreshNonce?: number
   autoVerifyingIds?: string[]
   onConfigSaved?: () => Promise<void> | void
   onNotify?: (text: string, type?: 'success' | 'info' | 'error') => void
@@ -975,8 +972,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
   openEditNonce,
   onEditNonceConsumed,
   onNavigateTab,
-  onOpenCloudImport,
-  cloudRefreshNonce,
+  refreshNonce,
   autoVerifyingIds,
   onConfigSaved,
   onNotify,
@@ -1009,30 +1005,10 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
   const batchBusyRef = useRef(false)
 
   useEffect(() => {
-    if (!cloudRefreshNonce || batchBusyRef.current) return
+    if (!refreshNonce || batchBusyRef.current) return
     void loadConfigData()
-  }, [cloudRefreshNonce])
+  }, [refreshNonce])
 
-  const [cloudImportMenuOpen, setCloudImportMenuOpen] = useState(false)
-  const cloudImportMenuRef = useRef<HTMLDivElement | null>(null)
-
-  useEffect(() => {
-    if (!cloudImportMenuOpen) return
-    const onPointerDown = (e: PointerEvent) => {
-      if (!cloudImportMenuRef.current?.contains(e.target as Node)) {
-        setCloudImportMenuOpen(false)
-      }
-    }
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setCloudImportMenuOpen(false)
-    }
-    document.addEventListener('pointerdown', onPointerDown)
-    document.addEventListener('keydown', onKeyDown)
-    return () => {
-      document.removeEventListener('pointerdown', onPointerDown)
-      document.removeEventListener('keydown', onKeyDown)
-    }
-  }, [cloudImportMenuOpen])
   const [activeTab, setActiveTab] = useState<'overview' | 'logs'>('overview')
   const [connectionTests, setConnectionTests] = useState<Record<string, { busy?: boolean; message: string; ok?: boolean }>>({})
   const [openMenuId, setOpenMenuId] = useState<string | null>(null)
@@ -1087,7 +1063,20 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
   const [formProjectID, setFormProjectID] = useState('')
   const [formLocation, setFormLocation] = useState('')
   const [formModels, setFormModels] = useState('')
+  const [formModelPricing, setFormModelPricing] = useState<Record<string, ModelPrice>>({})
+  const [formModelContext, setFormModelContext] = useState<Record<string, number>>({})
   const [formEnabled, setFormEnabled] = useState(true)
+  const [formApiKeyExpiresAt, setFormApiKeyExpiresAt] = useState('')
+  const [formPaygAmount, setFormPaygAmount] = useState('')
+  const [formMonthlyAmount, setFormMonthlyAmount] = useState('')
+  const [formProviderFree, setFormProviderFree] = useState<boolean | undefined>(undefined)
+  const [formQuotaMode, setFormQuotaMode] = useState<'provider' | 'model'>('provider')
+  const [formQuotaSpec, setFormQuotaSpec] = useState<QuotaFormValues>(EMPTY_QUOTA_FORM)
+  const [formModelQuotas, setFormModelQuotas] = useState<Record<string, QuotaFormValues>>({})
+  const [formCustomHeaders, setFormCustomHeaders] = useState('')
+  const [formCustomBody, setFormCustomBody] = useState('')
+  const [customHeadersErrors, setCustomHeadersErrors] = useState<string[]>([])
+  const [customBodyErrors, setCustomBodyErrors] = useState<string[]>([])
   const [isRevealingCreds, setIsRevealingCreds] = useState(false)
   const [isVerifyingAuth, setIsVerifyingAuth] = useState(false)
   const [verifiedAuth, setVerifiedAuth] = useState<{ fingerprint: string; kind: 'healthy' | 'quota_limited' } | null>(null)
@@ -1213,7 +1202,9 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
   const [focusApiKeyOnEdit, setFocusApiKeyOnEdit] = useState(false)
   const [newModelInput, setNewModelInput] = useState('')
   const draftValues = JSON.stringify([formName, formLabel, formType, formAuthType, formBaseURL,
-    formApiKey, formCredentialsJSON, formProjectID, formLocation, formModels, newModelInput, formEnabled])
+    formApiKey, formCredentialsJSON, formProjectID, formLocation, formModels, newModelInput, formEnabled,
+    formApiKeyExpiresAt, formPaygAmount, formMonthlyAmount, formProviderFree, formQuotaMode, formQuotaSpec, formModelQuotas,
+    formCustomHeaders, formCustomBody])
   const originalDraft = useRef('')
   React.useLayoutEffect(() => {
     if (!isFormActive) { originalDraft.current = ''; return }
@@ -1235,6 +1226,13 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
     setFocusApiKeyOnEdit(false)
     setSaveAuthFailure(null)
     setVerifiedAuth(null)
+    setFormApiKeyExpiresAt('')
+    setFormPaygAmount('')
+    setFormMonthlyAmount('')
+    setFormProviderFree(undefined)
+    setFormQuotaMode('provider')
+    setFormQuotaSpec(EMPTY_QUOTA_FORM)
+    setFormModelQuotas({})
     initialEditAuthRef.current = null
     cancelModalBatchProbe()
     setIsInlineEditing(false)
@@ -1329,9 +1327,9 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
       if (mode === 'only_filtered') {
         nextSelected = visibleSet.has(p.name)
       } else if (mode === 'only_free') {
-        nextSelected = isFreeModelId(p.name)
+        nextSelected = formProviderFree ?? isFreeModelId(p.name)
       } else if (mode === 'only_paid') {
-        nextSelected = !isFreeModelId(p.name)
+        nextSelected = !(formProviderFree ?? isFreeModelId(p.name))
       } else if (mode === 'enable_filtered') {
         if (visibleSet.has(p.name)) nextSelected = true
       } else if (mode === 'disable_filtered') {
@@ -1385,6 +1383,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
   }
   const [rawConfig, setRawConfig] = useState<GatewayConfig | null>(null)
   const [liveProviderHealth, setLiveProviderHealth] = useState<Record<string, ProviderHealth>>({})
+  const [quotaUsage, setQuotaUsage] = useState<ProviderQuotaUsage[]>([])
   const [modelScores, setModelScores] = useState<Record<string, ModelScoreEntry>>({})
   const queriedScoreIdsRef = useRef<Set<string>>(new Set())
   const [frozenProviders, setFrozenProviders] = useState<FrozenProviderStatus[]>([])
@@ -1405,7 +1404,8 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
       }
     >
   >({})
-  const [sourceFilter, setSourceFilter] = useState<'all' | 'local' | 'cloud'>('all')
+  const [cardModelFree, setCardModelFree] = useState<Record<string, boolean>>({})
+  const [cardProviderFree, setCardProviderFree] = useState<boolean | undefined>(undefined)
   const [availabilityFilter, setAvailabilityFilter] = useState<'all' | 'available' | 'unavailable' | 'needs_retry'>('available')
   const pendingCardBatchRef = useRef<string>('')
   const [pendingBatchStart, setPendingBatchStart] = useState<{ provider: string; models: string[] } | null>(null)
@@ -1508,6 +1508,10 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
       )
       const isSameProviderRefresh = cardHydratedProviderRef.current === prov.name
       cardHydratedProviderRef.current = prov.name
+      if (!isSameProviderRefresh) {
+        setCardModelFree({ ...(prov.model_free || {}) })
+        setCardProviderFree(prov.free === null ? undefined : prov.free)
+      }
       setCardModelStatus((prev) => {
         const next: Record<
           string,
@@ -1566,6 +1570,8 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
     } else {
       cardHydratedProviderRef.current = ''
       setCardModelStatus({})
+      setCardModelFree({})
+      setCardProviderFree(undefined)
     }
   }, [selectedId, rawConfig])
 
@@ -1859,8 +1865,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
     const isStale = !prov.models_fetched_at || nowSec - prov.models_fetched_at >= MODELS_REFETCH_TTL_SEC
     const canAutoFetch =
       !isVertexProviderType(prov.type) &&
-      !hasUnfilledCloudflareAccountID(prov.base_url || '') &&
-      (isLocalNoAuthEndpoint(prov.base_url || '') || Boolean((prov.api_key || '').trim()))
+      !hasUnfilledCloudflareAccountID(prov.base_url || '')
 
     const wasEmptyBeforeRefresh = allModels.length === 0
     if ((wasEmptyBeforeRefresh || (!opts?.isFilteredSubset && isStale)) && canAutoFetch) {
@@ -2495,6 +2500,8 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
             provider: prov.name,
             models: nextModels,
             model_status: nextStatusMap,
+            ...(res.model_pricing ? { model_pricing: res.model_pricing } : {}),
+            ...(res.model_context ? { model_context: res.model_context } : {}),
             ...(fetchedAt ? { models_fetched_at: fetchedAt } : {}),
           })
         } catch (saveErr: any) {
@@ -2666,6 +2673,8 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
         provider: targetProviderName,
         models: modelsToSave,
         model_status: statusMap,
+        model_free: cardModelFree,
+        free: cardProviderFree === undefined ? null : cardProviderFree,
       })
       const stillSameSnapshot =
         selectedIdRef.current === targetProviderName && cardDirtySeqRef.current === saveStartSeq
@@ -2748,7 +2757,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
         cardAutoSaveTimerRef.current = null
       }
     }
-  }, [selectedId, cardHasUnsavedChanges, cardDirtySeq, cardModelStatus, cardBatchTesting, cardSaving])
+  }, [selectedId, cardHasUnsavedChanges, cardDirtySeq, cardModelStatus, cardModelFree, cardProviderFree, cardBatchTesting, cardSaving])
 
   useEffect(() => {
     setCardAutoSaveStatus('idle')
@@ -2758,8 +2767,29 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
     }
   }, [selectedId])
 
-  const handleCardToggleModelEnabled = (modelName: string) => {
-    setCardModelStatus((prev) => {
+  // Tri-state cycle for a model's free override: auto (absent) -> free -> paid -> auto.
+  const handleCardCycleModelFree = (modelName: string) => {
+    setCardModelFree((prev) => {
+      const next = { ...prev }
+      if (!Object.prototype.hasOwnProperty.call(next, modelName)) {
+        next[modelName] = true
+      } else if (next[modelName]) {
+        next[modelName] = false
+      } else {
+        delete next[modelName]
+      }
+      return next
+    })
+    markCardDirty()
+  }
+
+  // Tri-state cycle for the provider-level free override: auto -> free -> paid -> auto.
+  const handleCardCycleProviderFree = () => {
+    setCardProviderFree((prev) => (prev === undefined ? true : prev ? false : undefined))
+    markCardDirty()
+  }
+
+  const handleCardToggleModelEnabled = (modelName: string) => {    setCardModelStatus((prev) => {
       const current = prev[modelName] || { status: 'idle', enabled: true }
       const nextEnabled = !current.enabled
       if (selectedIdRef.current) {
@@ -2784,8 +2814,12 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
     const allModels = Object.keys(cardModelStatus)
     if (allModels.length === 0) return
     const filteredSet = new Set(visibleModelNames)
-    const freeCount = allModels.filter((m) => isFreeModelId(m)).length
-    const paidCount = allModels.length - freeCount
+    const effectiveFree = (m: string) =>
+      Object.prototype.hasOwnProperty.call(cardModelFree, m)
+        ? cardModelFree[m]
+        : cardProviderFree !== undefined
+          ? cardProviderFree
+          : isFreeModelId(m)
 
     setCardModelStatus((prev) => {
       const next = { ...prev }
@@ -2798,9 +2832,9 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
         if (mode === 'only_filtered') {
           nextEnabled = filteredSet.has(m)
         } else if (mode === 'only_free') {
-          nextEnabled = isFreeModelId(m)
+          nextEnabled = effectiveFree(m)
         } else if (mode === 'only_paid') {
-          nextEnabled = !isFreeModelId(m)
+          nextEnabled = !effectiveFree(m)
         } else if (mode === 'enable_filtered') {
           if (filteredSet.has(m)) nextEnabled = true
         } else if (mode === 'disable_filtered') {
@@ -2997,6 +3031,14 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
   const buildModalTestParams = (modelName: string) => {
     const isVertex = isVertexProviderType(formType)
     const isCredsMode = isVertex && formAuthType === 'credentials_json'
+    // Send the drawer's custom request fields so probes hit providers that
+    // require them (e.g. Kado's safety_identifier) exactly like real traffic.
+    const parsedHeaders = parseHeaderLines(formCustomHeaders, t)
+    const parsedBody = parseBodyLines(formCustomBody, t)
+    const customRequest = {
+      ...(Object.keys(parsedHeaders.value).length > 0 ? { custom_headers: parsedHeaders.value } : {}),
+      ...(Object.keys(parsedBody.value).length > 0 ? { custom_body: parsedBody.value } : {}),
+    }
     if (isCredsMode) {
       const credsTrimmed = formCredentialsJSON.trim()
       return {
@@ -3009,6 +3051,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
         api_key: '',
         credentials_json: isMaskedSecretValue(credsTrimmed) ? '••••••••' : credsTrimmed,
         model: modelName,
+        ...customRequest,
       }
     }
     const isMaskedOrEmpty = !formApiKey || formApiKey.includes('•') || formApiKey.includes('*')
@@ -3020,6 +3063,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
       base_url: formBaseURL,
       api_key: isMaskedOrEmpty ? '' : formApiKey.trim(),
       model: modelName,
+      ...customRequest,
     }
   }
 
@@ -3055,6 +3099,8 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
     setFormProjectID('')
     setFormLocation('')
     setFormModels('')
+    setFormModelPricing({})
+    setFormModelContext({})
     setFormEnabled(true)
     setModelViewMode('pills')
     setModelPills([])
@@ -3123,6 +3169,8 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
     setFormProjectID('')
     setFormLocation(src?.location || '')
     setFormModels('')
+    setFormModelPricing({})
+    setFormModelContext({})
     setFormEnabled(true)
     setModelViewMode('pills')
     setModelPills([])
@@ -3573,15 +3621,6 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
       return { ok: false, models: [], error: 'cf_account_id_required' }
     }
     const isMaskedOrEmpty = !formApiKey || formApiKey.includes('•') || formApiKey.includes('*')
-    if (
-      modalMode === 'add' &&
-      isMaskedOrEmpty &&
-      !isVertexProviderType(formType) &&
-      !isLocalNoAuthEndpoint(formBaseURL)
-    ) {
-      showToast(t('providers.toast_enter_key_before_fetch'), 'error')
-      return { ok: false, models: [], error: 'missing_key' }
-    }
     const apiKeyToSend = isMaskedOrEmpty ? '' : formApiKey.trim()
     setIsFetchingModels(true)
     try {
@@ -3595,6 +3634,8 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
         ? Array.from(new Set(res.models.map((m) => m.trim()).filter(Boolean)))
         : []
       if (nextNames.length > 0) {
+        setFormModelPricing(res.model_pricing || {})
+        setFormModelContext(res.model_context || {})
         setModelViewMode('pills')
         setModalSelectorResetNonce((n) => n + 1)
         setModalBatchProgress(null)
@@ -3700,6 +3741,22 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
       setFormCredentialsJSON(p.credentials_json || '')
       setFormProjectID(p.project_id || '')
       setFormLocation(p.location || '')
+      setFormApiKeyExpiresAt(p.api_key_expires_at || '')
+      setFormPaygAmount(p.payg_amount != null ? String(p.payg_amount) : '')
+      setFormMonthlyAmount(p.monthly_amount != null ? String(p.monthly_amount) : '')
+      setFormQuotaMode(p.quota_mode === 'model' ? 'model' : 'provider')
+      setFormQuotaSpec(quotaSpecToFormValues(p.quota_spec))
+      setFormCustomHeaders(formatCustomHeaders(p.custom_headers))
+      setFormCustomBody(formatCustomBody(p.custom_body))
+      setCustomHeadersErrors([])
+      setCustomBodyErrors([])
+      setFormModelQuotas(() => {
+        const next: Record<string, QuotaFormValues> = {}
+        Object.entries(p.model_quotas || {}).forEach(([m, spec]) => {
+          next[m] = quotaSpecToFormValues(spec)
+        })
+        return next
+      })
       setIsRevealingCreds(false)
       setFormModels('')
       setModelPills([])
@@ -3732,6 +3789,12 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
       setFormCredentialsJSON('')
       setFormProjectID(selectedProvider?.projectId || '')
       setFormLocation(selectedProvider?.location || '')
+      setFormApiKeyExpiresAt('')
+      setFormPaygAmount('')
+      setFormMonthlyAmount('')
+      setFormQuotaMode('provider')
+      setFormQuotaSpec(EMPTY_QUOTA_FORM)
+      setFormModelQuotas({})
       setIsRevealingCreds(false)
       setFormModels('')
       setModelPills([])
@@ -3901,6 +3964,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
       }
       if (statsRes) {
         setFrozenProviders(statsRes.frozen_providers || [])
+        setQuotaUsage(statsRes.quota_usage || [])
       }
       if (notifyParent) {
         void onConfigSaved?.()
@@ -4142,22 +4206,20 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
       }
 
       const isLocalEndpoint = !isGcp && !isAiStudioProviderType(p.type) && isLocalNoAuthEndpoint(resolvedApiUrl)
+      // API keys are optional for every non-Vertex provider type.
       const hasCredentials = isGcp
         ? effectiveAuth === 'credentials_json'
           ? Boolean((p.credentials_json || '').trim())
           : Boolean((p.api_key || '').trim())
-        : isLocalEndpoint || Boolean((p.api_key || '').trim())
+        : true
 
       const missingApiKey = !isGcp && !p.api_key && !isLocalEndpoint
       const providerUrlInput = {
-        cloudId: p.cloud_id,
-        source: p.source,
         name: p.name,
         baseUrl: resolvedApiUrl,
         type: p.type,
       }
       const getApiKeyUrl = resolveProviderKeyGuideUrl(providerUrlInput)
-      const providerGuideUrl = resolveFreeLLMProviderUrl(providerUrlInput, 'provider_guide')
 
       const resolvedAuthMethod = isGcp
         ? effectiveAuth === 'credentials_json'
@@ -4171,7 +4233,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
           ? t('providers.auth_method_api_key')
           : isLocalEndpoint
             ? t('providers.auth_method_none')
-            : t('providers.auth_method_missing_key')
+            : t('providers.auth_method_no_key')
 
       const activeRank = activeList.findIndex((n) => n.toLowerCase() === lowerName)
       const isEnabled = hasCredentials && (rawConfig.active_providers == null ? true : activeRank !== -1)
@@ -4238,9 +4300,17 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
         hasCredentials,
         missingApiKey,
         getApiKeyUrl,
-        providerGuideUrl,
         location: resolvedLocation,
         apiUrl: resolvedApiUrl,
+        apiKeyExpiresAt: p.api_key_expires_at || '',
+        paygAmount: p.payg_amount,
+        monthlyAmount: p.monthly_amount,
+        free: p.free === null ? undefined : p.free,
+        quotaMode: p.quota_mode || 'provider',
+        quotaSpec: p.quota_spec,
+        modelQuotas: p.model_quotas,
+        customHeadersCount: Object.keys(p.custom_headers || {}).length,
+        customBodyCount: Object.keys(p.custom_body || {}).length,
       }
     })
   }, [rawConfig, liveProviderHealth, t, formatLastTested])
@@ -4522,6 +4592,8 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
     setSaveAuthFailure(null)
     setVerifiedAuth(null)
     setFormModels('')
+    setFormModelPricing({})
+    setFormModelContext({})
     setFormEnabled(true)
     setModelPills([])
     setFormModelsFetchedAt(undefined)
@@ -4711,22 +4783,14 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
         }
       }
 
-      const isAiStudioForm = isAiStudioProviderType(formType)
       const targetExisting = modalMode === 'edit'
         ? (current.providers || []).find((p) => p.name === formName.trim())
         : undefined
-      const isLocalEndpoint = !isVertex && !isAiStudioForm && isLocalNoAuthEndpoint(formBaseURL.trim())
 
-      if (modalMode === 'edit') {
-        if (!isCredsMode && !isLocalEndpoint && !formApiKey.trim() && !(targetExisting?.api_key || '').trim()) {
-          showToast(t('providers.toast_api_key_required'), 'error')
-          return
-        }
-      } else {
-        if (!isCredsMode && !isLocalEndpoint && !formApiKey.trim()) {
-          showToast(t('providers.toast_api_key_required'), 'error')
-          return
-        }
+      // API keys are optional for every provider type; only the provider name
+      // must be unique when adding. Model fetching may still fail upstream
+      // without a key, but saving/using the provider is never blocked.
+      if (modalMode === 'add') {
         const exists = (current.providers || []).some((p) => p.name.toLowerCase() === formName.trim().toLowerCase())
         if (exists) {
           showToast(t('providers.toast_provider_exists', { name: formName.trim() }), 'error')
@@ -4983,6 +5047,17 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
         }
       }
 
+      // Parse custom request fields once for both add and edit so values typed
+      // during Add Upstream are saved instead of being silently dropped.
+      const parsedHeaders = parseHeaderLines(formCustomHeaders, t)
+      const parsedBody = parseBodyLines(formCustomBody, t)
+      setCustomHeadersErrors(parsedHeaders.errors)
+      setCustomBodyErrors(parsedBody.errors)
+      if (parsedHeaders.errors.length > 0 || parsedBody.errors.length > 0) {
+        showToast(t('providers.custom_request_fix_errors'), 'error')
+        return
+      }
+
       if (modalMode === 'edit') {
         const nowTs = Math.floor(Date.now() / 1000)
         const existingModels = targetExisting?.models || []
@@ -5028,6 +5103,31 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
           updatedEditModelStatus = rebuilt
         }
 
+        const nextQuotaSpec: QuotaSpec = {
+          ...(targetExisting?.quota_spec || {}),
+          ...formValuesToQuotaSpec(formQuotaSpec),
+        }
+        const nextModelQuotas: Record<string, QuotaSpec> = {}
+        Object.entries(formModelQuotas).forEach(([modelName, values]) => {
+          const name = modelName.trim()
+          if (!name) return
+          const core = formValuesToQuotaSpec(values)
+          const merged: QuotaSpec = { ...(targetExisting?.model_quotas?.[name] || {}), ...core }
+          const hasAny =
+            merged.rpm ||
+            merged.rpd ||
+            merged.tpm ||
+            merged.tpd ||
+            merged.max_input_tokens ||
+            merged.max_output_tokens ||
+            merged.quota_type ||
+            merged.scope ||
+            merged.pool_key ||
+            merged.reset_tz
+          if (!hasAny) return
+          nextModelQuotas[name] = merged
+        })
+
         const updatedProviders = (current.providers || []).map((p) => {
           if (p.name === formName.trim()) {
             return {
@@ -5041,6 +5141,14 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
               api_key: isCredsMode ? '' : (formApiKey.trim() ? formApiKey.trim() : p.api_key),
               credentials_json: isCredsMode ? credsTrimmed : undefined,
               model_status: updatedEditModelStatus,
+              quota_mode: formQuotaMode === 'model' ? 'model' : undefined,
+              api_key_expires_at: formApiKeyExpiresAt.trim() || undefined,
+              payg_amount: parseOptionalAmount(formPaygAmount),
+              monthly_amount: parseOptionalAmount(formMonthlyAmount),
+              quota_spec: nextQuotaSpec,
+              model_quotas: nextModelQuotas,
+              custom_headers: parsedHeaders.value,
+              custom_body: parsedBody.value,
             }
           }
           return p
@@ -5048,7 +5156,9 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
 
         const hasCredsAfter = isCredsMode
           ? Boolean(credsTrimmed)
-          : isLocalEndpoint || Boolean(formApiKey.trim() || (targetExisting?.api_key || '').trim())
+          : isVertex
+            ? Boolean(formApiKey.trim() || (targetExisting?.api_key || '').trim())
+            : true
 
         const baseActive = getEffectiveActiveList(current)
         const wasActive = baseActive.some((n) => n.toLowerCase() === formName.trim().toLowerCase())
@@ -5164,6 +5274,23 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
         const zeroAvailOnAdd =
           allTestedAddUnavailable || hasZeroAvailableModelsAfterTest(finalAddModels, mergedAddStatus)
         const shouldSaveDisabled = forceDisabled || !formEnabled || zeroAvailOnAdd
+        const addPricing: Record<string, ModelPrice> = {}
+        for (const m of finalAddModels) {
+          if (formModelPricing[m]) addPricing[m] = formModelPricing[m]
+        }
+        const addContext: Record<string, number> = {}
+        for (const m of finalAddModels) {
+          const ctx = formModelContext[m]
+          if (ctx && ctx > 0) addContext[m] = ctx
+        }
+        const addQuotaSpec = formValuesToQuotaSpec(formQuotaSpec)
+        const addModelQuotas: Record<string, QuotaSpec> = {}
+        Object.entries(formModelQuotas).forEach(([modelName, values]) => {
+          const name = modelName.trim()
+          if (!name) return
+          const spec = formValuesToQuotaSpec(values)
+          if (spec.rpm || spec.rpd || spec.tpm || spec.tpd) addModelQuotas[name] = spec
+        })
         const newProvider: ProviderConfig = {
           name: formName.trim(),
           ...(formLabel.trim() ? { label: formLabel.trim() } : {}),
@@ -5176,7 +5303,18 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
           ...(isCredsMode ? { credentials_json: credsTrimmed } : {}),
           models: finalAddModels,
           model_status: mergedAddStatus,
+          ...(Object.keys(addPricing).length > 0 ? { model_pricing: addPricing } : {}),
+          ...(Object.keys(addContext).length > 0 ? { model_context: addContext } : {}),
           ...(formModelsFetchedAt ? { models_fetched_at: formModelsFetchedAt } : {}),
+          ...(formQuotaMode === 'model' ? { quota_mode: 'model' as const } : {}),
+          ...(addQuotaSpec.rpm || addQuotaSpec.rpd || addQuotaSpec.tpm || addQuotaSpec.tpd ? { quota_spec: addQuotaSpec } : {}),
+          ...(Object.keys(addModelQuotas).length > 0 ? { model_quotas: addModelQuotas } : {}),
+          ...(formApiKeyExpiresAt.trim() ? { api_key_expires_at: formApiKeyExpiresAt.trim() } : {}),
+          ...(parseOptionalAmount(formPaygAmount) != null ? { payg_amount: parseOptionalAmount(formPaygAmount) } : {}),
+          ...(parseOptionalAmount(formMonthlyAmount) != null ? { monthly_amount: parseOptionalAmount(formMonthlyAmount) } : {}),
+          ...(formProviderFree !== undefined ? { free: formProviderFree } : {}),
+          ...(Object.keys(parsedHeaders.value).length > 0 ? { custom_headers: parsedHeaders.value } : {}),
+          ...(Object.keys(parsedBody.value).length > 0 ? { custom_body: parsedBody.value } : {}),
         }
 
         const updatedProviders = [...(current.providers || []), newProvider]
@@ -5218,8 +5356,15 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
       setFormProjectID('')
       setFormLocation('')
       setFormModels('')
+      setFormModelPricing({})
+    setFormModelContext({})
       setModelPills([])
       setFormModelsFetchedAt(undefined)
+      setFormCustomHeaders('')
+      setFormCustomBody('')
+      setFormProviderFree(undefined)
+      setCustomHeadersErrors([])
+      setCustomBodyErrors([])
       setModalSelectorResetNonce((n) => n + 1)
     } catch (err: any) {
       showToast(t('providers.toast_save_failed', { error: err.message || t('providers.gateway_error_hint') }), 'error')
@@ -5258,8 +5403,6 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
       )}
 
       {(() => {
-        const isCloud = (p: ProviderItem) =>
-          p.source === 'freellm_vault' || p.source === 'freellm_curated'
         const isProviderEnabled = (p: ProviderItem) =>
           p.hasCredentials !== false && Boolean(p.enabled)
         const needsProviderVerification = (p: ProviderItem) =>
@@ -5304,13 +5447,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
         }
         const hasTimestamp = (ts?: string) =>
           Boolean(ts && ts !== '—' && ts !== '-' && ts !== t('providers.status_untested'))
-        const cloudCount = providers.filter(isCloud).length
-        const localCount = providers.length - cloudCount
-        const sourceProviders = providers.filter((p) => {
-          if (sourceFilter === 'cloud') return isCloud(p)
-          if (sourceFilter === 'local') return !isCloud(p)
-          return true
-        })
+        const sourceProviders = providers
         const availableCount = sourceProviders.filter(isProviderEnabled).length
         const unavailableCount = sourceProviders.length - availableCount
         const needsRetryIds = sourceProviders.filter(isProviderNeedsRetry).map((p) => p.id)
@@ -5382,12 +5519,6 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
           visibleIds.length > 0 && selectedVisibleIds.length === visibleIds.length
         const someVisibleSelected = selectedVisibleIds.length > 0 && !allVisibleSelected
         const batchTargetIds = selectedVisibleIds.length > 0 ? selectedTestableIds : testableVisibleIds
-        const tabs: Array<{ key: 'all' | 'local' | 'cloud'; label: string; count: number }> = [
-          { key: 'all', label: t('providers.filter_all'), count: providers.length },
-          { key: 'local', label: t('providers.filter_local'), count: localCount },
-          { key: 'cloud', label: t('providers.filter_cloud'), count: cloudCount },
-        ]
-
         return (
           <>
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -5457,88 +5588,6 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                         {t('providers.tip_bulk_test')}
                       </p>
                     </div>
-                  </div>
-                )}
-
-                <div
-                  role="tablist"
-                  aria-label={t('providers.title')}
-                  className="inline-flex items-center gap-1 p-1 rounded-full bg-slate-100/90 border border-slate-200/80"
-                >
-                  {tabs.map((tab) => {
-                    const active = sourceFilter === tab.key
-                    return (
-                      <button
-                        key={tab.key}
-                        type="button"
-                        role="tab"
-                        aria-selected={active}
-                        onClick={() => setSourceFilter(tab.key)}
-                        className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium transition-all cursor-pointer ${active
-                          ? 'bg-violet-600 text-white shadow-xs'
-                          : 'text-label-slate-600 hover:text-label-slate-900 hover:bg-panel/70'
-                          }`}
-                      >
-                        <span>{tab.label}</span>
-                        <span
-                          className={`text-[10px] font-mono px-1.5 py-0.2 rounded-full ${active ? 'bg-white/20 text-white' : 'bg-slate-200/80 text-label-slate-500'
-                            }`}
-                        >
-                          {tab.count}
-                        </span>
-                      </button>
-                    )
-                  })}
-                </div>
-
-                {onOpenCloudImport && (
-                  <div ref={cloudImportMenuRef} className="relative">
-                    <button
-                      type="button"
-                      onClick={() => setCloudImportMenuOpen((prev) => !prev)}
-                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 bg-panel hover:bg-slate-50 hover:border-violet-200 text-label-slate-700 text-xs font-semibold shadow-2xs transition-all cursor-pointer whitespace-nowrap"
-                    >
-                      <Cloud className="w-3.5 h-3.5 text-label-violet-600 shrink-0" />
-                      <span>{t('cloud.import_btn')}</span>
-                      <ChevronDown className={`w-3.5 h-3.5 text-label-slate-400 transition-transform ${cloudImportMenuOpen ? 'rotate-180' : ''}`} />
-                    </button>
-                    {cloudImportMenuOpen && (
-                      <div
-                        role="menu"
-                        className="absolute right-0 mt-1.5 w-60 rounded-xl border border-slate-200 bg-panel shadow-xl py-1.5 z-40 animate-in fade-in duration-100"
-                      >
-                        <button
-                          type="button"
-                          role="menuitem"
-                          onClick={() => {
-                            setCloudImportMenuOpen(false)
-                            onOpenCloudImport('vault')
-                          }}
-                          className="w-full px-3.5 py-2.5 text-left hover:bg-violet-50/70 transition-colors cursor-pointer flex items-start gap-2.5"
-                        >
-                          <KeyRound className="w-4 h-4 text-label-violet-600 shrink-0 mt-0.5" />
-                          <div className="min-w-0">
-                            <div className="text-xs font-semibold text-label-slate-800">{t('cloud.panel_vault')}</div>
-                            <div className="text-[11px] text-label-slate-400 mt-0.5">{t('cloud.import_vault_desc')}</div>
-                          </div>
-                        </button>
-                        <button
-                          type="button"
-                          role="menuitem"
-                          onClick={() => {
-                            setCloudImportMenuOpen(false)
-                            onOpenCloudImport('catalog')
-                          }}
-                          className="w-full px-3.5 py-2.5 text-left hover:bg-violet-50/70 transition-colors cursor-pointer flex items-start gap-2.5"
-                        >
-                          <Cloud className="w-4 h-4 text-label-sky-600 shrink-0 mt-0.5" />
-                          <div className="min-w-0">
-                            <div className="text-xs font-semibold text-label-slate-800">{t('cloud.panel_update')}</div>
-                            <div className="text-[11px] text-label-slate-400 mt-0.5">{t('cloud.import_catalog_desc')}</div>
-                          </div>
-                        </button>
-                      </div>
-                    )}
                   </div>
                 )}
 
@@ -5739,18 +5788,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                                 <Plus className="w-3.5 h-3.5" />
                                 <span>{t('providers.add_upstream')}</span>
                               </button>
-                              {onOpenCloudImport && (
-                                <button
-                                  type="button"
-                                  onClick={() => onOpenCloudImport('catalog')}
-                                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl border border-slate-200/90 bg-panel hover:bg-slate-50 text-label-slate-700 text-xs font-medium transition-all cursor-pointer shadow-2xs"
-                                >
-                                  <Cloud className="w-3.5 h-3.5 text-label-slate-500" />
-                                  <span>{t('providers.empty_cloud_import')}</span>
-                                </button>
-                              )}
                             </div>
-                            <FreeProviderQuickBar campaign="providers_empty_guide" compact className="text-left" />
                           </div>
                         </td>
                       </tr>
@@ -5824,15 +5862,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                                       })}
                                     </span>
                                   </button>
-                                ) : (
-                                  <button
-                                    type="button"
-                                    onClick={() => setSourceFilter('all')}
-                                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-xs font-semibold shadow-xs transition-all cursor-pointer active:scale-95"
-                                  >
-                                    <span>{t('providers.filter_all')}</span>
-                                  </button>
-                                )}
+                                ) : null}
                                 <button
                                   type="button"
                                   onClick={handleOpenAdd}
@@ -5842,17 +5872,13 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                                   <span>{t('providers.add_upstream')}</span>
                                 </button>
                               </div>
-                              <FreeProviderQuickBar campaign="providers_empty_guide" compact className="text-left" />
                             </div>
                           ) : (
                             <div className="space-y-2.5 text-label-slate-400">
                               <div>{t('providers.empty_filtered')}</div>
                               <button
                                 type="button"
-                                onClick={() => {
-                                  setSourceFilter('all')
-                                  setAvailabilityFilter('all')
-                                }}
+                                onClick={() => setAvailabilityFilter('all')}
                                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-medium text-label-slate-600 transition-colors cursor-pointer"
                               >
                                 {t('providers.filter_all')}
@@ -5902,7 +5928,26 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                             <td className="py-3.5 px-4">
                               <div className="flex items-center gap-3">
                                 {p.icon}
-                                <span className="font-semibold text-label-slate-800 text-xs">{p.name}</span>
+                                <div className="min-w-0 space-y-0.5">
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span className="font-semibold text-label-slate-800 text-xs">{p.name}</span>
+                                    <ApiKeyExpiryBadge dateStr={p.apiKeyExpiresAt} />
+                                    {p.free !== undefined && (
+                                      <span
+                                        className={`px-1.5 py-0.5 rounded-full text-[10px] font-medium border ${p.free
+                                          ? 'bg-emerald-50 text-label-emerald-700 border-emerald-200/70'
+                                          : 'bg-amber-50 text-label-amber-700 border-amber-200/70'
+                                          }`}
+                                        title={t('providers.provider_free_tip')}
+                                      >
+                                        {p.free ? t('providers.model_free_on') : t('providers.model_free_off')}
+                                      </span>
+                                    )}
+                                  </div>
+                                  {(p.paygAmount !== undefined || p.monthlyAmount !== undefined) && (
+                                    <ProviderAmountBadges payg={p.paygAmount} monthly={p.monthlyAmount} />
+                                  )}
+                                </div>
                               </div>
                             </td>
                             <td className="py-3.5 px-4">
@@ -5912,17 +5957,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                                 </span>
                                 {(p.source === 'manual' || p.source === 'imported') && (
                                   <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-slate-50 text-label-slate-500 border border-slate-200">
-                                    {t(p.source === 'imported' ? 'cloud.source_imported' : 'cloud.source_local')}
-                                  </span>
-                                )}
-                                {p.source === 'freellm_curated' && (
-                                  <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-50 text-label-emerald-700 border border-emerald-200/70">
-                                    FreeLLM Curated
-                                  </span>
-                                )}
-                                {p.source === 'freellm_vault' && (
-                                  <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-indigo-50 text-label-indigo-700 border border-indigo-200/70">
-                                    FreeLLM Vault
+                                    {t(p.source === 'imported' ? 'providers.source_imported' : 'providers.source_local')}
                                   </span>
                                 )}
                                 {p.isGcp && (
@@ -5946,9 +5981,11 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                                   title={
                                     p.hasCredentials === false
                                       ? t('providers.toast_need_api_key_before_enable')
-                                      : p.enabled !== false
-                                        ? t('providers.tip_disable_account')
-                                        : t('providers.tip_enable_account')
+                                      : p.missingApiKey
+                                        ? t('providers.badge_no_api_key')
+                                        : p.enabled !== false
+                                          ? t('providers.tip_disable_account')
+                                          : t('providers.tip_enable_account')
                                   }
                                 >
                                   <input
@@ -5967,6 +6004,15 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                                     className="px-1.5 py-0.5 rounded-md bg-amber-50 hover:bg-amber-100 text-label-amber-700 border border-amber-200/80 text-[10px] font-medium transition-colors cursor-pointer whitespace-nowrap"
                                   >
                                     {p.isGcp ? t('providers.badge_configure_credentials') : t('providers.badge_missing_key')}
+                                  </button>
+                                )}
+                                {p.hasCredentials !== false && p.missingApiKey && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleOpenEdit(p.id, { focusApiKey: true })}
+                                    className="px-1.5 py-0.5 rounded-md bg-slate-100 hover:bg-slate-200 text-label-slate-600 border border-slate-200/80 text-[10px] font-medium transition-colors cursor-pointer whitespace-nowrap"
+                                  >
+                                    {t('providers.badge_no_api_key')}
                                   </button>
                                 )}
                                 {(() => {
@@ -6787,6 +6833,19 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                       selectedProvider.rawType ||
                       'OpenAI API'
                     const editingRaw = rawConfig?.providers?.find((pr) => pr.name === selectedProvider.id)
+                    const usageForProvider = quotaUsage.filter((u) => u.provider === selectedProvider.id)
+                    const effectiveQuotaMode: 'provider' | 'model' = isInlineEditing
+                      ? formQuotaMode
+                      : selectedProvider.quotaMode === 'model'
+                        ? 'model'
+                        : 'provider'
+                    const modelNamesForQuota = Array.from(
+                      new Set([
+                        ...cardSelectorItems.filter((i) => i.enabled).map((i) => i.name),
+                        ...Object.keys(formModelQuotas),
+                        ...Object.keys(selectedProvider.modelQuotas || {}),
+                      ])
+                    ).sort((a, b) => a.localeCompare(b))
                     const inlineInferredPreset = inferProviderPreset(
                       formType,
                       formBaseURL.trim() || editingRaw?.base_url,
@@ -6805,8 +6864,6 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                     })
                     const keyGuideUrl = isInlineEditing
                       ? resolveProviderKeyGuideUrl({
-                        cloudId: editingRaw?.cloud_id,
-                        source: editingRaw?.source,
                         name: formName,
                         baseUrl: formBaseURL,
                         type: formType,
@@ -6864,7 +6921,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                                   title={t('providers.tip_add_api_key')}
                                 >
                                   <span className="w-1.5 h-1.5 rounded-full bg-amber-500 shrink-0" />
-                                  <span>{t('providers.btn_add_api_key')}</span>
+                                  <span>{t('providers.badge_no_api_key')}</span>
                                 </button>
                               ) : selectedProvider.isGcp && selectedProvider.hasCredentials === false ? (
                                 <button
@@ -6897,16 +6954,6 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                                   title={t('providers.btn_get_api_key')}
                                 >
                                   <span>{t('providers.btn_get_api_key_short')}</span>
-                                  <ExternalLink className="w-3 h-3 shrink-0 opacity-80" />
-                                </button>
-                              )}
-                              {selectedProvider.providerGuideUrl && (
-                                <button
-                                  type="button"
-                                  onClick={() => void api.openExternal(selectedProvider.providerGuideUrl!)}
-                                  className="inline-flex items-center gap-0.5 font-medium text-label-slate-500 hover:text-label-violet-700 hover:underline transition-colors cursor-pointer"
-                                >
-                                  <span>{t('providers.btn_view_provider_guide')}</span>
                                   <ExternalLink className="w-3 h-3 shrink-0 opacity-80" />
                                 </button>
                               )}
@@ -7343,7 +7390,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                                       ref={inlineApiKeyInputRef}
                                       type={showKey ? 'text' : 'password'}
                                       data-tour="form-auth"
-                                      placeholder={inlineApiKeyPlaceholder}
+                                      placeholder={`${inlineApiKeyPlaceholder} · ${t('providers.api_key_optional_hint')}`}
                                       value={formApiKey}
                                       onChange={(e) => setFormApiKey(e.target.value)}
                                       className="w-full h-7 pl-2.5 pr-14 rounded-lg border border-slate-200/90 bg-slate-50/50 focus:bg-panel font-mono text-[11.5px] text-label-slate-800 placeholder:text-label-slate-400 focus:outline-none focus:ring-2 focus:ring-violet-500/20 focus:border-violet-500 transition-colors"
@@ -7417,7 +7464,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                                   title={t('providers.tip_add_api_key')}
                                 >
                                   <span className="w-1.5 h-1.5 rounded-full bg-amber-500 shrink-0" />
-                                  <span>{t('providers.btn_add_api_key')}</span>
+                                  <span>{t('providers.badge_no_api_key')}</span>
                                 </button>
                                 {keyGuideUrl && (
                                   <button
@@ -7461,38 +7508,365 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                           </div>
                         </div>
 
-                        {/* Row 5: Provider Guide (persists across both View and Edit modes) */}
-                        {selectedProvider.providerGuideUrl && (
-                          <div className="flex items-center gap-3 px-3.5 min-h-[38px] py-1.5">
-                            <span className="w-24 sm:w-28 shrink-0 text-[11.5px] font-medium text-label-slate-500">
-                              {t('providers.lbl_provider_guide')}
-                            </span>
-                            <div className="flex-1 min-w-0 flex items-center justify-between gap-2">
-                              <button
-                                type="button"
-                                onClick={() => void api.openExternal(selectedProvider.providerGuideUrl!)}
-                                className="inline-flex items-center gap-1 text-xs font-medium text-label-violet-600 hover:text-label-violet-800 hover:underline transition-colors cursor-pointer truncate"
+                        {/* Billing & Limits: display-only metadata. Never blocks, disables or reroutes. */}
+                        <div className="px-3.5 pt-2.5 pb-0.5 border-t border-slate-100 flex items-center justify-between gap-2">
+                          <span className="text-[10.5px] font-bold uppercase tracking-wider text-label-slate-400">
+                            {t('providers.section_billing_limits')}
+                          </span>
+                          <span className="text-[10px] text-label-slate-400 text-right">
+                            {t('providers.hint_billing_display_only')}
+                          </span>
+                        </div>
+
+                        {/* API key expiry */}
+                        <div className="flex items-center gap-3 px-3.5 min-h-[40px] py-1.5">
+                          <span className="w-24 sm:w-28 shrink-0 text-[11.5px] font-medium text-label-slate-500">
+                            {t('providers.lbl_api_key_expiry')}
+                          </span>
+                          <div className="flex-1 min-w-0 flex items-center gap-2 flex-wrap">
+                            {isInlineEditing ? (
+                              <>
+                                <input
+                                  type="date"
+                                  value={formApiKeyExpiresAt}
+                                  onChange={(e) => setFormApiKeyExpiresAt(e.target.value)}
+                                  aria-label={t('providers.lbl_api_key_expiry')}
+                                  className="h-7 px-2 rounded-lg border border-slate-200/90 bg-slate-50/50 focus:bg-panel font-mono text-[11px] text-label-slate-800 focus:outline-none focus:ring-2 focus:ring-violet-500/20 focus:border-violet-500 transition-colors animate-in fade-in duration-150"
+                                />
+                                {formApiKeyExpiresAt && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setFormApiKeyExpiresAt('')}
+                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-slate-100 hover:bg-rose-50 hover:text-label-rose-700 text-label-slate-600 text-[10.5px] font-medium transition-colors cursor-pointer"
+                                  >
+                                    <X className="w-3 h-3" />
+                                    <span>{t('common.clear')}</span>
+                                  </button>
+                                )}
+                              </>
+                            ) : selectedProvider.apiKeyExpiresAt ? (
+                              <span className="font-mono text-[11.5px] text-label-slate-700">
+                                {selectedProvider.apiKeyExpiresAt}
+                              </span>
+                            ) : (
+                              <span className="text-[11.5px] text-label-slate-400">—</span>
+                            )}
+                            <ApiKeyExpiryBadge
+                              dateStr={isInlineEditing ? formApiKeyExpiresAt : selectedProvider.apiKeyExpiresAt}
+                            />
+                          </div>
+                        </div>
+
+                        {/* PAYG amount */}
+                        <div className="flex items-center gap-3 px-3.5 min-h-[40px] py-1.5">
+                          <span className="w-24 sm:w-28 shrink-0 text-[11.5px] font-medium text-label-slate-500">
+                            {t('providers.lbl_payg_amount')}
+                          </span>
+                          <div className="flex-1 min-w-0">
+                            {isInlineEditing ? (
+                              <div className="relative w-36 max-w-full">
+                                <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[11px] text-label-slate-400">$</span>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  step="0.01"
+                                  inputMode="decimal"
+                                  value={formPaygAmount}
+                                  onChange={(e) => setFormPaygAmount(e.target.value)}
+                                  placeholder="0.00"
+                                  aria-label={t('providers.lbl_payg_amount')}
+                                  className="w-full h-7 pl-5 pr-2 rounded-lg border border-slate-200/90 bg-slate-50/50 focus:bg-panel font-mono text-[11.5px] text-label-slate-800 placeholder:text-label-slate-400 focus:outline-none focus:ring-2 focus:ring-violet-500/20 focus:border-violet-500 transition-colors animate-in fade-in duration-150"
+                                />
+                              </div>
+                            ) : selectedProvider.paygAmount !== undefined ? (
+                              <span className="font-mono text-[11.5px] text-label-slate-700">
+                                {formatUsdAmount(selectedProvider.paygAmount)}
+                              </span>
+                            ) : (
+                              <span className="text-[11.5px] text-label-slate-400">—</span>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Monthly recurring amount */}
+                        <div className="flex items-center gap-3 px-3.5 min-h-[40px] py-1.5">
+                          <span className="w-24 sm:w-28 shrink-0 text-[11.5px] font-medium text-label-slate-500">
+                            {t('providers.lbl_monthly_amount')}
+                          </span>
+                          <div className="flex-1 min-w-0">
+                            {isInlineEditing ? (
+                              <div className="relative w-36 max-w-full">
+                                <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[11px] text-label-slate-400">$</span>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  step="0.01"
+                                  inputMode="decimal"
+                                  value={formMonthlyAmount}
+                                  onChange={(e) => setFormMonthlyAmount(e.target.value)}
+                                  placeholder="0.00"
+                                  aria-label={t('providers.lbl_monthly_amount')}
+                                  className="w-full h-7 pl-5 pr-2 rounded-lg border border-slate-200/90 bg-slate-50/50 focus:bg-panel font-mono text-[11.5px] text-label-slate-800 placeholder:text-label-slate-400 focus:outline-none focus:ring-2 focus:ring-violet-500/20 focus:border-violet-500 transition-colors animate-in fade-in duration-150"
+                                />
+                              </div>
+                            ) : selectedProvider.monthlyAmount !== undefined ? (
+                              <span className="font-mono text-[11.5px] text-label-slate-700">
+                                {formatUsdAmount(selectedProvider.monthlyAmount)}
+                              </span>
+                            ) : (
+                              <span className="text-[11.5px] text-label-slate-400">—</span>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Rate limit scope */}
+                        <div className="flex items-center gap-3 px-3.5 min-h-[40px] py-1.5">
+                          <span className="w-24 sm:w-28 shrink-0 text-[11.5px] font-medium text-label-slate-500">
+                            {t('providers.lbl_rate_limit_scope')}
+                          </span>
+                          <div className="flex-1 min-w-0">
+                            {isInlineEditing ? (
+                              <div
+                                role="tablist"
+                                aria-label={t('providers.lbl_rate_limit_scope')}
+                                className="inline-flex p-[2px] h-7 rounded-lg bg-slate-200/75 ring-1 ring-inset ring-black/[0.05] select-none animate-in fade-in duration-150"
                               >
-                                <span className="truncate">{t('providers.btn_view_provider_guide')}</span>
-                                <ExternalLink className="w-3 h-3 shrink-0 opacity-80" />
-                              </button>
-                              {isInlineEditing && (
-                                <button
-                                  type="button"
-                                  onClick={() => handleDeleteProvider(selectedProvider.id)}
-                                  disabled={isSaving || isVerifyingAuth}
-                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-medium text-label-rose-600 hover:bg-rose-50 transition-colors cursor-pointer disabled:opacity-50 shrink-0 animate-in fade-in duration-150"
-                                >
-                                  <Trash2 className="w-3 h-3" />
-                                  <span>{t('providers.btn_delete')}</span>
-                                </button>
+                                {(['provider', 'model'] as const).map((mode) => (
+                                  <button
+                                    key={mode}
+                                    type="button"
+                                    role="tab"
+                                    aria-selected={formQuotaMode === mode}
+                                    onClick={() => setFormQuotaMode(mode)}
+                                    className={`h-full px-3 rounded-[6px] text-[11.5px] font-medium leading-none transition-all duration-150 cursor-pointer ${formQuotaMode === mode
+                                      ? 'bg-white text-label-slate-900 shadow-2xs'
+                                      : 'text-label-slate-500 hover:text-label-slate-800'
+                                      }`}
+                                  >
+                                    {t(mode === 'provider' ? 'providers.quota_mode_provider' : 'providers.quota_mode_model')}
+                                  </button>
+                                ))}
+                              </div>
+                            ) : (
+                              <span className="text-[11.5px] font-medium text-label-slate-800">
+                                {effectiveQuotaMode === 'model'
+                                  ? t('providers.quota_mode_model')
+                                  : t('providers.quota_mode_provider')}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Custom request headers & body */}
+                        <div className="flex items-start gap-3 px-3.5 min-h-[40px] py-1.5">
+                          <span className="w-24 sm:w-28 shrink-0 text-[11.5px] font-medium text-label-slate-500 pt-1">
+                            {t('providers.lbl_custom_request')}
+                          </span>
+                          <div className="flex-1 min-w-0 space-y-2">
+                            {isInlineEditing ? (
+                              <>
+                                <div>
+                                  <label className="block text-[10.5px] font-semibold text-label-slate-500 mb-0.5">
+                                    {t('providers.lbl_custom_headers')}
+                                  </label>
+                                  <textarea
+                                    rows={2}
+                                    value={formCustomHeaders}
+                                    onChange={(e) => {
+                                      setFormCustomHeaders(e.target.value)
+                                      if (customHeadersErrors.length > 0) setCustomHeadersErrors([])
+                                    }}
+                                    onBlur={() => setCustomHeadersErrors(parseHeaderLines(formCustomHeaders, t).errors)}
+                                    placeholder={t('providers.custom_headers_placeholder')}
+                                    aria-label={t('providers.lbl_custom_headers')}
+                                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200/90 bg-slate-50/50 focus:bg-panel font-mono text-[11px] leading-relaxed text-label-slate-800 placeholder:text-label-slate-400 focus:outline-none focus:ring-2 focus:ring-violet-500/20 focus:border-violet-500 transition-colors"
+                                  />
+                                  {customHeadersErrors.length > 0 && (
+                                    <ul className="mt-1 space-y-0.5">
+                                      {customHeadersErrors.map((msg) => (
+                                        <li key={msg} className="text-[10.5px] text-label-rose-600">{msg}</li>
+                                      ))}
+                                    </ul>
+                                  )}
+                                </div>
+                                <div>
+                                  <label className="block text-[10.5px] font-semibold text-label-slate-500 mb-0.5">
+                                    {t('providers.lbl_custom_body')}
+                                  </label>
+                                  <textarea
+                                    rows={2}
+                                    value={formCustomBody}
+                                    onChange={(e) => {
+                                      setFormCustomBody(e.target.value)
+                                      if (customBodyErrors.length > 0) setCustomBodyErrors([])
+                                    }}
+                                    onBlur={() => setCustomBodyErrors(parseBodyLines(formCustomBody, t).errors)}
+                                    placeholder={t('providers.custom_body_placeholder')}
+                                    aria-label={t('providers.lbl_custom_body')}
+                                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200/90 bg-slate-50/50 focus:bg-panel font-mono text-[11px] leading-relaxed text-label-slate-800 placeholder:text-label-slate-400 focus:outline-none focus:ring-2 focus:ring-violet-500/20 focus:border-violet-500 transition-colors"
+                                  />
+                                  {customBodyErrors.length > 0 && (
+                                    <ul className="mt-1 space-y-0.5">
+                                      {customBodyErrors.map((msg) => (
+                                        <li key={msg} className="text-[10.5px] text-label-rose-600">{msg}</li>
+                                      ))}
+                                    </ul>
+                                  )}
+                                </div>
+                              </>
+                            ) : (
+                              <span className="text-[11.5px] text-label-slate-600">
+                                {selectedProvider.customHeadersCount || selectedProvider.customBodyCount
+                                  ? t('providers.custom_request_summary', {
+                                    headers: selectedProvider.customHeadersCount || 0,
+                                    body: selectedProvider.customBodyCount || 0,
+                                  })
+                                  : '—'}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Provider-wide limits */}
+                        {effectiveQuotaMode === 'provider' && (
+                          <div className="flex items-start sm:items-center gap-3 px-3.5 min-h-[40px] py-1.5">
+                            <span className="w-24 sm:w-28 shrink-0 text-[11.5px] font-medium text-label-slate-500 pt-1 sm:pt-0">
+                              {t('providers.lbl_provider_limits')}
+                            </span>
+                            <div className="flex-1 min-w-0">
+                              {isInlineEditing ? (
+                                <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 animate-in fade-in duration-150">
+                                  {QUOTA_FIELDS.map(({ key, label }) => (
+                                    <label key={key} className="flex items-center gap-1 min-w-0">
+                                      <span className="text-[10px] font-semibold text-label-slate-400 shrink-0 w-7">{label}</span>
+                                      <input
+                                        type="number"
+                                        min={0}
+                                        inputMode="numeric"
+                                        value={formQuotaSpec[key]}
+                                        onChange={(e) =>
+                                          setFormQuotaSpec((prev) => ({ ...prev, [key]: e.target.value }))
+                                        }
+                                        placeholder="0"
+                                        aria-label={label}
+                                        className="w-full h-7 px-2 rounded-lg border border-slate-200/90 bg-slate-50/50 focus:bg-panel font-mono text-[11px] text-label-slate-800 placeholder:text-label-slate-300 focus:outline-none focus:ring-2 focus:ring-violet-500/20 focus:border-violet-500 transition-colors"
+                                      />
+                                    </label>
+                                  ))}
+                                </div>
+                              ) : (
+                                <span className="font-mono text-[11px] text-label-slate-700">
+                                  {formatQuotaSpecShort(selectedProvider.quotaSpec)}
+                                </span>
                               )}
                             </div>
                           </div>
                         )}
 
-                        {/* Slim Delete Row when Edit mode is active and no Provider Guide row exists */}
-                        {isInlineEditing && !selectedProvider.providerGuideUrl && (
+                        {/* Per-model limits */}
+                        {effectiveQuotaMode === 'model' && (
+                          <div className="px-3.5 py-1.5 space-y-1.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[11.5px] font-medium text-label-slate-500">
+                                {t('providers.lbl_model_limits')}
+                              </span>
+                              <span className="text-[10px] text-label-slate-400">
+                                {t('providers.hint_model_limits')}
+                              </span>
+                            </div>
+                            {modelNamesForQuota.length === 0 ? (
+                              <p className="text-[11px] text-label-slate-400">{t('providers.usage_empty')}</p>
+                            ) : (
+                              <div className="space-y-1 max-h-56 overflow-y-auto pr-0.5">
+                                {modelNamesForQuota.map((m) => {
+                                  const values = formModelQuotas[m] || EMPTY_QUOTA_FORM
+                                  return (
+                                    <div key={m} className="flex items-center gap-2 min-w-0">
+                                      <span
+                                        className="font-mono text-[10.5px] text-label-slate-600 truncate w-28 sm:w-36 shrink-0"
+                                        title={m}
+                                      >
+                                        {m}
+                                      </span>
+                                      {isInlineEditing ? (
+                                        <div className="grid grid-cols-4 gap-1 flex-1 min-w-0">
+                                          {QUOTA_FIELDS.map(({ key, label }) => (
+                                            <input
+                                              key={key}
+                                              type="number"
+                                              min={0}
+                                              inputMode="numeric"
+                                              value={values[key]}
+                                              onChange={(e) =>
+                                                setFormModelQuotas((prev) => ({
+                                                  ...prev,
+                                                  [m]: { ...(prev[m] || EMPTY_QUOTA_FORM), [key]: e.target.value },
+                                                }))
+                                              }
+                                              placeholder={label}
+                                              aria-label={`${m} ${label}`}
+                                              className="w-full h-7 px-1.5 rounded-lg border border-slate-200/90 bg-slate-50/50 focus:bg-panel font-mono text-[10.5px] text-label-slate-800 placeholder:text-label-slate-300 focus:outline-none focus:ring-2 focus:ring-violet-500/20 focus:border-violet-500 transition-colors"
+                                            />
+                                          ))}
+                                        </div>
+                                      ) : (
+                                        <span className="font-mono text-[10.5px] text-label-slate-500 truncate">
+                                          {formatQuotaSpecShort(selectedProvider.modelQuotas?.[m])}
+                                        </span>
+                                      )}
+                                    </div>
+                                  )
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {/* Best-effort usage snapshot (from /api/stats quota_usage) */}
+                        <div className="px-3.5 pt-2 pb-3 space-y-1 border-t border-slate-100">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[10.5px] font-bold uppercase tracking-wider text-label-slate-400">
+                              {t('providers.section_usage')}
+                            </span>
+                            <span className="text-[10px] text-label-slate-400 text-right">
+                              {t('providers.hint_usage_best_effort')}
+                            </span>
+                          </div>
+                          {usageForProvider.length === 0 ? (
+                            <p className="text-[11px] text-label-slate-400">{t('providers.usage_empty')}</p>
+                          ) : (
+                            usageForProvider.map((u, i) => (
+                              <div
+                                key={`${u.model || 'provider'}-${i}`}
+                                className="flex flex-wrap items-center gap-1"
+                                title={[
+                                  u.rpm_reset_ms
+                                    ? t('providers.usage_rpm_reset', { seconds: Math.ceil(u.rpm_reset_ms / 1000) })
+                                    : '',
+                                  u.daily_reset_ms
+                                    ? t('providers.usage_daily_reset', { hours: Math.ceil(u.daily_reset_ms / 3_600_000) })
+                                    : '',
+                                ]
+                                  .filter(Boolean)
+                                  .join(' · ') || undefined}
+                              >
+                                <span
+                                  className="font-mono text-[10.5px] text-label-slate-600 min-w-[80px] max-w-[180px] truncate"
+                                  title={u.model || selectedProvider.name}
+                                >
+                                  {u.model || t('providers.usage_provider_scope')}
+                                </span>
+                                <QuotaUsageChip label="RPM" used={u.rpm_used} limit={u.rpm_limit} />
+                                <QuotaUsageChip label="RPD" used={u.rpd_used} limit={u.rpd_limit} />
+                                <QuotaUsageChip label="TPM" used={u.tpm_used} limit={u.tpm_limit} />
+                                <QuotaUsageChip label="TPD" used={u.tpd_used} limit={u.tpd_limit} />
+                              </div>
+                            ))
+                          )}
+                        </div>
+
+                        {/* Slim Delete Row when Edit mode is active */}
+                        {isInlineEditing && (
                           <div className={`flex items-center justify-end px-3.5 py-1.5 bg-slate-50/60 animate-in fade-in duration-150 ${saveAuthFailure ? '' : 'rounded-b-[11px]'}`}>
                             <button
                               type="button"
@@ -7600,6 +7974,34 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                           resetKey={selectedProvider.id}
                           items={cardSelectorItems}
                           modelScores={modelScores}
+                          headerExtraLeft={
+                            <span
+                              className="inline-flex items-center gap-1 pl-1 shrink-0"
+                              title={t('providers.provider_free_tip')}
+                            >
+                              <Checkbox
+                                checked={cardProviderFree === true}
+                                indeterminate={cardProviderFree === undefined}
+                                onChange={handleCardCycleProviderFree}
+                                title={t('providers.provider_free_tip')}
+                                ariaLabel={t('providers.provider_free_label')}
+                              />
+                              <span
+                                className={`text-[9.5px] font-medium ${cardProviderFree === true
+                                  ? 'text-label-emerald-700'
+                                  : cardProviderFree === false
+                                    ? 'text-label-amber-700'
+                                    : 'text-label-slate-400'
+                                  }`}
+                              >
+                                {cardProviderFree === true
+                                  ? t('providers.model_free_on')
+                                  : cardProviderFree === false
+                                    ? t('providers.model_free_off')
+                                    : t('providers.model_free_auto')}
+                              </span>
+                            </span>
+                          }
                           headerBadge={
                             <AutoPoolCounterPill
                               resetKey={selectedProvider.id}
@@ -7698,6 +8100,9 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                           onRetryAutoSave={() => void handleCardSaveStatus({ silent: true })}
                           onToggleModel={handleCardToggleModelEnabled}
                           onBatchToggle={handleCardBatchToggle}
+                          modelFree={cardModelFree}
+                          onToggleModelFree={handleCardCycleModelFree}
+                          providerFree={cardProviderFree}
                           onDisableFailed={handleCardDisableAllFailed}
                           newModelInput={cardNewModelInput}
                           onNewModelInputChange={setCardNewModelInput}
@@ -7983,23 +8388,6 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                     </button>
                   </div>
 
-                  {onOpenCloudImport && (
-                    <div className="hidden sm:block px-2.5 py-2 border-t border-slate-200/70 shrink-0">
-                      <button
-                        type="button"
-                        disabled={isSaving || isBatchTesting || isVerifyingAuth}
-                        onClick={() => {
-                          closeAddModal()
-                          onOpenCloudImport('catalog')
-                        }}
-                        title={t('providers.modal_cloud_import_hint')}
-                        className="w-full inline-flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-[11px] font-medium text-label-slate-500 hover:text-label-violet-700 hover:bg-panel/80 transition-colors cursor-pointer disabled:opacity-50"
-                      >
-                        <Cloud className="w-3.5 h-3.5 text-label-slate-400 shrink-0" />
-                        <span className="truncate">{t('providers.modal_cloud_import_short')}</span>
-                      </button>
-                    </div>
-                  )}
                 </aside>
 
                 <form
@@ -8396,7 +8784,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                           <span className="inline-flex items-center gap-1.5 flex-wrap">
                             <label htmlFor="provider-api-key" className="font-semibold text-label-slate-700">
                               {t('providers.modal_api_key_label')}{' '}
-                              <span className="text-label-rose-500">*</span>
+                              {isVertexProviderType(formType) && <span className="text-label-rose-500">*</span>}
                             </label>
                             {isCurrentAuthVerified && (
                               <span
@@ -8444,7 +8832,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                             type={showKey ? 'text' : 'password'}
                             data-tour="form-auth"
                             data-initial-focus=""
-                            placeholder={addApiKeyPlaceholder}
+                            placeholder={`${addApiKeyPlaceholder} · ${t('providers.api_key_optional_hint')}`}
                             value={formApiKey}
                             onChange={(e) => setFormApiKey(e.target.value)}
                             className="w-full px-3 py-1.5 pr-16 rounded-xl border border-slate-200 text-label-slate-800 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-violet-500/20 focus:border-violet-500 font-mono text-xs transition-all"
@@ -8487,6 +8875,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                       resetKey={`add:${modalSelectorResetNonce}`}
                       items={modalSelectorItems}
                       modelScores={modelScores}
+                      providerFree={formProviderFree}
                       headerExtraLeft={
                         <button
                           type="button"
@@ -8778,6 +9167,36 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                       )}
                     </span>
                   </label>
+                  <span
+                    className="hidden sm:inline-flex items-center gap-1.5 pl-3 border-l border-slate-200 shrink-0"
+                    title={t('providers.provider_free_tip')}
+                  >
+                    <Checkbox
+                      checked={formProviderFree === true}
+                      indeterminate={formProviderFree === undefined}
+                      onChange={() =>
+                        setFormProviderFree((prev) => (prev === undefined ? true : prev ? false : undefined))
+                      }
+                      title={t('providers.provider_free_tip')}
+                      ariaLabel={t('providers.provider_free_label')}
+                    />
+                    <span
+                      className={`text-[11px] font-medium whitespace-nowrap ${formProviderFree === true
+                        ? 'text-label-emerald-700'
+                        : formProviderFree === false
+                          ? 'text-label-amber-700'
+                          : 'text-label-slate-400'
+                        }`}
+                    >
+                      {t('providers.provider_free_label')}
+                      {': '}
+                      {formProviderFree === true
+                        ? t('providers.model_free_on')
+                        : formProviderFree === false
+                          ? t('providers.model_free_off')
+                          : t('providers.model_free_auto')}
+                    </span>
+                  </span>
                 </div>
 
                 <div className="flex items-center gap-2 shrink-0 ml-auto">

@@ -402,6 +402,13 @@ export interface ProviderModelSelectorProps {
   onBatchToggle: (mode: ModelBatchToggleMode, visibleModelNames: string[]) => void
   onDisableFailed: () => void
 
+  /** Tri-state per-model free overrides (true/false); absent = auto heuristic. */
+  modelFree?: Record<string, boolean>
+  /** Cycles auto -> free -> paid -> auto for one model. */
+  onToggleModelFree?: (modelName: string) => void
+  /** Provider-level tri-state free override; undefined = auto heuristic. Per-model entries win. */
+  providerFree?: boolean
+
   newModelInput: string
   onNewModelInputChange: (value: string) => void
   onAddModels: () => void
@@ -451,6 +458,9 @@ export const ProviderModelSelector: React.FC<ProviderModelSelectorProps> = ({
   onToggleModel,
   onBatchToggle,
   onDisableFailed,
+  modelFree,
+  onToggleModelFree,
+  providerFree,
   newModelInput,
   onNewModelInputChange,
   onAddModels,
@@ -504,13 +514,16 @@ export const ProviderModelSelector: React.FC<ProviderModelSelectorProps> = ({
   }, [quickMenuOpen])
 
   const derived = useMemo(() => {
+    const freeOverride = (name: string) =>
+      modelFree && Object.prototype.hasOwnProperty.call(modelFree, name) ? modelFree[name] : undefined
+    const isModelFree = (name: string) => freeOverride(name) ?? providerFree ?? isFreeModelId(name)
     const multimodal = items.filter((item) => getModelCategoryInfo(item.name).isSupportedMultimodal)
     const special = items.filter((item) => {
       const c = getModelCategoryInfo(item.name)
       return !c.isChat && !c.isSupportedMultimodal
     })
-    const free = items.filter((item) => isFreeModelId(item.name))
-    const paid = items.filter((item) => !isFreeModelId(item.name))
+    const free = items.filter((item) => isModelFree(item.name))
+    const paid = items.filter((item) => !isModelFree(item.name))
     const hasBothTiers = free.length > 0 && paid.length > 0
 
     const selected = items.filter((item) => item.enabled)
@@ -547,8 +560,8 @@ export const ProviderModelSelector: React.FC<ProviderModelSelectorProps> = ({
     let filtered = items.filter((item) => {
       if (effectiveFilter === 'selected' && !item.enabled) return false
       if (effectiveFilter === 'unselected' && item.enabled) return false
-      if (effectiveFilter === 'free' && !isFreeModelId(item.name)) return false
-      if (effectiveFilter === 'paid' && isFreeModelId(item.name)) return false
+      if (effectiveFilter === 'free' && !isModelFree(item.name)) return false
+      if (effectiveFilter === 'paid' && isModelFree(item.name)) return false
       if (effectiveFilter === 'multimodal' && !getModelCategoryInfo(item.name).isSupportedMultimodal) return false
       if (effectiveFilter === 'special') {
         const c = getModelCategoryInfo(item.name)
@@ -614,7 +627,7 @@ export const ProviderModelSelector: React.FC<ProviderModelSelectorProps> = ({
       batchTargetChatCount,
       isBatchSubset,
     }
-  }, [items, viewFilter, healthSort, scoreSort, searchKeyword, modelScores])
+  }, [items, viewFilter, healthSort, scoreSort, searchKeyword, modelScores, modelFree, providerFree])
 
   const hasProbedSummary = derived.probedHealthyCount > 0 || derived.probedErrorCount > 0
   const hasSearchFilter = searchKeyword.trim().length > 0
@@ -1237,7 +1250,14 @@ export const ProviderModelSelector: React.FC<ProviderModelSelectorProps> = ({
                     {derived.filtered.map((item) => {
                       const mName = item.name
                       const cat = getModelCategoryInfo(mName)
-                      const isFree = derived.hasBothTiers && isFreeModelId(mName)
+                      const freeState =
+                        modelFree && Object.prototype.hasOwnProperty.call(modelFree, mName)
+                          ? modelFree[mName]
+                          : undefined
+                      const inheritedFree = providerFree ?? (derived.hasBothTiers && isFreeModelId(mName))
+                      const showFreeBadge = onToggleModelFree
+                        ? freeState === undefined && inheritedFree
+                        : freeState === true || (freeState === undefined && inheritedFree)
                       // Hide stale historical chat-probe errors on models now recognized as non-chat/special.
                       const effectiveStatus = !cat.isChat && item.status === 'error' ? 'idle' : item.status
                       const hasErrorDetail = effectiveStatus === 'error' && Boolean(item.error?.trim())
@@ -1274,9 +1294,37 @@ export const ProviderModelSelector: React.FC<ProviderModelSelectorProps> = ({
                                 >
                                   {mName}
                                 </span>
-                                {isFree && (
+                                {showFreeBadge && (
                                   <span className="px-1.5 py-0.2 rounded-full bg-emerald-50 text-label-emerald-700 border border-emerald-200/70 text-[10px] font-medium shrink-0">
                                     {t('providers.modal_model_tier_free')}
+                                  </span>
+                                )}
+                                {onToggleModelFree && (
+                                  <span
+                                    className="inline-flex items-center gap-1 shrink-0"
+                                    title={t('providers.model_free_tip')}
+                                  >
+                                    <Checkbox
+                                      checked={freeState === true}
+                                      indeterminate={freeState === undefined}
+                                      onChange={() => onToggleModelFree(mName)}
+                                      title={t('providers.model_free_tip')}
+                                      ariaLabel={`${mName} ${t('providers.model_free_label')}`}
+                                    />
+                                    <span
+                                      className={`text-[9.5px] font-medium ${freeState === true
+                                        ? 'text-label-emerald-700'
+                                        : freeState === false
+                                          ? 'text-label-amber-700'
+                                          : 'text-label-slate-400'
+                                        }`}
+                                    >
+                                      {freeState === true
+                                        ? t('providers.model_free_on')
+                                        : freeState === false
+                                          ? t('providers.model_free_off')
+                                          : t('providers.model_free_auto')}
+                                    </span>
                                   </span>
                                 )}
                                 {cat.isChat && modelScores?.[mName] && (
@@ -1299,14 +1347,6 @@ export const ProviderModelSelector: React.FC<ProviderModelSelectorProps> = ({
                                   <span className="text-label-violet-600 font-medium inline-flex items-center gap-1 whitespace-nowrap">
                                     <Loader2 className="w-3 h-3 animate-spin shrink-0" />
                                     <span>{t('providers.status_probing')}</span>
-                                  </span>
-                                ) : item.error?.startsWith('cloud_deprecated:') ? (
-                                  <span
-                                    className="inline-flex items-center gap-1.5 text-label-amber-700 font-medium truncate"
-                                    title={t('cloud.model_deprecated_tooltip')}
-                                  >
-                                    <span className="w-1.5 h-1.5 rounded-full bg-amber-500 shrink-0" />
-                                    <span className="truncate">{t('cloud.model_deprecated_badge')}</span>
                                   </span>
                                 ) : cat.isSupportedMultimodal ? (
                                   item.enabled ? (

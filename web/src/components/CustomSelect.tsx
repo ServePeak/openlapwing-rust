@@ -10,6 +10,10 @@ export interface SelectOption {
   badge?: React.ReactNode | ((searchQuery: string) => React.ReactNode)
   searchKeywords?: string
   icon?: React.ReactNode
+  /** Renders the option dimmed and non-interactive (mouse and keyboard). */
+  disabled?: boolean
+  /** Tooltip/hint shown for a disabled option. Defaults to common.already_added. */
+  disabledHint?: string
 }
 
 export interface CustomSelectProps {
@@ -123,7 +127,9 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
     updatePosition()
     const frame = requestAnimationFrame(() => {
       const menu = menuRef.current
-      const first = menu?.querySelector<HTMLElement>('[aria-selected="true"]') || menu?.querySelector<HTMLElement>('[role="option"]')
+      const first =
+        menu?.querySelector<HTMLElement>('[aria-selected="true"]:not([disabled])') ||
+        menu?.querySelector<HTMLElement>('[role="option"]:not([disabled])')
       const target = searchInputRef.current || first
       target?.focus({ preventScroll: true })
     })
@@ -154,13 +160,15 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
         setOpen(false)
         return
       }
-      const items = Array.from(menu.querySelectorAll<HTMLButtonElement>('[role="option"]'))
+      const items = Array.from(
+        menu.querySelectorAll<HTMLButtonElement>('[role="option"]:not([disabled])')
+      )
       if (!items.length) return
       const current = items.indexOf(document.activeElement as HTMLButtonElement)
       const editing = document.activeElement === searchInputRef.current
       if (e.key === 'Enter' && editing) {
         e.preventDefault()
-        items[0].click()
+        items[0]?.click()
         return
       }
       let next = current
@@ -294,23 +302,30 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
                   )}
                   {filteredOptions.map((opt) => {
                     const isSelected = opt.value === value
+                    const isDisabled = Boolean(opt.disabled)
+                    const disabledHint = opt.disabledHint || t('common.already_added')
                     return (
                       <button
                         key={opt.value}
                         role="option"
                         aria-selected={isSelected}
+                        aria-disabled={isDisabled || undefined}
+                        disabled={isDisabled}
                         tabIndex={-1}
                         type="button"
                         onClick={() => {
+                          if (isDisabled) return
                           triggerRef.current?.focus()
                           onChange(opt.value)
                           setOpen(false)
                         }}
-                        title={opt.label}
-                        className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-left text-xs transition-colors cursor-pointer ${
-                          isSelected
-                            ? 'bg-violet-50 text-label-violet-800 font-semibold'
-                            : 'text-label-slate-700 hover:bg-slate-50'
+                        title={isDisabled ? disabledHint : opt.label}
+                        className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-left text-xs transition-colors ${
+                          isDisabled
+                            ? 'opacity-45 cursor-not-allowed text-label-slate-400'
+                            : isSelected
+                              ? 'bg-violet-50 text-label-violet-800 font-semibold cursor-pointer'
+                              : 'text-label-slate-700 hover:bg-slate-50 cursor-pointer'
                         }`}
                       >
                         <span className={`truncate flex items-center gap-2 min-w-0 ${mono ? 'font-mono' : ''}`}>
@@ -323,8 +338,13 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
                           )}
                         </span>
                         <span className="inline-flex items-center gap-1.5 shrink-0">
+                          {isDisabled && (
+                            <span className="text-[10px] font-sans font-medium text-label-slate-400">
+                              {disabledHint}
+                            </span>
+                          )}
                           {typeof opt.badge === 'function' ? opt.badge(trimmedSearch) : opt.badge}
-                          {isSelected && <Check className="w-3.5 h-3.5 text-label-violet-600 shrink-0" />}
+                          {isSelected && !isDisabled && <Check className="w-3.5 h-3.5 text-label-violet-600 shrink-0" />}
                         </span>
                       </button>
                     )

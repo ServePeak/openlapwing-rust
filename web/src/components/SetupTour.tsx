@@ -37,15 +37,6 @@ const TIPS: TourTip[] = [
   { stage: 3, id: 'agent-connect', stops: [{ target: 'agent-connect', bodyKey: 'tour.tip_agent' }] },
 ]
 
-// One-click catalog imports arrive fully configured except for the API
-// key: when such a provider is still keyless and blocks verification,
-// the only lesson that matters is the key field, wherever it shows up.
-const KEY_TIP: TourTip = {
-  stage: 1,
-  id: 'catalog-key',
-  stops: [{ target: 'form-auth', bodyKey: 'tour.catalog_key' }],
-}
-
 const STAGE_TAB: Record<number, string> = {
   0: 'providers',
   1: 'providers',
@@ -115,7 +106,6 @@ export function SetupTour({ currentTab, onBackToOverview }: SetupTourProps) {
       return false
     }
   })
-  const [catalogKeyMissing, setCatalogKeyMissing] = useState(false)
   const [rect, setRect] = useState<Rect | null>(null)
   const [host, setHost] = useState<HTMLElement | null>(null)
   const [stopIdx, setStopIdx] = useState(0)
@@ -149,10 +139,6 @@ export function SetupTour({ currentTab, onBackToOverview }: SetupTourProps) {
       (p) => config.active_providers == null || config.active_providers.includes(p.name),
     )
     const verified = active.some((p) => p.models?.some((m) => p.model_status?.[m]?.available && !p.model_status?.[m]?.disabled))
-    const keylessCurated = providers.some((p) => p.source === 'freellm_curated' && !p.api_key?.trim())
-    const hasTestable = active.some((p) => !(p.source === 'freellm_curated' && !p.api_key?.trim()))
-    const needsKey = !verified && !s.setup_activity.playground_succeeded && keylessCurated && !hasTestable
-    setCatalogKeyMissing(needsKey)
     const proxyAgents = ag.agents.filter(
       (a) => a.supports_proxy !== false && a.integration_mode !== 'config_only',
     )
@@ -176,7 +162,7 @@ export function SetupTour({ currentTab, onBackToOverview }: SetupTourProps) {
       next = null
     } else if (doneRequest) {
       next = installed && !connected && !nudgeDismissed ? 3 : null
-    } else if (active.length > 0 || needsKey) {
+    } else if (active.length > 0) {
       next = 1
       if (verified || s.setup_activity.playground_succeeded) next = 2
     }
@@ -274,10 +260,7 @@ export function SetupTour({ currentTab, onBackToOverview }: SetupTourProps) {
     return () => window.clearInterval(id)
   }, [prompt])
 
-  const tip =
-    stage === 1 && catalogKeyMissing && !seen.has(KEY_TIP.id)
-      ? KEY_TIP
-      : (TIPS.find((tp) => tp.stage === stage) ?? null)
+  const tip = TIPS.find((tp) => tp.stage === stage) ?? null
   const tipActive = Boolean(tip && !dismissed && !dashboardChosen && !seen.has(tip.id))
   const stop = tip ? tip.stops[Math.min(stopIdx, tip.stops.length - 1)] : null
 
@@ -331,7 +314,12 @@ export function SetupTour({ currentTab, onBackToOverview }: SetupTourProps) {
         setRect(null)
         return
       }
-      setRect({ top: r.top, left: r.left, width: r.width, height: r.height })
+      // Avoid a re-render every tick: the rect usually has not moved.
+      setRect((prev) =>
+        prev && prev.top === r.top && prev.left === r.left && prev.width === r.width && prev.height === r.height
+          ? prev
+          : { top: r.top, left: r.left, width: r.width, height: r.height },
+      )
       // Modal <dialog> targets live in the browser top layer, above any
       // z-index: render the tour inside the same dialog so it stays visible
       // and clickable there.

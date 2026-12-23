@@ -44,7 +44,6 @@ import {
 } from '../components/ProviderIcons'
 import { ConfirmModal } from '../components/ConfirmModal'
 import { ModelPickerModal } from '../components/ModelPickerModal'
-import { FreeProviderQuickBar } from '../components/FreeProviderQuickBar'
 import { getModelCategoryInfo } from '../components/ProviderModelSelector'
 import { copyToClipboard } from '../utils/clipboard'
 import { buildProviderDisplayMap, formatProviderLabel } from '../utils/providerDisplay'
@@ -56,7 +55,6 @@ interface TestFeedback {
 
 interface AgentsPageProps {
   onNavigateTab?: (tab: string, extra?: any) => void
-  onOpenCloudImport?: (mode: 'vault' | 'catalog') => void
   refreshNonce?: number
   onAgentStateChanged?: () => Promise<void> | void
 }
@@ -191,7 +189,6 @@ const HoverTip: React.FC<{
 
 export const AgentsPage: React.FC<AgentsPageProps> = ({
   onNavigateTab,
-  onOpenCloudImport,
   refreshNonce,
   onAgentStateChanged,
 }) => {
@@ -1996,23 +1993,10 @@ export const AgentsPage: React.FC<AgentsPageProps> = ({
                           <span>{t('setup.action_channel')}</span>
                         </button>
                       )}
-                      {onOpenCloudImport && (
-                        <button
-                          type="button"
-                          onClick={() => onOpenCloudImport('catalog')}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200/90 bg-panel hover:bg-slate-50 text-xs font-medium text-label-slate-700 transition-colors cursor-pointer"
-                        >
-                          <Cloud className="w-3.5 h-3.5 text-label-slate-500" />
-                          <span>{t('providers.empty_cloud_import')}</span>
-                        </button>
-                      )}
                     </>
                   )}
                 </div>
               </div>
-              {activeUnverifiedProviders.length === 0 && (
-                <FreeProviderQuickBar campaign="agents_empty_guide" compact />
-              )}
             </div>
           )}
 

@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react'
 import { createPortal } from 'react-dom'
-import { api, GatewayConfig, ModelScoreEntry } from '../api'
+import { api, GatewayConfig, ModelPrice, ModelScoreEntry } from '../api'
 import {
   Search,
   Play,
@@ -21,7 +21,7 @@ import {
 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { getProviderIcon } from '../components/ProviderIcons'
-import { getModelCategoryInfo } from '../components/ProviderModelSelector'
+import { getModelCategoryInfo, isFreeModelId } from '../components/ProviderModelSelector'
 import {
   MODEL_SCORE_CATEGORIES,
   ModelCategoryChips,
@@ -29,10 +29,16 @@ import {
   ModelScoreCategory,
   getScoreSortValue,
 } from '../components/ModelScoreBadge'
-import { FreeProviderQuickBar } from '../components/FreeProviderQuickBar'
 import { copyToClipboard } from '../utils/clipboard'
 import { buildMultimodalCurl } from '../utils/multimodalCurl'
 import { formatLatencyMs } from '../utils/latency'
+import { formatContextWindow } from '../utils/context'
+import {
+  formatModelPrice,
+  hasKnownPrice,
+  pickCheapestPrices,
+  summarizeModelPrice,
+} from '../utils/modelPrice'
 import { buildProviderDisplayMap, getProviderDisplayName, matchesProviderQuery } from '../utils/providerDisplay'
 
 interface ModelRowData {
@@ -47,6 +53,14 @@ interface ModelRowData {
   offlineReason?: 'provider_disabled' | 'model_disabled' | 'probe_failed'
   offlineError?: string
   latency_ms?: number
+  priceByProvider?: Record<string, ModelPrice>
+  contextByProvider?: Record<string, number>
+  maxContext?: number
+  freeByProvider?: Record<string, boolean>
+  cheapestPrice?: ModelPrice
+  cheapestNonZeroPrice?: ModelPrice
+  isFree: boolean
+  hasExplicitFree?: boolean
 }
 
 interface ModelsPageProps {
@@ -72,6 +86,7 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
   const [selectedStatus, setSelectedStatus] = useState('available')
   const [selectedModality, setSelectedModality] = useState<'all' | 'chat' | 'image' | 'tts' | 'transcribe' | 'music' | 'video'>('all')
   const [selectedCategory, setSelectedCategory] = useState<'all' | ModelScoreCategory>('all')
+  const [selectedPriceFilter, setSelectedPriceFilter] = useState<'all' | 'free' | 'paid'>('all')
   const [sortLatency, setSortLatency] = useState<'asc' | 'desc' | 'none'>('none')
   const [sortScore, setSortScore] = useState<'desc' | 'asc' | 'none'>('none')
   const [modelScores, setModelScores] = useState<Record<string, ModelScoreEntry>>({})
@@ -326,6 +341,54 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
               }
             }
 
+            const priceByProvider: Record<string, ModelPrice> = {}
+            const contextByProvider: Record<string, number> = {}
+            let maxContext: number | undefined
+            const freeByProvider: Record<string, boolean> = {}
+            let anyProviderFree = false
+            let hasProviderRow = false
+            let hasExplicitFree = false
+            if (cfgRes?.config?.providers) {
+              for (const p of cfgRes.config.providers) {
+                if (!provs.some((pr) => pr.id === p.name)) continue
+                hasProviderRow = true
+                const hasOverride =
+                  p.model_free !== undefined && Object.prototype.hasOwnProperty.call(p.model_free, item.id)
+                const override = hasOverride ? p.model_free![item.id] : undefined
+                const providerFree = p.free === null ? undefined : p.free
+                const price = p.model_pricing?.[item.id]
+                const ctx = p.model_context?.[item.id]
+                if (ctx !== undefined && ctx > 0) {
+                  contextByProvider[p.name] = ctx
+                  if (maxContext === undefined || ctx > maxContext) maxContext = ctx
+                }
+                const known =
+                  !!price && (price.input_per_1m !== undefined || price.output_per_1m !== undefined)
+                const allZero =
+                  known &&
+                  [price!.input_per_1m, price!.output_per_1m]
+                    .filter((v): v is number => v !== undefined)
+                    .every((v) => v === 0)
+                // Precedence: per-model override, then provider toggle, then
+                // the name heuristic or an all-zero price.
+                const provFree =
+                  override !== undefined
+                    ? override
+                    : providerFree !== undefined
+                      ? providerFree
+                      : isFreeModelId(item.id) || allZero
+                if (provFree) anyProviderFree = true
+                if (override === true || (override === undefined && providerFree === true)) hasExplicitFree = true
+                if (override !== undefined || providerFree !== undefined || known) freeByProvider[p.name] = provFree
+                // Only real known prices are stored: a free toggle must never
+                // fabricate a $0 price that could hide another provider's price.
+                if (hasKnownPrice(price)) priceByProvider[p.name] = price
+              }
+            }
+            const { cheapest: cheapestPrice, cheapestNonZero: cheapestNonZeroPrice } =
+              pickCheapestPrices(priceByProvider)
+            const isFree = hasProviderRow ? anyProviderFree : isFreeModelId(item.id)
+
             return {
               id: item.id,
               providers: provs,
@@ -338,6 +401,14 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
               offlineReason,
               offlineError: offlineError || undefined,
               latency_ms: minLatency,
+              priceByProvider,
+              contextByProvider,
+              maxContext,
+              freeByProvider,
+              cheapestPrice,
+              cheapestNonZeroPrice,
+              isFree,
+              hasExplicitFree,
             }
           })
         setModelList(rows)
@@ -452,6 +523,15 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
   const showCategoryChips =
     hasAnyCategory && (selectedModality === 'all' || selectedModality === 'chat')
 
+  const freeCount = React.useMemo(
+    () => statusFilteredModels.filter((m) => m.isFree).length,
+    [statusFilteredModels]
+  )
+  const paidCount = React.useMemo(
+    () => statusFilteredModels.filter((m) => !m.isFree).length,
+    [statusFilteredModels]
+  )
+
   const showAutoRow =
     modelList.length > 0 &&
     (selectedStatus !== 'available' || autoRouteAvailable) &&
@@ -459,6 +539,7 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
     selectedStatus !== 'offline' &&
     (selectedModality === 'all' || selectedModality === 'chat') &&
     selectedCategory === 'all' &&
+    selectedPriceFilter === 'all' &&
     (!search || 'auto'.includes(search.toLowerCase()))
 
   const filtered = React.useMemo(() => {
@@ -473,7 +554,9 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
       const matchCategory =
         selectedCategory === 'all' ||
         (m.isChat && Boolean(modelScores[m.id]?.categories?.includes(selectedCategory)))
-      return matchModality && matchSearch && matchProv && matchCategory
+      const matchPrice =
+        selectedPriceFilter === 'all' || (selectedPriceFilter === 'free' ? m.isFree : !m.isFree)
+      return matchModality && matchSearch && matchProv && matchCategory && matchPrice
     })
 
     if (sortScore !== 'none') {
@@ -501,7 +584,19 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
     }
 
     return list
-  }, [statusFilteredModels, selectedModality, selectedCategory, search, selectedProvider, sortLatency, sortScore, modelScores, providerLabels])
+  }, [statusFilteredModels, selectedModality, selectedCategory, selectedPriceFilter, search, selectedProvider, sortLatency, sortScore, modelScores, providerLabels])
+
+  // Render the model table in bounded pages: a large config can expose
+  // thousands of models and mounting every row at once stalls the WebView.
+  const MODEL_ROWS_PAGE = 100
+  const [visibleRows, setVisibleRows] = useState(MODEL_ROWS_PAGE)
+  useEffect(() => {
+    setVisibleRows(MODEL_ROWS_PAGE)
+  }, [filtered])
+  const visibleModels = React.useMemo(
+    () => filtered.slice(0, visibleRows),
+    [filtered, visibleRows]
+  )
 
   const activeMenuModel = openMenuId ? filtered.find((m) => m.id === openMenuId) || modelList.find((m) => m.id === openMenuId) : null
 
@@ -798,6 +893,33 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
           )
         })}
 
+        <span className="h-3.5 w-px bg-slate-200 mx-1" aria-hidden="true" />
+        {(
+          [
+            { key: 'all', label: t('models.filter_price_all'), count: statusFilteredModels.length },
+            { key: 'free', label: t('models.filter_free'), count: freeCount },
+            { key: 'paid', label: t('models.filter_paid'), count: paidCount },
+          ] as const
+        ).map((item) => {
+          const active = selectedPriceFilter === item.key
+          return (
+            <button
+              key={item.key}
+              type="button"
+              onClick={() => setSelectedPriceFilter(item.key)}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium border transition-all cursor-pointer ${active
+                ? 'bg-emerald-600 text-white border-emerald-600 shadow-2xs font-semibold'
+                : 'bg-panel text-label-slate-600 border-slate-200/80 hover:border-emerald-300 hover:text-label-emerald-700'
+                }`}
+            >
+              <span>{item.label}</span>
+              <span className={`font-mono text-[10px] px-1 rounded-full tabular-nums ${active ? 'bg-white/20 text-white' : 'bg-slate-100 text-label-slate-500'}`}>
+                {item.count}
+              </span>
+            </button>
+          )
+        })}
+
         {showCategoryChips && (
           <>
             <span className="h-3.5 w-px bg-slate-200 mx-1" aria-hidden="true" />
@@ -830,11 +952,13 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
         <div className="overflow-x-hidden">
           <table className="w-full table-fixed text-left text-xs">
             <colgroup>
-              <col className="w-[22%]" />
+              <col className="w-[19%]" />
               <col className="w-[80px]" />
               <col className="w-[74px]" />
-              <col className="w-[22%]" />
-              <col className="w-[140px] xl:w-[156px]" />
+              <col className="w-[18%]" />
+              <col className="w-[124px]" />
+              <col className="w-[70px]" />
+              <col className="w-[120px] xl:w-[132px]" />
               <col className="w-[76px]" />
               <col className="w-[146px]" />
             </colgroup>
@@ -884,6 +1008,8 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
                   </button>
                 </th>
                 <th className="py-3 px-2.5">{t('models.th_source_provider')}</th>
+                <th className="py-3 px-2.5" title={t('models.tip_price_per_1m')}>{t('models.th_price')}</th>
+                <th className="py-3 px-2.5" title={t('models.tip_context_window')}>{t('models.th_context')}</th>
                 <th className="py-3 px-2.5">{t('models.th_capability')}</th>
                 <th className="py-3 px-2.5">{t('models.th_status')}</th>
                 <th className="py-3 px-4 text-right">{t('models.th_actions')}</th>
@@ -906,7 +1032,7 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
                   </td>
                   <td className="py-2.5 px-2 text-[11px] text-label-slate-400 whitespace-nowrap">-</td>
                   <td className="py-2.5 px-2.5 text-[11px] text-label-slate-500 whitespace-nowrap">-</td>
-                  <td className="py-2.5 px-2.5 text-[11px] text-label-slate-500 truncate" colSpan={2} title={t('models.auto_row_desc')}>
+                  <td className="py-2.5 px-2.5 text-[11px] text-label-slate-500 truncate" colSpan={4} title={t('models.auto_row_desc')}>
                     {t('models.auto_row_desc')}
                   </td>
                   <td className="py-2.5 px-2.5 whitespace-nowrap">
@@ -950,7 +1076,7 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
               )}
               {filtered.length === 0 && !showAutoRow ? (
                 <tr>
-                  <td colSpan={7} className="py-12 px-4 text-center text-label-slate-400">
+                  <td colSpan={9} className="py-12 px-4 text-center text-label-slate-400">
                     {loading && modelList.length === 0 ? (
                       <span>{t('common.loading')}</span>
                     ) : providerOptions.length === 0 && modelList.length === 0 ? (
@@ -966,14 +1092,13 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
                             <span>{t('overview.add_upstream')}</span>
                           </button>
                         )}
-                        <FreeProviderQuickBar campaign="models_empty_guide" compact className="text-left" />
                       </div>
                     ) : modelList.length === 0 ? (
                       <span>{t('models.empty_no_models')}</span>
                     ) : (
                       <div className="space-y-2.5">
                         <p>{t('playground.no_matching_models')}</p>
-                        {(search || selectedProvider !== 'all' || selectedStatus !== 'all' || selectedModality !== 'all' || selectedCategory !== 'all') && (
+                        {(search || selectedProvider !== 'all' || selectedStatus !== 'all' || selectedModality !== 'all' || selectedCategory !== 'all' || selectedPriceFilter !== 'all') && (
                           <button
                             type="button"
                             onClick={() => {
@@ -982,6 +1107,7 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
                               setSelectedStatus('all')
                               setSelectedModality('all')
                               setSelectedCategory('all')
+                              setSelectedPriceFilter('all')
                             }}
                             className="px-3.5 py-1.5 rounded-xl bg-panel border border-slate-200 text-label-violet-600 text-xs font-medium hover:bg-violet-50 transition-all cursor-pointer shadow-2xs"
                           >
@@ -993,7 +1119,7 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
                   </td>
                 </tr>
               ) : (
-                filtered.map((m) => {
+                visibleModels.map((m) => {
                   const isRowExpanded = !!expandedRowProviders[m.id]
                   const maxInlineProviders =
                     m.providers.length >= 2 && m.providers[0].name.length + m.providers[1].name.length > 14 ? 1 : 2
@@ -1073,6 +1199,122 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
                             </button>
                           )}
                         </div>
+                      </td>
+
+                      <td className="py-2.5 px-2.5">
+                        {isRowExpanded && (Object.keys(m.priceByProvider || {}).length > 0 || Object.keys(m.freeByProvider || {}).length > 0) ? (
+                          <div className="space-y-0.5 min-w-0">
+                            {m.providers
+                              .filter(
+                                (p) =>
+                                  m.priceByProvider?.[p.id] ||
+                                  Object.prototype.hasOwnProperty.call(m.freeByProvider || {}, p.id)
+                              )
+                              .map((p) => {
+                                const provFree = m.freeByProvider?.[p.id] === true
+                                const knownPrice = formatModelPrice(m.priceByProvider?.[p.id])
+                                // A known price is always shown, even when the
+                                // provider/model is toggled free; Free is only the
+                                // fallback when no price is known.
+                                const provPrice = knownPrice !== '—' ? knownPrice : provFree ? 'Free' : '—'
+                                return (
+                                  <div key={p.id} className="flex items-center gap-1 text-[10px] leading-tight min-w-0">
+                                    <span className="truncate text-label-slate-400 max-w-[52px]" title={p.name}>
+                                      {p.name}
+                                    </span>
+                                    <span
+                                      className={`font-mono whitespace-nowrap ${provPrice === 'Free'
+                                        ? 'text-label-emerald-600 font-semibold'
+                                        : provPrice === '—'
+                                          ? 'text-slate-300'
+                                          : 'text-label-slate-700'
+                                        }`}
+                                    >
+                                      {provPrice}
+                                    </span>
+                                    {provFree && provPrice !== 'Free' && (
+                                      <span className="px-1 py-0 rounded-full bg-emerald-50 text-label-emerald-700 border border-emerald-200/70 text-[9px] font-medium shrink-0">
+                                        {t('providers.modal_model_tier_free')}
+                                      </span>
+                                    )}
+                                  </div>
+                                )
+                              })}
+                          </div>
+                        ) : (() => {
+                          // Shared helper: a known price always wins over the
+                          // free toggle; "Free" is only a fallback and the free
+                          // state stays a separate badge.
+                          const summary = summarizeModelPrice({
+                            cheapest: m.cheapestPrice,
+                            cheapestNonZero: m.cheapestNonZeroPrice,
+                            isFree: m.isFree,
+                            hasExplicitFree: m.hasExplicitFree,
+                          })
+                          return (
+                            <span className="inline-flex items-center gap-1 min-w-0 flex-wrap">
+                              <span
+                                className={`font-mono text-[11px] whitespace-nowrap ${summary.text === 'Free'
+                                  ? 'text-label-emerald-600 font-semibold'
+                                  : summary.text === '—'
+                                    ? 'text-slate-300'
+                                    : 'text-label-slate-700'
+                                  }`}
+                                title={
+                                  summary.text === '—'
+                                    ? t('models.tip_price_unknown')
+                                    : Object.keys(m.priceByProvider || {}).length > 1
+                                      ? t('models.tip_price_multi_provider', {
+                                        providers: Object.keys(m.priceByProvider || {}).length,
+                                      })
+                                      : undefined
+                                }
+                              >
+                                {summary.text}
+                              </span>
+                              {summary.fromText && (
+                                <span className="text-[9.5px] text-label-slate-400 whitespace-nowrap">
+                                  {t('models.price_from', { price: summary.fromText })}
+                                </span>
+                              )}
+                              {summary.showFreeBadge && (
+                                <span className="px-1 py-0 rounded-full bg-emerald-50 text-label-emerald-700 border border-emerald-200/70 text-[9px] font-medium shrink-0">
+                                  {t('providers.modal_model_tier_free')}
+                                </span>
+                              )}
+                            </span>
+                          )
+                        })()}
+                      </td>
+
+                      <td className="py-2.5 px-2.5 whitespace-nowrap">
+                        {isRowExpanded && Object.keys(m.contextByProvider || {}).length > 0 ? (
+                          <div className="space-y-0.5 min-w-0">
+                            {m.providers
+                              .filter((p) => (m.contextByProvider?.[p.id] ?? 0) > 0)
+                              .map((p) => (
+                                <div key={p.id} className="flex items-center gap-1 text-[10px] leading-tight min-w-0">
+                                  <span className="truncate text-label-slate-400 max-w-[52px]" title={p.name}>
+                                    {p.name}
+                                  </span>
+                                  <span className="font-mono text-label-slate-700 whitespace-nowrap">
+                                    {formatContextWindow(m.contextByProvider?.[p.id])}
+                                  </span>
+                                </div>
+                              ))}
+                          </div>
+                        ) : (
+                          <span
+                            className={`font-mono text-[11px] whitespace-nowrap ${m.maxContext ? 'text-label-slate-700' : 'text-slate-300'}`}
+                            title={
+                              m.maxContext
+                                ? t('models.tip_context_tokens', { tokens: m.maxContext.toLocaleString() })
+                                : t('models.tip_context_window')
+                            }
+                          >
+                            {formatContextWindow(m.maxContext)}
+                          </span>
+                        )}
                       </td>
 
                       <td className="py-2.5 px-2.5">
@@ -1221,6 +1463,24 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
                     </tr>
                   )
                 })
+              )}
+              {filtered.length > visibleRows && (
+                <tr>
+                  <td colSpan={9} className="py-3 px-4 text-center">
+                    <div className="flex flex-wrap items-center justify-center gap-3 text-xs text-label-slate-500">
+                      <span>
+                        {t('providers.table_models_showing', { shown: visibleModels.length, total: filtered.length })}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setVisibleRows((n) => n + MODEL_ROWS_PAGE)}
+                        className="px-3 py-1 rounded-lg border border-slate-200 bg-panel text-label-violet-600 text-xs font-medium hover:bg-violet-50 transition-all cursor-pointer shadow-2xs"
+                      >
+                        {t('routes.btn_show_more', { count: Math.min(MODEL_ROWS_PAGE, filtered.length - visibleRows) })}
+                      </button>
+                    </div>
+                  </td>
+                </tr>
               )}
             </tbody>
           </table>

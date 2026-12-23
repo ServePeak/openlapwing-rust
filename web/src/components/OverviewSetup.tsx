@@ -2,23 +2,15 @@ import { useState } from 'react'
 import {
   Check,
   ChevronRight,
-  Cloud,
-  ExternalLink,
   Import as ImportIcon,
-  KeyRound,
   Loader2,
   Plus,
-  Sparkles,
   Wifi,
 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { api, type AgentInfo, type GatewayConfig, type StatsData } from '../api'
-import { buildFreeLLMFreeKeysUrl } from '../utils/freellm'
-import { FreeProviderQuickBar } from './FreeProviderQuickBar'
 import { getModelCategoryInfo } from '../components/ProviderModelSelector'
 import { formatProviderLabel } from '../utils/providerDisplay'
-
-const SETUP_FREE_KEYS_URL = buildFreeLLMFreeKeysUrl('setup_guide')
 
 interface Props {
   config: GatewayConfig
@@ -26,7 +18,6 @@ interface Props {
   activity: NonNullable<StatsData['setup_activity']>
   paused: boolean
   onNavigate: (tab: string, extra?: Record<string, string>) => void
-  onOpenCloudImport?: (mode: 'vault' | 'catalog') => void
   onResume: () => void
   onSkip: () => void
   onVerified?: () => Promise<void> | void
@@ -39,7 +30,6 @@ export function OverviewSetup({
   activity,
   paused,
   onNavigate,
-  onOpenCloudImport,
   onResume,
   onSkip,
   onVerified,
@@ -65,8 +55,6 @@ export function OverviewSetup({
       base.startsWith('http://[::1]')
     return isLocal || Boolean((p.api_key || '').trim())
   }
-  const isKeylessCurated = (p: (typeof providers)[number]) =>
-    p.source === 'freellm_curated' && !hasCredentials(p)
   const testable = active.filter(hasCredentials)
   const verifiedProvider = testable.find((p) =>
     p.models?.some(
@@ -97,12 +85,10 @@ export function OverviewSetup({
   // 2. Send a quick test message in Playground
   // 3. Connect your Coding Agent
   const steps = ['channel', 'request', 'agent']
-  const keylessCurated = providers.find(isKeylessCurated)
   const disabledTestable = providers.find(
     (p) => !active.some((a) => a.name === p.name) && hasCredentials(p)
   )
   const doneRequest = activity.playground_succeeded || activity.client_succeeded
-  const needsKey = !verified && !activity.playground_succeeded && !!keylessCurated && testable.length === 0
   const needsQuickVerify = !verified && !activity.playground_succeeded && Boolean(provider)
 
   let current = 0
@@ -112,9 +98,7 @@ export function OverviewSetup({
 
   let action = steps[current]
   if (current === 0) {
-    if (needsQuickVerify) action = 'models'
-    else if (needsKey) action = 'key'
-    else action = 'channel'
+    action = needsQuickVerify ? 'models' : 'channel'
   }
   if (paused) action = 'resume'
 
@@ -165,10 +149,6 @@ export function OverviewSetup({
         void handleQuickVerify()
         return
       }
-      if (needsKey && keylessCurated) {
-        onNavigate('providers', { selectedId: keylessCurated.name, action: 'edit' })
-        return
-      }
       onNavigate('providers', { action: 'add' })
       return
     }
@@ -186,7 +166,7 @@ export function OverviewSetup({
     onNavigate('agents')
   }
 
-  const showThreePaths = !paused && current === 0 && !needsQuickVerify && !needsKey
+  const showThreePaths = !paused && current === 0 && !needsQuickVerify
 
   return (
     <section
@@ -244,7 +224,7 @@ export function OverviewSetup({
 
       {showThreePaths ? (
         <div className="space-y-4">
-          <div className={`grid grid-cols-1 gap-3 ${onOpenCloudImport ? 'md:grid-cols-2' : 'md:grid-cols-1'}`}>
+          <div className="grid grid-cols-1 gap-3">
             {/* Path 1: Own API Key */}
             <button
               type="button"
@@ -270,35 +250,8 @@ export function OverviewSetup({
               </div>
             </button>
 
-            {/* Path 2: Cloud Import */}
-            {onOpenCloudImport && (
-              <button
-                type="button"
-                onClick={() => onOpenCloudImport('catalog')}
-                className="group text-left rounded-2xl border border-slate-200/90 bg-panel hover:bg-slate-50/90 hover:border-violet-200 p-4 transition-all cursor-pointer flex flex-col justify-between gap-3 shadow-2xs"
-              >
-                <div className="space-y-2">
-                  <div className="w-8 h-8 rounded-xl bg-sky-50 border border-sky-200/80 text-label-sky-600 flex items-center justify-center">
-                    <Cloud className="w-4 h-4" />
-                  </div>
-                  <div>
-                    <div className="text-sm font-semibold text-label-slate-900">
-                      {t('setup.path_cloud_title')}
-                    </div>
-                    <p className="text-xs text-label-slate-500 leading-relaxed mt-1">
-                      {t('setup.path_cloud_desc')}
-                    </p>
-                  </div>
-                </div>
-                <div className="inline-flex items-center gap-1 text-xs font-semibold text-label-slate-700 group-hover:text-label-violet-700 transition-colors">
-                  <span>{t('providers.empty_cloud_import')}</span>
-                  <ChevronRight className="w-3.5 h-3.5" />
-                </div>
-              </button>
-            )}
           </div>
 
-          <FreeProviderQuickBar campaign="setup_guide" />
 
           <div className="flex flex-wrap items-center justify-between gap-3 pt-0.5 text-xs text-label-slate-500">
             <div className="flex flex-wrap items-center gap-4">
@@ -328,10 +281,7 @@ export function OverviewSetup({
           <p className="mb-4 text-sm leading-6 text-label-slate-700">
             {t(`setup.hint_${action}${action === 'agent' && agent ? '_detected' : ''}`, {
               agent,
-              provider:
-                action === 'key'
-                  ? keylessCurated?.label || keylessCurated?.name
-                  : provider?.label || provider?.name,
+              provider: provider?.label || provider?.name,
             })}
           </p>
           <div className="flex flex-wrap items-center gap-2.5">
@@ -345,8 +295,6 @@ export function OverviewSetup({
                 <Loader2 className="w-4 h-4 animate-spin" />
               ) : needsQuickVerify && !paused ? (
                 <Wifi className="w-4 h-4" />
-              ) : needsKey && !paused ? (
-                <KeyRound className="w-4 h-4" />
               ) : null}
               <span>
                 {verifying
@@ -368,29 +316,6 @@ export function OverviewSetup({
               </button>
             )}
 
-            {needsKey && !paused && onOpenCloudImport && (
-              <button
-                type="button"
-                onClick={() => onOpenCloudImport('vault')}
-                className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-violet-200/90 bg-panel hover:bg-violet-50/70 px-3.5 py-2 text-xs font-semibold text-label-violet-700 transition-colors"
-              >
-                <Cloud className="w-3.5 h-3.5" />
-                <span>{t('setup.action_sync_vault')}</span>
-              </button>
-            )}
-
-            {needsKey && !paused && (
-              <button
-                type="button"
-                onClick={() => void api.openExternal(SETUP_FREE_KEYS_URL)}
-                className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-slate-200/90 bg-panel hover:bg-violet-50/60 px-3.5 py-2 text-xs font-medium text-label-slate-700 hover:text-label-violet-700 transition-colors"
-              >
-                <Sparkles className="w-3.5 h-3.5 text-label-violet-500" />
-                <span>{t('providers.btn_find_free_keys')}</span>
-                <ExternalLink className="w-3 h-3 opacity-60" />
-              </button>
-            )}
-
             {current === 1 && !paused && (
               <button
                 type="button"
@@ -402,11 +327,6 @@ export function OverviewSetup({
               </button>
             )}
           </div>
-          {needsKey && !paused && (
-            <div className="mt-4 pt-3.5 border-t border-violet-200/60">
-              <FreeProviderQuickBar campaign="setup_guide" />
-            </div>
-          )}
         </div>
       )}
     </section>

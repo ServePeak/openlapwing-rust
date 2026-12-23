@@ -2,7 +2,6 @@ import { ModalSurface } from '../components/ModalSurface'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   api,
-  ClientUsageStat,
   LogItem,
   LogsAnalyticsResponse,
   ModelUsageStat,
@@ -11,7 +10,6 @@ import {
 import {
   Search,
   Check,
-  RefreshCw,
   X,
   ChevronLeft,
   ChevronRight,
@@ -37,11 +35,9 @@ interface LogsPageProps {
 }
 
 type MetricKey = 'requests' | 'tokens' | 'cache_hit_rate' | 'success_rate'
-type ActiveTab = 'logs' | 'clients' | 'providers' | 'models'
+type ActiveTab = 'logs' | 'providers' | 'models'
 type SortField = 'name' | 'requests' | 'total_tokens' | 'cache_hit_rate' | 'success_rate' | 'avg_tps' | 'avg_ttft_ms'
 type SortDir = 'asc' | 'desc'
-
-const AGENT_CLIENTS = ['Claude Code', 'Codex', 'Antigravity', 'OpenCode', 'OpenClaw', 'Hermes Agent', 'Pi'] as const
 
 const formatTimeOnly = (raw?: string) => {
   if (!raw) return '-'
@@ -99,8 +95,7 @@ const formatDurationShort = (ms?: number | null): string => {
   return `${Math.round(ms)} ms`
 }
 
-const formatDurationSpace = (ms?: number | null, isSessionLog = false): string => {
-  if (isSessionLog) return '—'
+const formatDurationSpace = (ms?: number | null): string => {
   if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return '—'
   if (ms < 1) return '<1 ms'
   if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`
@@ -149,7 +144,6 @@ export const LogsPage: React.FC<LogsPageProps> = ({ initialProvider }) => {
   const dateLocale = getDateLocale(i18n.language)
 
   const [timeRange, setTimeRange] = useState<string>('today')
-  const [selectedClient, setSelectedClient] = useState<string>('all')
   const [selectedProvider, setSelectedProvider] = useState<string>(initialProvider || 'all')
   const [selectedModel, setSelectedModel] = useState<string>('all')
   const [selectedStatusCode, setSelectedStatusCode] = useState<string>('all')
@@ -170,10 +164,6 @@ export const LogsPage: React.FC<LogsPageProps> = ({ initialProvider }) => {
   const [chartCollapsed, setChartCollapsed] = useState(false)
   const [activeTab, setActiveTab] = useState<ActiveTab>('logs')
   const [hoveredBarIdx, setHoveredBarIdx] = useState<number | null>(null)
-  const [clientSort, setClientSort] = useState<{ field: SortField; dir: SortDir }>({
-    field: 'requests',
-    dir: 'desc',
-  })
   const [providerSort, setProviderSort] = useState<{ field: SortField; dir: SortDir }>({
     field: 'requests',
     dir: 'desc',
@@ -185,41 +175,30 @@ export const LogsPage: React.FC<LogsPageProps> = ({ initialProvider }) => {
 
   const [loading, setLoading] = useState(false)
   const [providerLabels, setProviderLabels] = useState<Record<string, string>>({})
-  const [syncing, setSyncing] = useState(false)
-  const [lastSyncAt, setLastSyncAt] = useState<number>(0)
-  const [nowSec, setNowSec] = useState<number>(() => Math.floor(Date.now() / 1000))
-  const [syncBanner, setSyncBanner] = useState<{ text: string; isError?: boolean } | null>(null)
+  const [banner, setBanner] = useState<{ text: string; isError?: boolean } | null>(null)
   const [clearModalOpen, setClearModalOpen] = useState(false)
   const [clearing, setClearing] = useState(false)
   const [copiedDetail, setCopiedDetail] = useState(false)
 
   const reqSeqRef = useRef(0)
-  const initialSyncDoneRef = useRef(false)
-  const syncBannerTimerRef = useRef<number | null>(null)
-
-  useEffect(() => {
-    const timer = window.setInterval(() => {
-      setNowSec(Math.floor(Date.now() / 1000))
-    }, 30_000)
-    return () => window.clearInterval(timer)
-  }, [])
+  const bannerTimerRef = useRef<number | null>(null)
 
   useEffect(() => {
     return () => {
-      if (syncBannerTimerRef.current !== null) {
-        window.clearTimeout(syncBannerTimerRef.current)
+      if (bannerTimerRef.current !== null) {
+        window.clearTimeout(bannerTimerRef.current)
       }
     }
   }, [])
 
-  const showSyncFeedback = useCallback((text: string, isError = false) => {
-    if (syncBannerTimerRef.current !== null) {
-      window.clearTimeout(syncBannerTimerRef.current)
+  const showBanner = useCallback((text: string, isError = false) => {
+    if (bannerTimerRef.current !== null) {
+      window.clearTimeout(bannerTimerRef.current)
     }
-    setSyncBanner({ text, isError })
-    syncBannerTimerRef.current = window.setTimeout(() => {
-      setSyncBanner(null)
-      syncBannerTimerRef.current = null
+    setBanner({ text, isError })
+    bannerTimerRef.current = window.setTimeout(() => {
+      setBanner(null)
+      bannerTimerRef.current = null
     }, 3500)
   }, [])
 
@@ -247,7 +226,6 @@ export const LogsPage: React.FC<LogsPageProps> = ({ initialProvider }) => {
         params.page_size = pageSize
       }
       if (timeRange) params.time_range = timeRange
-      if (selectedClient && selectedClient !== 'all') params.client = selectedClient
       if (selectedProvider && selectedProvider !== 'all') params.provider = selectedProvider
       if (selectedModel && selectedModel !== 'all') params.model = selectedModel
       if (selectedStatusCode === '2xx') {
@@ -261,7 +239,7 @@ export const LogsPage: React.FC<LogsPageProps> = ({ initialProvider }) => {
       if (debouncedSearch.trim()) params.keyword = debouncedSearch.trim()
       return params
     },
-    [page, pageSize, timeRange, selectedClient, selectedProvider, selectedModel, selectedStatusCode, selectedModality, debouncedSearch]
+    [page, pageSize, timeRange, selectedProvider, selectedModel, selectedStatusCode, selectedModality, debouncedSearch]
   )
 
   const filterParamsRef = useRef(buildFilterParams)
@@ -280,11 +258,6 @@ export const LogsPage: React.FC<LogsPageProps> = ({ initialProvider }) => {
       setLogsUnavailable(!logsRes)
       setAnalyticsUnavailable(!analyticsRes)
       setAnalytics(analyticsRes)
-      if (analyticsRes) {
-        if (analyticsRes.last_sync_at && analyticsRes.last_sync_at > 0) {
-          setLastSyncAt(analyticsRes.last_sync_at)
-        }
-      }
 
       setTotal(logsRes?.total ?? 0)
       if (logsRes?.page_size && logsRes.page_size > 0) {
@@ -320,71 +293,19 @@ export const LogsPage: React.FC<LogsPageProps> = ({ initialProvider }) => {
     return () => { reqSeqRef.current++ }
   }, [loadData, buildFilterParams])
 
-  // Silent background sync on mount + periodic auto-refresh (15s & on window focus)
+  // Periodic auto-refresh (15s) and on window focus
   useEffect(() => {
-    const silentSyncAndRefresh = async () => {
+    const refresh = () => {
       if (document.visibilityState !== 'visible') return
-      try {
-        const res = await api.syncLogs()
-        if (res?.last_sync_at && res.last_sync_at > 0) {
-          setLastSyncAt(res.last_sync_at)
-        }
-      } catch {
-        // ignore background sync failures
-      }
-      await loadData()
+      void loadData()
     }
-
-    if (!initialSyncDoneRef.current) {
-      initialSyncDoneRef.current = true
-      api
-        .syncLogs()
-        .then((res) => {
-          if (res?.last_sync_at && res.last_sync_at > 0) {
-            setLastSyncAt(res.last_sync_at)
-          }
-          if ((res?.imported ?? 0) > 0) {
-            loadData()
-          }
-        })
-        .catch(() => {})
-    }
-
-    const timer = window.setInterval(() => {
-      void silentSyncAndRefresh()
-    }, 15000)
-    const onFocus = () => {
-      void silentSyncAndRefresh()
-    }
-    window.addEventListener('focus', onFocus)
+    const timer = window.setInterval(refresh, 15000)
+    window.addEventListener('focus', refresh)
     return () => {
       window.clearInterval(timer)
-      window.removeEventListener('focus', onFocus)
+      window.removeEventListener('focus', refresh)
     }
   }, [loadData])
-
-  const handleManualSync = async () => {
-    if (syncing) return
-    setSyncing(true)
-    try {
-      const res = await api.syncLogs()
-      if (res?.last_sync_at && res.last_sync_at > 0) {
-        setLastSyncAt(res.last_sync_at)
-      } else {
-        setLastSyncAt(Math.floor(Date.now() / 1000))
-      }
-      await loadData()
-      if ((res?.imported ?? 0) > 0) {
-        showSyncFeedback(t('logs.sync_imported', { count: res.imported }))
-      } else {
-        showSyncFeedback(t('logs.sync_up_to_date'))
-      }
-    } catch (err: any) {
-      showSyncFeedback(err?.message || t('logs.sync_failed'), true)
-    } finally {
-      setSyncing(false)
-    }
-  }
 
   const handleConfirmClearLogs = async () => {
     setClearing(true)
@@ -394,22 +315,13 @@ export const LogsPage: React.FC<LogsPageProps> = ({ initialProvider }) => {
       setSelectedLog(null)
       setPage(1)
       await loadData()
-      showSyncFeedback(t('settings.clear_logs_success'))
+      showBanner(t('settings.clear_logs_success'))
     } catch (err: any) {
-      showSyncFeedback(err?.message || t('settings.clear_logs_failed'), true)
+      showBanner(err?.message || t('settings.clear_logs_failed'), true)
     } finally {
       setClearing(false)
     }
   }
-
-  const syncTimeLabel = useMemo(() => {
-    if (syncing) return t('logs.syncing')
-    if (!lastSyncAt) return t('logs.btn_sync')
-    const diff = Math.max(0, nowSec - lastSyncAt)
-    if (diff < 60) return t('logs.synced_just_now')
-    if (diff < 3600) return t('logs.synced_minutes_ago', { n: Math.floor(diff / 60) })
-    return t('logs.synced_hours_ago', { n: Math.floor(diff / 3600) })
-  }, [syncing, lastSyncAt, nowSec, t])
 
   useEffect(() => {
     let active = true
@@ -429,25 +341,28 @@ export const LogsPage: React.FC<LogsPageProps> = ({ initialProvider }) => {
     [providerLabels]
   )
 
-  const providerSelectOptions = useMemo(() => {
+  const providerChipList = useMemo(() => {
     const set = new Set<string>(analytics?.filters?.providers || [])
     if (selectedProvider && selectedProvider !== 'all') set.add(selectedProvider)
+    return Array.from(set)
+      .filter(Boolean)
+      .sort((a, b) => formatProv(a).localeCompare(formatProv(b)))
+  }, [analytics, selectedProvider, formatProv])
+
+  const providerSelectOptions = useMemo(() => {
     return [
       { value: 'all', label: t('logs.all_providers') },
-      ...Array.from(set)
-        .filter(Boolean)
-        .sort((a, b) => formatProv(a).localeCompare(formatProv(b)))
-        .map((p) => {
-          const display = formatProv(p)
-          return {
-            value: p,
-            label: display,
-            searchKeywords: display !== p ? p : undefined,
-            icon: getProviderIcon(p, 'w-3.5 h-3.5 shrink-0'),
-          }
-        }),
+      ...providerChipList.map((p) => {
+        const display = formatProv(p)
+        return {
+          value: p,
+          label: display,
+          searchKeywords: display !== p ? p : undefined,
+          icon: getProviderIcon(p, 'w-3.5 h-3.5 shrink-0'),
+        }
+      }),
     ]
-  }, [analytics, selectedProvider, formatProv, t])
+  }, [providerChipList, formatProv, t])
 
   const modelSelectOptions = useMemo(() => {
     const set = new Set<string>(analytics?.filters?.models || [])
@@ -556,7 +471,7 @@ export const LogsPage: React.FC<LogsPageProps> = ({ initialProvider }) => {
     }
   }, [activeMetric, t])
 
-  const sortStatsList = <T extends ClientUsageStat | ProviderUsageStat | ModelUsageStat>(
+  const sortStatsList = <T extends ProviderUsageStat | ModelUsageStat>(
     list: T[],
     sort: { field: SortField; dir: SortDir },
     nameGetter: (item: T) => string
@@ -577,11 +492,6 @@ export const LogsPage: React.FC<LogsPageProps> = ({ initialProvider }) => {
     })
     return copy
   }
-
-  const sortedClients = useMemo(
-    () => sortStatsList(analytics?.clients || [], clientSort, (c) => c.client),
-    [analytics?.clients, clientSort]
-  )
 
   const sortedProviders = useMemo(
     () => sortStatsList(analytics?.providers || [], providerSort, (p) => p.provider),
@@ -616,7 +526,6 @@ export const LogsPage: React.FC<LogsPageProps> = ({ initialProvider }) => {
   }
 
   const hasActiveFilters =
-    selectedClient !== 'all' ||
     selectedProvider !== 'all' ||
     selectedModel !== 'all' ||
     selectedStatusCode !== 'all' ||
@@ -624,7 +533,6 @@ export const LogsPage: React.FC<LogsPageProps> = ({ initialProvider }) => {
     debouncedSearch.trim() !== ''
 
   const resetFilters = () => {
-    setSelectedClient('all')
     setSelectedProvider('all')
     setSelectedModel('all')
     setSelectedStatusCode('all')
@@ -648,49 +556,23 @@ export const LogsPage: React.FC<LogsPageProps> = ({ initialProvider }) => {
               <h2 className="text-2xl font-bold text-label-slate-900 tracking-tight">
                 {t('logs.analytics_title')}
               </h2>
-              <div className="relative group inline-flex items-center">
-                <button
-                  type="button"
-                  aria-label={t('logs.dual_source_tooltip_title')}
-                  className="p-1 rounded-full text-label-slate-400 hover:text-label-slate-600 hover:bg-slate-100 transition-colors cursor-help"
-                >
-                  <HelpCircle className="w-4 h-4" />
-                </button>
-                <div className="pointer-events-none opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity duration-150 absolute left-0 top-full mt-1.5 z-40 w-80 p-3 rounded-xl bg-slate-900 text-white text-[11px] leading-relaxed shadow-xl">
-                  <div className="font-semibold text-zinc-100 mb-1">
-                    {t('logs.dual_source_tooltip_title')}
-                  </div>
-                  <p className="text-zinc-400">{t('logs.dual_source_tooltip_desc')}</p>
-                </div>
-              </div>
             </div>
             <p className="text-xs text-label-slate-500 mt-0.5">{t('logs.analytics_subtitle')}</p>
           </div>
         </div>
 
         <div className="flex items-center gap-2 flex-wrap justify-end">
-          {syncBanner && (
+          {banner && (
             <span
               className={`px-2.5 py-1 rounded-xl text-[11px] font-medium border animate-in fade-in duration-150 ${
-                syncBanner.isError
+                banner.isError
                   ? 'bg-rose-50 text-label-rose-700 border-rose-200'
                   : 'bg-emerald-50 text-label-emerald-700 border-emerald-200'
               }`}
             >
-              {syncBanner.text}
+              {banner.text}
             </span>
           )}
-
-          <button
-            type="button"
-            onClick={handleManualSync}
-            disabled={syncing || loading}
-            title={t('logs.sync_tooltip')}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 bg-panel hover:bg-slate-50 active:bg-slate-100 text-xs font-medium text-label-slate-700 shadow-2xs transition-all cursor-pointer disabled:opacity-60"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 text-label-cyan-600 ${syncing || loading ? 'animate-spin' : ''}`} />
-            <span>{syncTimeLabel}</span>
-          </button>
         </div>
       </div>
 
@@ -713,55 +595,42 @@ export const LogsPage: React.FC<LogsPageProps> = ({ initialProvider }) => {
             <button
               type="button"
               onClick={() => {
-                setSelectedClient('all')
+                setSelectedProvider('all')
                 setPage(1)
               }}
+              aria-pressed={selectedProvider === 'all'}
               className={`px-2.5 py-1 rounded-lg text-xs font-medium whitespace-nowrap transition-all cursor-pointer ${
-                selectedClient === 'all'
+                selectedProvider === 'all'
                   ? 'bg-panel text-label-slate-900 shadow-2xs font-semibold'
                   : 'text-label-slate-500 hover:text-label-slate-700'
               }`}
             >
               {t('logs.filter_all_short')}
             </button>
-            {AGENT_CLIENTS.map((cli) => {
-              const isSel = selectedClient.toLowerCase() === cli.toLowerCase()
+            {providerChipList.map((prov) => {
+              const isSel = selectedProvider === prov
               return (
                 <button
-                  key={cli}
+                  key={prov}
                   type="button"
                   onClick={() => {
-                    setSelectedClient(isSel ? 'all' : cli)
+                    setSelectedProvider(isSel ? 'all' : prov)
                     setPage(1)
                   }}
-                  title={cli}
-                  aria-label={cli}
+                  title={formatProv(prov)}
+                  aria-label={formatProv(prov)}
                   aria-pressed={isSel}
-                  className={`inline-flex items-center justify-center px-2 py-1 rounded-lg text-xs font-medium whitespace-nowrap transition-all cursor-pointer ${
+                  className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-medium whitespace-nowrap transition-all cursor-pointer ${
                     isSel
                       ? 'bg-panel text-label-slate-900 shadow-2xs ring-2 ring-violet-500/25'
                       : 'text-label-slate-600 hover:bg-panel/70'
                   }`}
                 >
-                  {getClientIcon(cli, 'w-4 h-4 shrink-0')}
+                  {getProviderIcon(prov, 'w-4 h-4 shrink-0')}
+                  <span className="max-w-[120px] truncate hidden sm:inline">{formatProv(prov)}</span>
                 </button>
               )
             })}
-            <button
-              type="button"
-              onClick={() => {
-                setSelectedClient(selectedClient === 'other' ? 'all' : 'other')
-                setPage(1)
-              }}
-              aria-pressed={selectedClient === 'other'}
-              className={`px-2.5 py-1 rounded-lg text-xs font-medium whitespace-nowrap transition-all cursor-pointer ${
-                selectedClient === 'other'
-                  ? 'bg-panel text-label-slate-900 shadow-2xs ring-2 ring-violet-500/25 font-semibold'
-                  : 'text-label-slate-500 hover:text-label-slate-700'
-              }`}
-            >
-              {t('logs.filter_other_short')}
-            </button>
           </div>
         </div>
 
@@ -1177,21 +1046,6 @@ export const LogsPage: React.FC<LogsPageProps> = ({ initialProvider }) => {
 
               <button
                 type="button"
-                onClick={() => setActiveTab('clients')}
-                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-medium transition-all cursor-pointer ${
-                  activeTab === 'clients'
-                    ? 'bg-panel text-label-slate-900 shadow-2xs font-semibold'
-                    : 'text-label-slate-500 hover:text-label-slate-700'
-                }`}
-              >
-                <span>{t('logs.tab_clients')}</span>
-                <span className="px-1.5 py-0.2 rounded-md bg-slate-100 text-label-slate-600 font-mono text-[10px]">
-                  {analytics?.clients?.length ?? 0}
-                </span>
-              </button>
-
-              <button
-                type="button"
                 onClick={() => setActiveTab('providers')}
                 className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-medium transition-all cursor-pointer ${
                   activeTab === 'providers'
@@ -1330,7 +1184,6 @@ export const LogsPage: React.FC<LogsPageProps> = ({ initialProvider }) => {
                         const uncachedInput = getUncachedInputTokens(log)
                         const outputTokens = getCompletionTokens(log)
                         const cachedTokens = log.cached_tokens ?? 0
-                        const isSessionLog = log.source === 'session_log'
                         const isSuccess = log.success !== false
                         const statusCode = log.status_code || (isSuccess ? 200 : 500)
 
@@ -1373,7 +1226,7 @@ export const LogsPage: React.FC<LogsPageProps> = ({ initialProvider }) => {
                               <div className="inline-flex items-center gap-1.5">
                                 {providerLabel ? (
                                   <>
-                                    {!isSessionLog && getProviderIcon(providerLabel, 'w-3.5 h-3.5 shrink-0')}
+                                    {getProviderIcon(providerLabel, 'w-3.5 h-3.5 shrink-0')}
                                     <span
                                       className="font-medium text-label-slate-700 max-w-[180px] truncate"
                                       title={formatProv(providerLabel)}
@@ -1381,17 +1234,8 @@ export const LogsPage: React.FC<LogsPageProps> = ({ initialProvider }) => {
                                       {formatProv(providerLabel)}
                                     </span>
                                   </>
-                                ) : isSessionLog ? (
-                                  <span className="px-1.5 py-0.2 rounded bg-slate-100 text-label-slate-600 border border-slate-200 text-[10px] font-medium">
-                                    {t('logs.badge_direct')}
-                                  </span>
                                 ) : (
                                   <span className="text-label-slate-400 font-mono">-</span>
-                                )}
-                                {isSessionLog && (
-                                  <span className="px-1.5 py-0.2 rounded bg-cyan-50 text-label-cyan-700 border border-cyan-200/70 text-[10px] font-medium">
-                                    {t('logs.badge_session_log')}
-                                  </span>
                                 )}
                               </div>
                             </td>
@@ -1442,7 +1286,7 @@ export const LogsPage: React.FC<LogsPageProps> = ({ initialProvider }) => {
                             </td>
 
                             <td className="py-3 px-4 text-right whitespace-nowrap">
-                              {isSessionLog ? <span className="text-label-slate-500">{t('logs.badge_session_log')}</span> : isSuccess ? (
+                              {isSuccess ? (
                                 <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-emerald-50 text-label-emerald-700 font-mono text-[10px] font-medium">
                                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
                                   {statusCode}
@@ -1500,123 +1344,6 @@ export const LogsPage: React.FC<LogsPageProps> = ({ initialProvider }) => {
                 </div>
               </div>
             </>
-          )}
-
-          {activeTab === 'clients' && (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead>
-                  <tr className="border-b border-slate-100 bg-slate-50/50 text-[11px] text-label-slate-500 font-medium select-none">
-                    <th
-                      onClick={() => toggleSort(setClientSort, 'name')}
-                      className="py-3 px-4 cursor-pointer hover:text-label-slate-800 whitespace-nowrap"
-                    >
-                      {t('logs.col_client')}
-                      {renderSortIcon(clientSort, 'name')}
-                    </th>
-                    <th
-                      onClick={() => toggleSort(setClientSort, 'requests')}
-                      className="py-3 px-3 text-right cursor-pointer hover:text-label-slate-800 whitespace-nowrap"
-                    >
-                      {t('logs.kpi_requests')}
-                      {renderSortIcon(clientSort, 'requests')}
-                    </th>
-                    <th
-                      onClick={() => toggleSort(setClientSort, 'total_tokens')}
-                      className="py-3 px-3 text-right cursor-pointer hover:text-label-slate-800 whitespace-nowrap"
-                    >
-                      Tokens
-                      {renderSortIcon(clientSort, 'total_tokens')}
-                    </th>
-                    <th
-                      onClick={() => toggleSort(setClientSort, 'cache_hit_rate')}
-                      className="py-3 px-3 text-right cursor-pointer hover:text-label-slate-800 whitespace-nowrap"
-                    >
-                      {t('logs.kpi_cache_hit_rate')}
-                      {renderSortIcon(clientSort, 'cache_hit_rate')}
-                    </th>
-                    <th
-                      onClick={() => toggleSort(setClientSort, 'success_rate')}
-                      className="py-3 px-3 text-right cursor-pointer hover:text-label-slate-800 whitespace-nowrap"
-                    >
-                      {t('logs.kpi_success_rate')}
-                      {renderSortIcon(clientSort, 'success_rate')}
-                    </th>
-                    <th
-                      onClick={() => toggleSort(setClientSort, 'avg_tps')}
-                      className="py-3 px-3 text-right cursor-pointer hover:text-label-slate-800 whitespace-nowrap"
-                    >
-                      {t('logs.col_speed')}
-                      {renderSortIcon(clientSort, 'avg_tps')}
-                    </th>
-                    <th
-                      onClick={() => toggleSort(setClientSort, 'avg_ttft_ms')}
-                      className="py-3 px-4 text-right cursor-pointer hover:text-label-slate-800 whitespace-nowrap"
-                    >
-                      {t('logs.col_ttft')}
-                      {renderSortIcon(clientSort, 'avg_ttft_ms')}
-                    </th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 text-[11px]">
-                  {sortedClients.length === 0 ? (
-                    <tr>
-                      <td colSpan={7} className="py-12 text-center text-label-slate-400 text-xs">
-                        {loading ? t('common.loading') : t(analyticsUnavailable ? 'logs.analytics_unavailable' : 'logs.no_logs')}
-                      </td>
-                    </tr>
-                  ) : (
-                    sortedClients.map((row) => (
-                      <tr
-                        key={row.client}
-                        onClick={() => {
-                          setSelectedClient(row.client)
-                          setPage(1)
-                          setActiveTab('logs')
-                        }}
-                        title={t('logs.tip_click_filter_client', { name: row.client })}
-                        className="hover:bg-slate-50/80 cursor-pointer transition-colors"
-                      >
-                        <td className="py-3 px-4 font-medium text-label-slate-900 whitespace-nowrap">
-                          <span className="inline-flex items-center gap-2">
-                            {getClientIcon(row.client, 'w-4 h-4 shrink-0')}
-                            <span>{row.client || '-'}</span>
-                          </span>
-                        </td>
-                        <td className="py-3 px-3 text-right font-mono font-semibold text-label-slate-800 tabular-nums">
-                          {row.requests.toLocaleString()}
-                        </td>
-                        <td className="py-3 px-3 text-right font-mono text-label-slate-700 tabular-nums">
-                          {formatCompactCount(row.total_tokens)}
-                        </td>
-                        <td className="py-3 px-3 text-right font-mono text-label-slate-600 tabular-nums">
-                          {row.cache_hit_rate.toFixed(1)}%
-                        </td>
-                        <td className="py-3 px-3 text-right font-mono tabular-nums">
-                          <span
-                            className={`px-1.5 py-0.5 rounded-md ${
-                              row.success_rate >= 95
-                                ? 'bg-emerald-50 text-label-emerald-700'
-                                : row.success_rate >= 80
-                                ? 'bg-amber-50 text-label-amber-700'
-                                : 'bg-rose-50 text-label-rose-700'
-                            }`}
-                          >
-                            {row.success_rate.toFixed(1)}%
-                          </span>
-                        </td>
-                        <td className="py-3 px-3 text-right font-mono text-label-slate-600 tabular-nums">
-                          {formatSpeed(row.avg_tps)}
-                        </td>
-                        <td className="py-3 px-4 text-right font-mono text-label-slate-600 tabular-nums">
-                          {formatDurationShort(row.avg_ttft_ms)}
-                        </td>
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            </div>
           )}
 
           {activeTab === 'providers' && (
@@ -1884,20 +1611,6 @@ export const LogsPage: React.FC<LogsPageProps> = ({ initialProvider }) => {
                   </span>
                 </div>
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-label-slate-400 font-medium">{t('logs.detail_source')}</span>
-                  <span
-                    className={`px-2 py-0.5 rounded-md text-[10px] font-semibold ${
-                      currentSelected.source === 'session_log'
-                        ? 'bg-cyan-50 text-label-cyan-700 border border-cyan-200/70'
-                        : 'bg-slate-100 text-label-slate-700'
-                    }`}
-                  >
-                    {currentSelected.source === 'session_log'
-                      ? t('logs.source_session_log')
-                      : t('logs.source_gateway')}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between gap-2">
                   <span className="text-label-slate-400 font-medium">{t('logs.col_app')}</span>
                   <span className="inline-flex items-center gap-1.5 font-medium text-label-slate-800">
                     {getClientIcon(currentSelected.client || currentSelected.client_name || '', 'w-4 h-4 shrink-0')}
@@ -1933,7 +1646,7 @@ export const LogsPage: React.FC<LogsPageProps> = ({ initialProvider }) => {
                 </div>
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-label-slate-400 font-medium">{t('logs.col_status')}</span>
-                  {currentSelected.source === 'session_log' ? <span className="text-label-slate-500">{t('logs.source_session_log')}</span> : currentSelected.success !== false ? (
+                  {currentSelected.success !== false ? (
                     <span className="inline-flex items-center gap-1.5 text-label-emerald-600 font-medium">
                       <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
                       <span>
@@ -1954,7 +1667,7 @@ export const LogsPage: React.FC<LogsPageProps> = ({ initialProvider }) => {
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-label-slate-400 font-medium">{t('logs.detail_duration')}</span>
                   <span className="font-mono text-label-slate-800">
-                    {formatDurationSpace(currentSelected.duration_ms, currentSelected.source === 'session_log')}
+                    {formatDurationSpace(currentSelected.duration_ms)}
                   </span>
                 </div>
                 <div className="flex items-center justify-between gap-2">

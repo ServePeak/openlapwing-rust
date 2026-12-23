@@ -40,6 +40,7 @@ export interface StatsData {
   available_models?: number
   providers?: ProviderHealth[]
   frozen_providers?: FrozenProviderStatus[]
+  quota_usage?: ProviderQuotaUsage[]
 }
 
 export interface ChartPoint {
@@ -94,7 +95,6 @@ export interface LogItem {
   output_tps?: number
   status_code?: number
   status?: number
-  source?: 'gateway' | 'session_log' | string
   success?: boolean
   error_msg?: string
   error_message?: string
@@ -174,7 +174,6 @@ export interface LogsResponse {
   total: number
   page: number
   page_size: number
-  clients: string[]
 }
 
 export interface UsageSummary {
@@ -229,40 +228,16 @@ export interface ModelUsageStat {
   avg_ttft_ms: number
 }
 
-export interface ClientUsageStat {
-  client: string
-  requests: number
-  success_requests: number
-  success_rate: number
-  total_tokens: number
-  prompt_tokens: number
-  cached_tokens: number
-  cache_hit_rate: number
-  avg_tps: number
-  avg_ttft_ms: number
-}
-
 export interface LogsAnalyticsResponse {
   summary: UsageSummary
   series: UsageSeriesPoint[]
-  clients?: ClientUsageStat[]
   providers: ProviderUsageStat[]
   models: ModelUsageStat[]
   filters: {
-    clients: string[]
     providers: string[]
     models: string[]
     status_codes: number[]
   }
-  last_sync_at: number
-}
-
-export interface SessionSyncResponse {
-  imported: number
-  skipped: number
-  scanned_files: number
-  last_sync_at: number
-  by_client?: Record<string, number>
 }
 
 export interface ModelHealth {
@@ -279,14 +254,40 @@ export interface QuotaSpec {
   pool_key?: string
   rpm?: number
   rpd?: number
+  tpm?: number
+  tpd?: number
+  max_input_tokens?: number
+  max_output_tokens?: number
+  reset_tz?: string
+}
+
+export interface ModelPrice {
+  input_per_1m?: number
+  output_per_1m?: number
+  currency?: string
+}
+
+export interface ProviderQuotaUsage {
+  provider: string
+  model?: string
+  mode: string
+  rpm_used: number
+  rpm_limit?: number
+  rpd_used: number
+  rpd_limit?: number
+  tpm_used: number
+  tpm_limit?: number
+  tpd_used: number
+  tpd_limit?: number
+  rpm_reset_ms?: number
+  daily_reset_ms?: number
 }
 
 export interface ProviderConfig {
   name: string
   label?: string
   type: string
-  source?: 'manual' | 'freellm_vault' | 'freellm_curated' | string
-  cloud_id?: string
+  source?: 'manual' | 'imported' | string
   auth_type?: 'api_key' | 'credentials_json' | string
   base_url?: string
   project_id?: string
@@ -298,6 +299,17 @@ export interface ProviderConfig {
   models_fetched_at?: number
   quota_spec?: QuotaSpec
   model_quotas?: Record<string, QuotaSpec>
+  quota_mode?: 'provider' | 'model' | string
+  model_pricing?: Record<string, ModelPrice>
+  model_context?: Record<string, number>
+  model_free?: Record<string, boolean>
+  /** Tri-state provider-level free override: true = free, false = paid, null/undefined = auto. */
+  free?: boolean | null
+  custom_headers?: Record<string, string>
+  custom_body?: Record<string, unknown>
+  api_key_expires_at?: string
+  payg_amount?: number
+  monthly_amount?: number
 }
 
 export interface SyncedRunningAgent {
@@ -308,7 +320,8 @@ export interface SyncedRunningAgent {
 
 export interface RouteTarget {
   provider?: string
-  model: string
+  model?: string
+  route?: string
   enabled?: boolean
 }
 
@@ -323,6 +336,7 @@ export interface RouteConfig {
 export interface RouteTargetStatus {
   provider?: string
   model: string
+  route?: string
   enabled: boolean
   available: boolean
   matched_providers?: string[]
@@ -358,6 +372,7 @@ export interface RouteStatusItem {
   total_targets: number
   pool_providers?: number
   pool_models?: number
+  context_length?: number
   modality?: string
   modalities?: string[]
   targets: RouteTargetStatus[]
@@ -386,7 +401,6 @@ export interface GatewayConfig {
   verbose_logging?: boolean
   launch_at_login?: boolean
   minimize_to_tray?: boolean
-  telemetry_enabled?: boolean
   setup_completed?: boolean
   allow_lan: boolean
   providers: ProviderConfig[]
@@ -425,51 +439,6 @@ export interface GatewayHealthResponse {
   commit?: string
   build_time?: string
   go_version?: string
-}
-
-export interface UpdateCheckResult {
-  current_version: string
-  channel: string
-  app_mode?: 'desktop' | 'cli' | string
-  latest_version?: string
-  update_available: boolean
-  status: 'up_to_date' | 'update_available' | 'no_releases' | 'error'
-  release_url?: string
-  download_url?: string
-  release_notes?: string
-  published_at?: string
-  checked_at: string
-  cached?: boolean
-  error?: string
-  self_update_supported?: boolean
-  self_update_reason?: string
-  self_update_detail?: string
-  asset_name?: string
-  asset_size?: number
-}
-
-export type SelfUpdatePhase =
-  | 'idle'
-  | 'downloading'
-  | 'verifying'
-  | 'preparing'
-  | 'ready'
-  | 'applying'
-  | 'restarting'
-  | 'error'
-
-export interface SelfUpdateStatus {
-  phase: SelfUpdatePhase
-  target_version?: string
-  asset_name?: string
-  bytes_downloaded?: number
-  bytes_total?: number
-  percent: number
-  speed_bytes_per_sec?: number
-  error?: string
-  supported: boolean
-  unsupported_reason?: string
-  unsupported_detail?: string
 }
 
 export interface AgentInfo {
@@ -525,7 +494,6 @@ export interface ModelScoreEntry {
   categories?: string[]
   context?: number
   free?: boolean
-  freellm_path?: string
 }
 
 export interface ModelScoresResponse {
@@ -583,127 +551,10 @@ export interface BackupPreviewResponse {
   providers: BackupPreviewProvider[]
 }
 
-export interface CloudSession {
-  auto_sync?: boolean
-  catalog_claimed?: boolean
-  catalog_version?: string
-  logged_in: boolean
-  user_id?: string
-  email?: string
-  name?: string
-  avatar_url?: string
-  is_pro: boolean
-  plan?: string
-  plan_expires_at?: string
-  last_sync_at?: number
-}
-
-export interface CloudCatalogSyncMeta {
-  catalog_version?: string
-  last_catalog_sync_at?: string
-  can_free_sync?: boolean
-  has_catalog_changes?: boolean
-  added_providers_count?: number
-  added_models_count?: number
-  deprecated_models_count?: number
-  deprecated_providers_count?: number
-  free_catalog_slugs?: string[]
-  free_provider_count?: number
-  plus_provider_count?: number
-  total_provider_count?: number
-  total_model_count?: number
-  vault_free_limit?: number
-  vault_imported_ids?: string[]
-  vault_requires_plus?: boolean
-}
-
-export interface CloudAccountState extends CloudCatalogSyncMeta {
-  catalog_claimed: boolean
-  catalog_version: string
-  claimed_at: string
-  vault_imported_count?: number
-}
-
-export interface CloudResourcePreviewItem {
-  id: string
-  slug?: string
-  name: string
-  base_url?: string
-  model_count?: number
-  free_eligible?: boolean
-  models?: string[]
-  added_models?: string[]
-  deprecated_models?: string[]
-  provider_deprecated?: boolean
-  diff_status?: 'new' | 'existing' | 'custom'
-  local_name?: string
-  local_base_url?: string
-}
-
-export interface CloudResourcePreview extends CloudCatalogSyncMeta {
-  kind: 'catalog' | 'vault'
-  local_catalog_version?: string
-  catalog_claimed?: boolean
-  local_only_count?: number
-  providers: CloudResourcePreviewItem[]
-}
-
-export interface CloudImportError extends Error, CloudCatalogSyncMeta {
+export interface APIError extends Error {
   code?: string
   reason?: string
-}
-
-export interface CloudSyncResult {
-  success: boolean
-  not_modified?: boolean
-  added_count: number
-  updated_count: number
-  curated_count: number
-  vault_count: number
-  added_models_count?: number
-  deprecated_models_count?: number
-  deprecated_providers_count?: number
-  synced_at: number
-  message?: string
-}
-
-export interface CloudClearResult {
-  success: boolean
-  cleared_curated: number
-  cleared_vault: number
-  retained_manual: number
-  message: string
-}
-
-export interface DeepLinkPending {
-  id: string
-  has_api_key: boolean
-  action: string
-  name: string
-  label?: string
-  provider_type: string
-  base_url?: string
-  models?: string[]
-  source: string
-}
-
-export interface TelemetryPreview {
-  enabled: boolean
-  config_enabled: boolean
-  effective_active: boolean
-  disabled_reason: '' | 'user_disabled' | 'env_disabled' | 'dev_build' | 'no_endpoint'
-  endpoint_configured: boolean
-  endpoint_host: string
-  env_disabled: boolean
-  debug_mode: boolean
-  install_id: string
-  sample_payload: {
-    event: string
-    distinct_id: string
-    uuid?: string
-    timestamp: string
-    properties: Record<string, unknown>
-  }
+  status?: number
 }
 
 export interface BackupImportResponse {
@@ -749,63 +600,13 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
           // keep original rawText
         }
       }
-      const error = new Error(errMsg || i18n.t('common.err_request_failed', { status: res.status })) as CloudImportError & {
-        status?: number
-      }
+      const error = new Error(errMsg || i18n.t('common.err_request_failed', { status: res.status })) as APIError
       error.status = res.status
       if (errCode) {
         error.code = errCode
       }
-      if (parsedObj) {
-        if (typeof parsedObj.catalog_version === 'string') error.catalog_version = parsedObj.catalog_version
-        if (typeof parsedObj.last_catalog_sync_at === 'string') error.last_catalog_sync_at = parsedObj.last_catalog_sync_at
-        if (typeof parsedObj.can_free_sync === 'boolean') error.can_free_sync = parsedObj.can_free_sync
-        if (typeof parsedObj.has_catalog_changes === 'boolean') {
-          error.has_catalog_changes = parsedObj.has_catalog_changes
-        }
-        if (typeof parsedObj.added_providers_count === 'number') {
-          error.added_providers_count = parsedObj.added_providers_count
-        }
-        if (typeof parsedObj.added_models_count === 'number') {
-          error.added_models_count = parsedObj.added_models_count
-        }
-        if (typeof parsedObj.deprecated_models_count === 'number') {
-          error.deprecated_models_count = parsedObj.deprecated_models_count
-        }
-        if (typeof parsedObj.deprecated_providers_count === 'number') {
-          error.deprecated_providers_count = parsedObj.deprecated_providers_count
-        }
-        if (Array.isArray(parsedObj.free_catalog_slugs)) {
-          error.free_catalog_slugs = parsedObj.free_catalog_slugs.filter(
-            (s): s is string => typeof s === 'string'
-          )
-        }
-        if (typeof parsedObj.free_provider_count === 'number') {
-          error.free_provider_count = parsedObj.free_provider_count
-        }
-        if (typeof parsedObj.plus_provider_count === 'number') {
-          error.plus_provider_count = parsedObj.plus_provider_count
-        }
-        if (typeof parsedObj.total_provider_count === 'number') {
-          error.total_provider_count = parsedObj.total_provider_count
-        }
-        if (typeof parsedObj.total_model_count === 'number') {
-          error.total_model_count = parsedObj.total_model_count
-        }
-        if (typeof parsedObj.vault_free_limit === 'number') {
-          error.vault_free_limit = parsedObj.vault_free_limit
-        }
-        if (Array.isArray(parsedObj.vault_imported_ids)) {
-          error.vault_imported_ids = parsedObj.vault_imported_ids.filter(
-            (s): s is string => typeof s === 'string'
-          )
-        }
-        if (typeof parsedObj.vault_requires_plus === 'boolean') {
-          error.vault_requires_plus = parsedObj.vault_requires_plus
-        }
-        if (typeof parsedObj.reason === 'string') {
-          error.reason = parsedObj.reason
-        }
+      if (parsedObj && typeof parsedObj.reason === 'string') {
+        error.reason = parsedObj.reason
       }
       throw error
     }
@@ -882,12 +683,6 @@ export const api = {
     ),
   getHealth: () => request<HealthStatus>('/api/check-health'),
   getGatewayHealth: () => request<GatewayHealthResponse>('/api/health'),
-  checkForUpdates: (force = false) =>
-    request<UpdateCheckResult>(`/api/update/check${force ? '?force=1' : ''}`),
-  getUpdateStatus: () => request<SelfUpdateStatus>('/api/update/status'),
-  startUpdateDownload: () => request<SelfUpdateStatus>('/api/update/download', { method: 'POST' }),
-  cancelUpdateDownload: () => request<SelfUpdateStatus>('/api/update/cancel', { method: 'POST' }),
-  applyUpdate: () => request<SelfUpdateStatus>('/api/update/apply', { method: 'POST' }),
   reloadGateway: () => request<{ success: boolean; message: string; restart_required?: boolean }>('/api/gateway/reload', { method: 'POST' }),
   toggleGateway: () => request<{ success: boolean; paused: boolean }>('/api/gateway/toggle', { method: 'POST' }),
   stopGateway: () => request<{ success: boolean; message: string }>('/api/gateway/stop', { method: 'POST' }),
@@ -914,8 +709,6 @@ export const api = {
       body: JSON.stringify({ proxy_url }),
     }),
   clearLogs: () => request<{ success: boolean; message: string }>('/api/logs/clear', { method: 'POST' }),
-  getTelemetryPreview: () => request<TelemetryPreview>('/api/telemetry/preview'),
-  resetTelemetryId: () => request<TelemetryPreview>('/api/telemetry/reset-id', { method: 'POST' }),
   saveUISettings: (settings: { language: string }) =>
     request<{ success: boolean }>('/api/ui/settings', {
       method: 'POST',
@@ -968,6 +761,8 @@ export const api = {
       model: string
       persist?: boolean
       defer_auto_disable?: boolean
+      custom_headers?: Record<string, string>
+      custom_body?: Record<string, unknown>
     },
     options?: { signal?: AbortSignal }
   ) =>
@@ -977,7 +772,7 @@ export const api = {
       signal: options?.signal,
     }),
   fetchProviderModels: (params: { name?: string; type: string; base_url?: string; api_key?: string }) =>
-    request<{ models: string[]; count: number; fetched_at?: number }>('/api/providers/fetch-models', {
+    request<{ models: string[]; count: number; fetched_at?: number; model_pricing?: Record<string, ModelPrice>; model_context?: Record<string, number> }>('/api/providers/fetch-models', {
       method: 'POST',
       body: JSON.stringify(params),
     }),
@@ -985,6 +780,11 @@ export const api = {
     provider: string
     models?: string[]
     model_status: Record<string, ModelHealth>
+    model_pricing?: Record<string, ModelPrice>
+    model_context?: Record<string, number>
+    model_free?: Record<string, boolean>
+    /** Tri-state provider free override; null clears it, omitted leaves it unchanged. */
+    free?: boolean | null
     models_fetched_at?: number
   }) =>
     request<{ success: boolean; message: string; provider_disabled?: boolean }>('/api/providers/models/status', {
@@ -1121,46 +921,8 @@ export const api = {
     })
     return request<LogsAnalyticsResponse>(`/api/logs/analytics?${search.toString()}`)
   },
-  syncLogs: () => request<SessionSyncResponse>('/api/logs/sync', { method: 'POST' }),
 
-  // 06 Cloud Sync & Deep Link (FreeLLM.net)
-  getCloudStatus: () => request<CloudSession>('/api/cloud/status'),
-  cloudLogin: (openBrowser = true) =>
-    request<{ success: boolean; auth_url: string }>('/api/cloud/login', {
-      method: 'POST',
-      body: JSON.stringify({ open_browser: openBrowser }),
-    }),
-  cloudSync: () => request<CloudSyncResult>('/api/cloud/sync', { method: 'POST' }),
-  cloudLogout: () => request<{ success: boolean; message?: string }>('/api/cloud/logout', { method: 'POST' }),
-  cloudAccount: () => request<{ session: CloudSession; account_state: CloudAccountState }>('/api/cloud/account'),
-  cloudPreview: (kind: 'catalog' | 'vault', options?: { restore?: boolean }) =>
-    request<CloudResourcePreview>(
-      `/api/cloud/resources?kind=${encodeURIComponent(kind)}${options?.restore ? '&restore=1' : ''}`
-    ),
-  cloudPreviewResources: (kind: 'catalog' | 'vault', options?: { restore?: boolean }) =>
-    request<CloudResourcePreview>(
-      `/api/cloud/resources?kind=${encodeURIComponent(kind)}${options?.restore ? '&restore=1' : ''}`
-    ),
-  cloudImport: (kind: 'catalog' | 'vault', mode: 'claim' | 'update' | 'restore' | '', ids: string[]) =>
-    request<CloudSyncResult>('/api/cloud/resources', {
-      method: 'POST',
-      body: JSON.stringify({ kind, mode, ids }),
-    }),
-  cloudImportResources: (kind: 'catalog' | 'vault', mode: 'claim' | 'update' | 'restore' | '', ids: string[]) =>
-    request<CloudSyncResult>('/api/cloud/resources', {
-      method: 'POST',
-      body: JSON.stringify({ kind, mode, ids }),
-    }),
-  cloudPreferences: (auto_sync: boolean) => request<CloudSession>('/api/cloud/preferences', { method: 'POST', body: JSON.stringify({ auto_sync }) }),
-  getPendingDeepLink: () => request<{ pending: DeepLinkPending | null }>('/api/cloud/deeplink/pending'),
-  confirmDeepLink: (id: string, apiKey?: string, accountId?: string) =>
-    request<{ success: boolean; name: string }>('/api/cloud/deeplink/confirm', {
-      method: 'POST',
-      body: JSON.stringify({ id, api_key: apiKey || '', ...(accountId ? { account_id: accountId } : {}) }),
-    }),
-  dismissDeepLink: () => request<{ success: boolean }>('/api/cloud/deeplink/dismiss', { method: 'POST' }),
-
-  // 07 Multimodal Generation & Async Tasks
+  // 06 Multimodal Generation & Async Tasks
   playgroundGenerateImages: (payload: Record<string, any>) =>
     request<ImageGenResult>('/api/playground/images', {
       method: 'POST',

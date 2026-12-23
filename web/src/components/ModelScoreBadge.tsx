@@ -1,13 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { ExternalLink } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { api, ModelScoreEntry } from '../api'
 
 export const MODEL_SCORE_CATEGORIES = ['coding', 'agentic', 'reasoning', 'vision', 'fast'] as const
 export type ModelScoreCategory = (typeof MODEL_SCORE_CATEGORIES)[number]
-
-const FREELM_BASE_URL = 'https://freellm.net'
 
 export function getTierPillClass(tier?: string): string {
   switch ((tier || '').toUpperCase()) {
@@ -34,12 +31,6 @@ export function formatCompactContext(ctx?: number): string {
     return `${Math.round(ctx / 1_000)}K`
   }
   return `${ctx}`
-}
-
-export function buildFreeLLMModelDetailURL(freellmPath?: string): string | null {
-  const path = (freellmPath || '').trim()
-  if (!path.startsWith('/')) return null
-  return `${FREELM_BASE_URL}${path}?utm_source=lapwing&utm_campaign=model_score`
 }
 
 export function getScoreSortValue(entry?: ModelScoreEntry): number {
@@ -324,7 +315,7 @@ interface ModelScoreBadgeProps {
 /**
  * Interactive AA score badge with a restrained portal popover displaying
  * AA Intelligence / Coding / Engineering / Speed / Context and a direct
- * link to freellm.net for full benchmark details & free quota limits.
+ * score breakdown for the model.
  */
 export const ModelScoreBadge: React.FC<ModelScoreBadgeProps> = ({
   modelId,
@@ -445,22 +436,10 @@ export const ModelScoreBadge: React.FC<ModelScoreBadgeProps> = ({
   const tierClass = hasIntelligence
     ? getTierPillClass(tier)
     : 'bg-slate-50 text-label-slate-600 border-slate-200/80'
-  const detailUrl = buildFreeLLMModelDetailURL(entry.freellm_path)
   const compactCtx = formatCompactContext(entry.context)
   const validCategories = (entry.categories || []).filter((c): c is ModelScoreCategory =>
     (MODEL_SCORE_CATEGORIES as readonly string[]).includes(c)
   )
-
-  const handleOpenDetail = async (e: React.MouseEvent) => {
-    e.stopPropagation()
-    if (!detailUrl) return
-    closePopover()
-    try {
-      await api.openExternal(detailUrl)
-    } catch {
-      window.open(detailUrl, '_blank', 'noopener,noreferrer')
-    }
-  }
 
   const metricTileCount =
     (hasIntelligence ? 1 : 0) +
@@ -627,20 +606,6 @@ export const ModelScoreBadge: React.FC<ModelScoreBadgeProps> = ({
                     {t(`models.score_cat_${c}`, c)}
                   </span>
                 ))}
-              </div>
-            )}
-
-            {/* Deep link to freellm.net */}
-            {detailUrl && (
-              <div className="pt-1.5 border-t border-slate-100">
-                <button
-                  type="button"
-                  onClick={handleOpenDetail}
-                  className="w-full inline-flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-lg bg-violet-50/80 hover:bg-violet-100/80 text-label-violet-700 font-medium text-[11px] transition-colors cursor-pointer"
-                >
-                  <span>{t('models.score_view_freellm')}</span>
-                  <ExternalLink className="w-3 h-3 shrink-0" />
-                </button>
               </div>
             )}
           </div>,

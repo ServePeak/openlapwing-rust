@@ -3,7 +3,6 @@ import { api } from '../api'
 import { Send, Sparkles, Check, Square, Copy, ChevronDown, Plus, Cloud, Wifi, Loader2 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { getModelCategoryInfo } from '../components/ProviderModelSelector'
-import { FreeProviderQuickBar } from '../components/FreeProviderQuickBar'
 import { MultimodalPlayground, MultimodalTabMode } from '../components/MultimodalPlayground'
 import { PlaygroundModelPicker } from '../components/PlaygroundModelPicker'
 import { copyToClipboard } from '../utils/clipboard'
@@ -18,7 +17,6 @@ interface PlaygroundPageProps {
   onInitialModelConsumed?: () => void
   refreshNonce?: number
   onNavigateTab?: (tab: string, extra?: any) => void
-  onOpenCloudImport?: (mode: 'vault' | 'catalog') => void
   onConfigChanged?: () => Promise<void> | void
 }
 
@@ -41,7 +39,6 @@ export const PlaygroundPage: React.FC<PlaygroundPageProps> = ({
   onInitialModelConsumed,
   refreshNonce,
   onNavigateTab,
-  onOpenCloudImport,
   onConfigChanged,
 }) => {
   const { t } = useTranslation()
@@ -933,16 +930,6 @@ export const PlaygroundPage: React.FC<PlaygroundPageProps> = ({
                             <span>{t('providers.add_upstream')}</span>
                           </button>
                         )}
-                        {onOpenCloudImport && (
-                          <button
-                            type="button"
-                            onClick={() => onOpenCloudImport('catalog')}
-                            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200/90 bg-panel hover:bg-slate-50 text-label-slate-700 text-xs font-medium transition-all cursor-pointer shadow-2xs"
-                          >
-                            <Cloud className="w-3.5 h-3.5 text-label-slate-500" />
-                            <span>{t('providers.empty_cloud_import')}</span>
-                          </button>
-                        )}
                         {hasDisabledProviders && onNavigateTab && (
                           <button
                             type="button"
@@ -955,9 +942,6 @@ export const PlaygroundPage: React.FC<PlaygroundPageProps> = ({
                       </>
                     )}
                   </div>
-                  {activeUnverifiedProviders.length === 0 && (
-                    <FreeProviderQuickBar campaign="playground_empty_guide" compact className="text-left" />
-                  )}
                 </div>
               </div>
             ) : (

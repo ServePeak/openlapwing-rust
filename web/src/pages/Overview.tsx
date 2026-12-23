@@ -1,6 +1,5 @@
 import React, { useEffect, useState, useMemo, useRef, useCallback } from 'react'
-import { api, StatsData, LogItem, GatewayConfig, ChartPoint, UpdateCheckResult } from '../api'
-import { UpdateBanner } from '../components/UpdateBanner'
+import { api, StatsData, LogItem, GatewayConfig, ChartPoint } from '../api'
 import {
   RotateCcw,
   Power,
@@ -39,7 +38,6 @@ import {
   getProviderIcon,
 } from '../components/ProviderIcons'
 import { OverviewSetup, SetupAgentNudge } from '../components/OverviewSetup'
-import { FreeProviderQuickBar } from '../components/FreeProviderQuickBar'
 import { FrozenProvidersBanner } from '../components/FrozenProvidersBanner'
 import { ConfirmModal } from '../components/ConfirmModal'
 import { getModelCategoryInfo } from '../components/ProviderModelSelector'
@@ -49,11 +47,8 @@ import { formatFreezeRemaining } from '../utils/freezeFormat'
 
 interface OverviewPageProps {
   onNavigateTab?: (tab: string, extra?: any) => void
-  onOpenCloudImport?: (mode: 'vault' | 'catalog') => void
-  cloudRefreshNonce?: number
+  refreshNonce?: number
   onStatusChange?: (paused: boolean) => void
-  updateInfo?: UpdateCheckResult | null
-  onOpenAbout?: () => void
 }
 
 const formatProtocolDisplay = (rawType?: string): string => {
@@ -98,11 +93,8 @@ const formatTimeOnly = (raw?: string) => {
 
 export const OverviewPage: React.FC<OverviewPageProps> = ({
   onNavigateTab,
-  onOpenCloudImport,
-  cloudRefreshNonce,
+  refreshNonce,
   onStatusChange,
-  updateInfo,
-  onOpenAbout,
 }) => {
   const { t, i18n } = useTranslation()
   const [stats, setStats] = useState<StatsData | null>(null)
@@ -473,14 +465,14 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
       if (document.visibilityState === 'visible') {
         void loadData()
       }
-    }, 15000)
+    }, 30000)
     return () => { window.clearInterval(timer); latestLoad.current++ }
   }, [chartRange])
 
   useEffect(() => {
-    if (!cloudRefreshNonce) return
+    if (!refreshNonce) return
     void loadData()
-  }, [cloudRefreshNonce])
+  }, [refreshNonce])
 
   const chartSummary = useMemo(() => {
     let totalCalls = 0
@@ -781,7 +773,6 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
         </div>
       )}
 
-      {!showSetup && updateInfo && onOpenAbout && <UpdateBanner info={updateInfo} onView={onOpenAbout} />}
 
       {!showSetup && (stats.frozen_providers?.length ?? 0) > 0 && (
         <FrozenProvidersBanner
@@ -830,7 +821,6 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
           agents={agentList}
           paused={isPaused}
           onNavigate={(tab, extra) => onNavigateTab?.(tab, extra)}
-          onOpenCloudImport={onOpenCloudImport}
           onResume={handleTogglePause}
           onSkip={() => chooseDashboard('skipped')}
           onVerified={() => loadData()}
@@ -924,21 +914,10 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
                       <Plus className="w-3.5 h-3.5" />
                       <span>{t('setup.action_channel')}</span>
                     </button>
-                    {onOpenCloudImport && (
-                      <button
-                        type="button"
-                        onClick={() => onOpenCloudImport('catalog')}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200/90 bg-panel hover:bg-slate-50 text-xs font-medium text-label-slate-700 transition-colors cursor-pointer"
-                      >
-                        <Cloud className="w-3.5 h-3.5 text-label-slate-500" />
-                        <span>{t('providers.empty_cloud_import')}</span>
-                      </button>
-                    )}
                   </>
                 )}
               </div>
             </div>
-            {!hasActiveToVerify && <FreeProviderQuickBar campaign="overview_empty_guide" compact />}
           </div>
         )
       })()}
@@ -1750,12 +1729,10 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
                             {log.requested_model || log.model}
                           </td>
                           <td className="py-2 px-2 text-label-slate-500 whitespace-nowrap">
-                            {log.provider || (log.source === 'session_log' ? t('logs.badge_direct') : '-')}
+                            {log.provider || '-'}
                           </td>
                           <td className="py-2 px-2 text-center whitespace-nowrap">
-                            {log.source === 'session_log' ? (
-                              <span className="text-label-slate-500">{t('logs.badge_session_log')}</span>
-                            ) : !isSuccess && logErrText ? (
+                            {!isSuccess && logErrText ? (
                               <button
                                 type="button"
                                 aria-expanded={logErrOpen}
@@ -1781,7 +1758,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
                             )}
                           </td>
                           <td className="py-2 pl-2 text-right text-label-slate-600 whitespace-nowrap">
-                            {log.source !== 'session_log' && typeof log.duration_ms === 'number' && log.duration_ms >= 0
+                            {typeof log.duration_ms === 'number' && log.duration_ms >= 0
                               ? log.duration_ms >= 1000
                                 ? `${(log.duration_ms / 1000).toFixed(1)} s`
                                 : log.duration_ms > 0

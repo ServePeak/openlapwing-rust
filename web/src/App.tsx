@@ -1,23 +1,32 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react'
+import React, { Suspense, lazy, useState, useEffect, useRef, useCallback } from 'react'
 import { createPortal } from 'react-dom'
 import { Sidebar, TabType } from './components/Sidebar'
-import { DeepLinkModal } from './components/DeepLinkModal'
 import { SetupTour } from './components/SetupTour'
 import { AgentSyncNotice } from './components/AgentSyncNotice'
-import { CloudImportModal } from './components/CloudImportModal'
-import { OverviewPage } from './pages/Overview'
-import { ProvidersPage } from './pages/Providers'
-import { ModelsPage } from './pages/Models'
-import { RoutesPage } from './pages/Routes'
-import { AgentsPage } from './pages/Agents'
-import { McpLibraryPanel } from './components/McpLibraryPanel'
-import { SkillsPanel } from './components/SkillsPanel'
-import { LogsPage } from './pages/Logs'
-import { PlaygroundPage } from './pages/Playground'
-import { SettingsPage } from './pages/Settings'
-import { api, GatewayConfig, CloudSession, DeepLinkPending, UpdateCheckResult } from './api'
+import { api } from './api'
 import { useTranslation } from 'react-i18next'
 import { Check, AlertCircle, Info } from 'lucide-react'
+
+// Route-level code splitting: each tab is its own chunk, loaded on first visit.
+// The menu only ever renders one tab at a time, so this keeps the startup
+// script (and the JS heap it occupies in the webview) to the shell plus the
+// current page instead of every page in the app.
+const OverviewPage = lazy(() => import('./pages/Overview').then((m) => ({ default: m.OverviewPage })))
+const ProvidersPage = lazy(() => import('./pages/Providers').then((m) => ({ default: m.ProvidersPage })))
+const ModelsPage = lazy(() => import('./pages/Models').then((m) => ({ default: m.ModelsPage })))
+const RoutesPage = lazy(() => import('./pages/Routes').then((m) => ({ default: m.RoutesPage })))
+const AgentsPage = lazy(() => import('./pages/Agents').then((m) => ({ default: m.AgentsPage })))
+const LogsPage = lazy(() => import('./pages/Logs').then((m) => ({ default: m.LogsPage })))
+const PlaygroundPage = lazy(() => import('./pages/Playground').then((m) => ({ default: m.PlaygroundPage })))
+const SettingsPage = lazy(() => import('./pages/Settings').then((m) => ({ default: m.SettingsPage })))
+const McpLibraryPanel = lazy(() => import('./components/McpLibraryPanel').then((m) => ({ default: m.McpLibraryPanel })))
+const SkillsPanel = lazy(() => import('./components/SkillsPanel').then((m) => ({ default: m.SkillsPanel })))
+
+const TabFallback: React.FC = () => (
+  <div className="flex items-center justify-center py-16 text-xs text-label-slate-400">
+    <span className="w-4 h-4 mr-2 rounded-full border-2 border-label-slate-300 border-t-transparent animate-spin" />
+  </div>
+)
 
 export const App: React.FC = () => {
   const { t } = useTranslation()
@@ -32,28 +41,12 @@ export const App: React.FC = () => {
   const [providerOpenEditNonce, setProviderOpenEditNonce] = useState<number>(0)
   const [logsProviderId, setLogsProviderId] = useState<string>('all')
   const [defaultModel, setDefaultModel] = useState<string>('auto')
-  const [gatewayConfig, setGatewayConfig] = useState<GatewayConfig | null>(null)
   const [appVersion, setAppVersion] = useState<string>('')
-  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null)
   const [gatewayPaused, setGatewayPaused] = useState<boolean>(false)
-  const [cloudSession, setCloudSession] = useState<CloudSession | null>(null)
-  const [cloudImportModal, setCloudImportModal] = useState<{
-    open: boolean
-    mode: 'vault' | 'catalog'
-    upgrade?: boolean
-  }>({
-    open: false,
-    mode: 'vault',
-    upgrade: false,
-  })
-  const [cloudRefreshNonce, setCloudRefreshNonce] = useState<number>(0)
+  const [refreshNonce, setRefreshNonce] = useState<number>(0)
   const [autoVerifyingIds, setAutoVerifyingIds] = useState<string[]>([])
   const autoVerifyingSetRef = useRef<Set<string>>(new Set())
-  const pendingCloudLoginRef = useRef<{ mode: 'vault' | 'catalog'; startedAt: number } | null>(null)
-  const prevCloudLoggedInRef = useRef<boolean | null>(null)
-  const [waitingForCloudLogin, setWaitingForCloudLogin] = useState(false)
   const [settingsSection, setSettingsSection] = useState<string>('')
-  const [pendingDeepLink, setPendingDeepLink] = useState<DeepLinkPending | null>(null)
   const [toastMsg, setToastMsg] = useState<{ text: string; type: 'success' | 'info' | 'error' } | null>(null)
   const toastTimerRef = useRef<number | null>(null)
   const upgradedToastShownRef = useRef<string>('')
@@ -77,78 +70,20 @@ export const App: React.FC = () => {
     }
   }, [])
 
-  const openCloudImport = useCallback((mode: 'vault' | 'catalog', options?: { upgrade?: boolean }) => {
-    setCloudImportModal({ open: true, mode, upgrade: Boolean(options?.upgrade) })
-  }, [])
-
-  const handleCloudLoginStarted = useCallback((mode: 'vault' | 'catalog') => {
-    if (prevCloudLoggedInRef.current === null) {
-      prevCloudLoggedInRef.current = false
-    }
-    pendingCloudLoginRef.current = { mode, startedAt: Date.now() }
-    setWaitingForCloudLogin(true)
-  }, [])
-
-  // Smoothly open CloudImportModal once ONLY after an explicit user-initiated login transitions false -> true.
-  useEffect(() => {
-    if (!cloudSession) return
-    const isNowLoggedIn = Boolean(cloudSession.logged_in)
-    const wasLoggedIn = prevCloudLoggedInRef.current
-    prevCloudLoggedInRef.current = isNowLoggedIn
-
-    if (wasLoggedIn === false && isNowLoggedIn && pendingCloudLoginRef.current) {
-      const pending = pendingCloudLoginRef.current
-      pendingCloudLoginRef.current = null
-      setWaitingForCloudLogin(false)
-      if (Date.now() - pending.startedAt < 15 * 60 * 1000) {
-        setCloudImportModal((prev) => (prev.open ? prev : { open: true, mode: pending.mode, upgrade: false }))
-      }
-    } else if (isNowLoggedIn && pendingCloudLoginRef.current) {
-      pendingCloudLoginRef.current = null
-      setWaitingForCloudLogin(false)
-    }
-  }, [cloudSession])
-
-  // Check local /api/cloud/status while an explicit user-initiated OAuth login is in flight.
-  useEffect(() => {
-    if (!waitingForCloudLogin) return
-    let stopped = false
-    const checkLocalStatus = async () => {
-      if (stopped || !pendingCloudLoginRef.current) return
-      if (Date.now() - pendingCloudLoginRef.current.startedAt > 3 * 60 * 1000) {
-        setWaitingForCloudLogin(false)
-        return
-      }
-      const res = await api.getCloudStatus().catch(() => null)
-      if (!stopped && res) {
-        setCloudSession(res)
-      }
-    }
-    const timer = window.setInterval(() => void checkLocalStatus(), 2500)
-    const onVisibility = () => {
-      if (document.visibilityState === 'visible') {
-        void checkLocalStatus()
-      }
-    }
-    document.addEventListener('visibilitychange', onVisibility)
-    return () => {
-      stopped = true
-      window.clearInterval(timer)
-      document.removeEventListener('visibilitychange', onVisibility)
-    }
-  }, [waitingForCloudLogin])
-
-  const loadGlobalData = useCallback(async () => {
+  const loadGlobalData = useCallback(async (opts?: { light?: boolean }) => {
     try {
-      const [cfgRes, statsRes, cloudRes, dlRes] = await Promise.all([
-        api.getConfig().catch(() => null),
+      const [cfgRes, statsRes] = await Promise.all([
+        // The periodic refresh only needs live status, not the full (and
+        // potentially multi-hundred-KB) config payload; config is refreshed
+        // on focus and after every save/import action.
+        opts?.light ? Promise.resolve(null) : api.getConfig().catch(() => null),
         api.getStats().catch(() => null),
-        api.getCloudStatus().catch(() => null),
-        api.getPendingDeepLink().catch(() => null),
       ])
 
       if (cfgRes?.config) {
-        setGatewayConfig(cfgRes.config)
+        // Only the default model is kept in App state: pages that need the full
+        // config fetch it themselves, so holding a second copy here would just
+        // double the (multi-hundred-KB) parsed config in the JS heap.
         if (cfgRes.config.default_model) {
           setDefaultModel(cfgRes.config.default_model)
         }
@@ -187,26 +122,10 @@ export const App: React.FC = () => {
       if (statsRes && typeof statsRes.paused === 'boolean') {
         setGatewayPaused(statsRes.paused)
       }
-      if (cloudRes) {
-        setCloudSession(cloudRes)
-      }
-      if (dlRes?.pending) {
-        setPendingDeepLink(dlRes.pending)
-      }
     } catch (e) {
       console.error('Failed to load gateway config:', e)
     }
   }, [showToast, t])
-
-  useEffect(() => {
-    let active = true
-    void api.checkForUpdates(false).then((res) => {
-      if (active && res) setUpdateInfo(res)
-    }).catch(() => {})
-    return () => {
-      active = false
-    }
-  }, [])
 
   const lastFocusRefreshRef = useRef<number>(0)
 
@@ -214,21 +133,15 @@ export const App: React.FC = () => {
     void loadGlobalData()
     const timer = setInterval(() => {
       if (document.visibilityState === 'visible') {
-        void loadGlobalData()
+        void loadGlobalData({ light: true })
       }
     }, 30000)
     const onFocus = () => {
-      void api.getPendingDeepLink().then((res) => {
-        if (res?.pending) setPendingDeepLink(res.pending)
-      }).catch(() => {})
-      void api.getCloudStatus().then((res) => {
-        if (res) setCloudSession(res)
-      }).catch(() => {})
       const now = Date.now()
       if (now - lastFocusRefreshRef.current >= 3000) {
         lastFocusRefreshRef.current = now
         void loadGlobalData()
-        setCloudRefreshNonce((n) => n + 1)
+        setRefreshNonce((n) => n + 1)
       }
     }
     window.addEventListener('focus', onFocus)
@@ -301,13 +214,12 @@ export const App: React.FC = () => {
   const handleSetDefaultModel = async (modelId: string) => {
     try {
       const cfgRes = await api.getConfig()
-      const latestCfg = cfgRes?.config || gatewayConfig
+      const latestCfg = cfgRes?.config
       if (!latestCfg) {
         throw new Error(t('common.err_read_config'))
       }
       const updated = { ...latestCfg, default_model: modelId }
       await api.saveConfig(updated)
-      setGatewayConfig(updated)
       setDefaultModel(modelId)
       showToast(
         t('models.set_default_success', { model: modelId }),
@@ -402,7 +314,7 @@ export const App: React.FC = () => {
           } finally {
             autoVerifyingSetRef.current.delete(prov.name.toLowerCase())
             setAutoVerifyingIds(Array.from(autoVerifyingSetRef.current))
-            setCloudRefreshNonce((n) => n + 1)
+            setRefreshNonce((n) => n + 1)
           }
         }
       }
@@ -410,7 +322,7 @@ export const App: React.FC = () => {
         Array.from({ length: Math.min(CONCURRENCY, candidates.length) }, () => runWorker())
       )
       await loadGlobalData()
-      setCloudRefreshNonce((n) => n + 1)
+      setRefreshNonce((n) => n + 1)
     } catch {
       // ignore non-fatal probe errors after import
     }
@@ -474,47 +386,6 @@ export const App: React.FC = () => {
         Array.from(document.querySelectorAll('dialog[open]')).pop() || document.body
       )}
 
-      <DeepLinkModal
-        key={pendingDeepLink?.id}
-        pending={pendingDeepLink}
-        onConfirm={async (apiKey, accountId) => {
-          try {
-            const res = await api.confirmDeepLink(pendingDeepLink!.id, apiKey, accountId)
-            setPendingDeepLink(null)
-            await loadGlobalData()
-            setCloudRefreshNonce((n) => n + 1)
-            showToast(t('cloud.deeplink_imported', { name: res.name }), 'success')
-            setCurrentTab('providers')
-            void autoVerifyImportedProviders(res.name ? [res.name] : undefined)
-          } catch (err: any) {
-            showToast(err.message || t('cloud.deeplink_failed'), 'error')
-          }
-        }}
-        onDismiss={async () => {
-          await api.dismissDeepLink().catch(() => {})
-          setPendingDeepLink(null)
-        }}
-      />
-
-      <CloudImportModal
-        open={cloudImportModal.open}
-        mode={cloudImportModal.mode}
-        initialUpgrade={Boolean(cloudImportModal.upgrade)}
-        session={cloudSession}
-        onClose={() => setCloudImportModal((prev) => ({ ...prev, open: false, upgrade: false }))}
-        onSessionChanged={loadGlobalData}
-        onLoginStarted={handleCloudLoginStarted}
-        onNotify={showToast}
-        onImported={async (msg, shouldAutoVerify) => {
-          await loadGlobalData()
-          setCloudRefreshNonce((n) => n + 1)
-          showToast(msg, 'success')
-          if (shouldAutoVerify !== false) {
-            void autoVerifyImportedProviders()
-          }
-        }}
-      />
-
       <Sidebar
         currentTab={currentTab}
         onSelectTab={(tab) => {
@@ -532,37 +403,19 @@ export const App: React.FC = () => {
         status={gatewayPaused ? 'degraded' : 'online'}
         paused={gatewayPaused}
         version={appVersion}
-        updateAvailable={Boolean(updateInfo?.update_available)}
-        latestVersion={updateInfo?.latest_version}
-        cloudSession={cloudSession}
-        onCloudChanged={async () => {
-          await loadGlobalData()
-          setCloudRefreshNonce((n) => n + 1)
-        }}
-        onOpenAccountSettings={() => {
-          setSettingsSection('cloud')
-          setCurrentTab('settings')
-        }}
-        onOpenCloudImport={(mode) => openCloudImport(mode)}
         onOpenAbout={() => {
           setSettingsSection('about')
           setCurrentTab('settings')
         }}
-        onNotify={showToast}
       />
 
       <main className="flex-1 overflow-y-auto p-4 md:p-5 min-w-0 bg-canvas">
         <div className="w-full">
+          <Suspense fallback={<TabFallback />}>
           {currentTab === 'overview' && (
             <OverviewPage
               onStatusChange={(paused) => setGatewayPaused(paused)}
-              onOpenCloudImport={(mode) => openCloudImport(mode)}
-              updateInfo={updateInfo}
-              onOpenAbout={() => {
-                setSettingsSection('about')
-                setCurrentTab('settings')
-              }}
-              cloudRefreshNonce={cloudRefreshNonce}
+              refreshNonce={refreshNonce}
               onNavigateTab={navigateToTab}
             />
           )}
@@ -574,10 +427,9 @@ export const App: React.FC = () => {
               onAddNonceConsumed={() => setProviderOpenAddNonce(0)}
               openEditNonce={providerOpenEditNonce}
               onEditNonceConsumed={() => setProviderOpenEditNonce(0)}
-              cloudRefreshNonce={cloudRefreshNonce}
+              refreshNonce={refreshNonce}
               autoVerifyingIds={autoVerifyingIds}
               onConfigSaved={loadGlobalData}
-              onOpenCloudImport={(mode) => openCloudImport(mode)}
               onNotify={showToast}
               onNavigateTab={(tab, extra) => {
                 if (extra?.provider) {
@@ -601,7 +453,7 @@ export const App: React.FC = () => {
           {currentTab === 'models' && (
             <ModelsPage
               defaultModel={defaultModel}
-              refreshNonce={cloudRefreshNonce}
+              refreshNonce={refreshNonce}
               onSetDefaultModel={handleSetDefaultModel}
               onNavigateToPlayground={(modelId) => {
                 setPlaygroundProvider('')
@@ -620,7 +472,7 @@ export const App: React.FC = () => {
           {currentTab === 'routes' && (
             <RoutesPage
               onConfigSaved={loadGlobalData}
-              refreshNonce={cloudRefreshNonce}
+              refreshNonce={refreshNonce}
               onNotify={showToast}
               onNavigateToProviders={() => setCurrentTab('providers')}
               onNavigateToPlayground={(modelId, apiTab, audioSubMode) => {
@@ -635,8 +487,7 @@ export const App: React.FC = () => {
           {currentTab === 'agents' && (
             <AgentsPage
               onNavigateTab={navigateToTab}
-              onOpenCloudImport={(mode) => openCloudImport(mode)}
-              refreshNonce={cloudRefreshNonce}
+              refreshNonce={refreshNonce}
               onAgentStateChanged={loadGlobalData}
             />
           )}
@@ -675,9 +526,8 @@ export const App: React.FC = () => {
               initialProvider={playgroundProvider}
               initialApiTab={playgroundApiTab || undefined}
               initialAudioSubMode={playgroundAudioSubMode || undefined}
-              refreshNonce={cloudRefreshNonce}
+              refreshNonce={refreshNonce}
               onNavigateTab={navigateToTab}
-              onOpenCloudImport={(mode) => openCloudImport(mode)}
               onConfigChanged={loadGlobalData}
               onInitialModelConsumed={() => {
                 setPlaygroundModel('')
@@ -692,17 +542,10 @@ export const App: React.FC = () => {
               onConfigSaved={loadGlobalData}
               initialSection={settingsSection}
               onInitialSectionConsumed={() => setSettingsSection('')}
-              cloudSession={cloudSession}
-              onCloudChanged={async () => {
-                await loadGlobalData()
-                setCloudRefreshNonce((n) => n + 1)
-              }}
-              onOpenCloudImport={(mode, options) => openCloudImport(mode, options)}
-              updateInfo={updateInfo}
-              onUpdateChecked={setUpdateInfo}
               onNotify={showToast}
             />
           )}
+          </Suspense>
         </div>
       </main>
     </div>

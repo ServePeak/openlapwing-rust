@@ -1,18 +1,47 @@
 import i18n from 'i18next';
 import { initReactI18next } from 'react-i18next';
 import en from './locales/en.json';
-import zh from './locales/zh.json';
-import zhTW from './locales/zh-TW.json';
-import ru from './locales/ru.json';
-import fr from './locales/fr.json';
-import pt from './locales/pt.json';
-import es from './locales/es.json';
-import ja from './locales/ja.json';
-import tr from './locales/tr.json';
-import de from './locales/de.json';
-import nl from './locales/nl.json';
-import id from './locales/id.json';
-import fi from './locales/fi.json';
+
+// Only English is bundled eagerly. Every other locale is a separate chunk
+// loaded on demand, so the WebView does not parse ~1.9 MB of translations it
+// will never display.
+const loadLocale = async (lng: SupportedLanguage): Promise<object | null> => {
+  switch (lng) {
+    case 'zh': return (await import('./locales/zh.json')).default;
+    case 'zh-TW': return (await import('./locales/zh-TW.json')).default;
+    case 'ru': return (await import('./locales/ru.json')).default;
+    case 'fr': return (await import('./locales/fr.json')).default;
+    case 'pt': return (await import('./locales/pt.json')).default;
+    case 'es': return (await import('./locales/es.json')).default;
+    case 'ja': return (await import('./locales/ja.json')).default;
+    case 'tr': return (await import('./locales/tr.json')).default;
+    case 'de': return (await import('./locales/de.json')).default;
+    case 'nl': return (await import('./locales/nl.json')).default;
+    case 'id': return (await import('./locales/id.json')).default;
+    case 'fi': return (await import('./locales/fi.json')).default;
+    default: return null;
+  }
+};
+
+const pendingLocales = new Map<string, Promise<void>>();
+const ensureLocale = (lng: SupportedLanguage): Promise<void> => {
+  if (lng === 'en' || i18n.hasResourceBundle(lng, 'translation')) return Promise.resolve();
+  let pending = pendingLocales.get(lng);
+  if (!pending) {
+    pending = loadLocale(lng)
+      .then((resources) => {
+        if (resources) i18n.addResourceBundle(lng, 'translation', resources, true, true);
+      })
+      .catch(() => {
+        // Fall back to English if the locale chunk cannot be loaded.
+      })
+      .finally(() => {
+        pendingLocales.delete(lng);
+      });
+    pendingLocales.set(lng, pending);
+  }
+  return pending;
+};
 
 export const SUPPORTED_LANGUAGES = [
   { code: 'en', label: 'English', subLabel: 'EN', htmlLang: 'en', dateLocale: 'en-US' },
@@ -86,23 +115,11 @@ const detectInitialLanguage = (): SupportedLanguage => {
 const savedLng = detectInitialLanguage();
 let userChangedLanguage = false;
 
-i18n
+const i18nInit = i18n
   .use(initReactI18next)
   .init({
     resources: {
       en: { translation: en },
-      zh: { translation: zh },
-      'zh-TW': { translation: zhTW },
-      ru: { translation: ru },
-      fr: { translation: fr },
-      pt: { translation: pt },
-      es: { translation: es },
-      ja: { translation: ja },
-      tr: { translation: tr },
-      de: { translation: de },
-      nl: { translation: nl },
-      id: { translation: id },
-      fi: { translation: fi },
     },
     lng: savedLng,
     fallbackLng: 'en',
@@ -110,6 +127,11 @@ i18n
       escapeValue: false, // React already escapes values
     },
   });
+
+// Resolves once the saved locale's chunk is in place (English is instant).
+export const i18nReady: Promise<unknown> = i18nInit.then(() =>
+  savedLng === 'en' ? undefined : ensureLocale(savedLng).then(() => i18n.changeLanguage(savedLng))
+);
 
 // Sync html lang attribute
 document.documentElement.lang = getHtmlLang(savedLng);
@@ -128,7 +150,7 @@ export const setLanguage = (lng: SupportedLanguage | string, syncBackend: boolea
       body: JSON.stringify({ language: normalized }),
     }).catch(() => {});
   }
-  return i18n.changeLanguage(normalized);
+  return ensureLocale(normalized).then(() => i18n.changeLanguage(normalized));
 };
 
 // Expose global setter for native tray language switching.
