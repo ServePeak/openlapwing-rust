@@ -56,11 +56,11 @@ SwiftPM work in M5/M6 (no Xcode, no SwiftUI macros, per spec §5).
   `/v1/models` + `/v1beta/models`, 429 failover + 1-row logging, SSRF blocking,
   header sanitization, DNS-rebinding `Host` rejection.
   **Gate: `scripts/verify_contracts.sh --target go` = 100% pass.**
-- [ ] **M1 — Rust Core, SQLite WAL & Backup Parity.** Scaffold `rust/`,
+- [x] **M1 — Rust Core, SQLite WAL & Backup Parity.** Scaffold `rust/`,
   storage/SQLite split pool, `CatalogSnapshot`, `flock`, `control.sock`,
   `ListenOrReclaim`, `.lapwing-backup` crypto.
   **Gate: `cargo test` passes bidirectional Go↔Rust backup decrypt + opening
-  Go-created WAL `gateway.db` in place.**
+  Go-created WAL `gateway.db` in place. — PASS (see M1 record below).**
 - [ ] **M2 — Rust Admin API, Streaming Catalog & Security.** `axum` server,
   DNS-rebinding/token middleware, streaming `/v1/models` + `/v1beta/models`,
   paginated `/api/models`, `/api/config`, `/api/routes`, `/api/stats`,
@@ -204,3 +204,176 @@ nothing was silently weakened):
 Commits: `1301376` (branch scaffold + this checklist + spec), plus the
 oracle commit adding `scripts/contract_oracle/` + `scripts/verify_contracts.sh`
 and this M0 record (see `git log` on `feat/rust-swiftui-v2`). Not pushed.
+
+## M1 — Rust Core, SQLite WAL & Backup Parity
+
+Status: **gate PASS** (recorded below). Existing Go code untouched:
+`git diff --stat 3d93da2 HEAD -- internal cmd web` is empty; M1 adds only
+`rust/`, repo-root `.cargo/config.toml`, and three new Go helper programs
+under `scripts/contract_oracle/{dbseed,dbcheck,backupcheck}` (scripts in
+the same module may import `internal/`; no `internal/` file changed).
+
+Toolchain (verbatim, same machine as M0):
+`rustc 1.99.0 (b940084d7 2026-09-28)`, `cargo 1.99.0 (5f94df478 2026-08-27)`,
+`go version go1.27.5 darwin/amd64` (via `export PATH="/tmp/gosdk/go/bin:$PATH"`),
+Swift CLT 6.1.2 (unused in M1). Compiled lapwingd version comes from the
+repo-root `VERSION` file: `0.1.18`.
+
+Exact verification commands run for the gate record:
+
+```
+export PATH="/tmp/gosdk/go/bin:$PATH"
+cargo test --manifest-path rust/Cargo.toml
+cargo build --release --manifest-path rust/Cargo.toml
+KEEP_TMP=1 scripts/verify_contracts.sh --target go
+go build ./...
+otool -L rust/target/release/lapwingd
+```
+
+Resolved direct crates (`cargo tree --depth 1`, verbatim names/versions):
+tokio 1.55.0, axum 0.8.9, tower-http 0.6.11, bytes 1.12.2, futures-util
+0.3.34, tokio-stream 0.1.19, reqwest 0.13.5, serde 1.0.230, serde_json
+1.0.157, toml 0.8.23, arc-swap 1.9.5, lru 0.16.4, aes-gcm 0.10.3, pbkdf2
+0.12.2, sha2 0.10.9, hmac 0.12.1, rand 0.8.8, base64 0.22.1, semver 1.0.28,
+libc 0.2.192, tracing 0.1.45, rusqlite 0.41.1 (libsqlite3-sys 0.39.1).
+Release profile: `opt-level="z"`, `lto="thin"`, `codegen-units=1`,
+`strip=true`, `panic="abort"`. Binary size: **4,467,048 bytes**
+(`ls -lh` 4.3M). `otool -L` shows `/usr/lib/libsqlite3.dylib` plus only
+Security/CoreFoundation/libiconv/libSystem — no jemalloc, no MacPorts libs.
+
+Module structure (`rust/src/`): `main.rs` (daemon + `ctl` wiring, bounded
+runtime 2 workers/4 blocking/10s keep-alive), `paths.rs` (data-dir/env
+resolution mirroring `GetDefaultDataDir`), `version.rs` (SemVer port of
+`internal/server/version.go` + fail-closed `IsNewerVersion`),
+`storage.rs` (1 writer + ≤2 pooled lazy readers, all DESIGN §4 PRAGMAs,
+Go-schema `IF NOT EXISTS` ensure, event-driven idle quiescence with named
+`IDLE_QUIESCE_AFTER = 60s`), `catalog.rs` (`ArcSwap<CatalogSnapshot>`:
+contiguous arena + flat models + hash `CatalogIndex`, typed load-time
+structs only), `flock.rs` (`libc flock LOCK_EX|LOCK_NB` on
+`lapwing.lock`, 0600, pid recorded), `control.rs` (0600 `control.sock`
+line/JSON ping|health|reload|shutdown + async client),
+`reclaim.rs` (shared reqwest client pool 2/30s + HTTP/2 windows 256KiB/
+512KiB, health probe, `ListenOrReclaim`), `backup.rs` (envelope/payload
+mirrors, PBKDF2-SHA256 210k + AES-256-GCM, Go-identical validation).
+
+Verbatim `cargo test` summary (exit 0; 14 unit + 2 backup + 5 daemon +
+2 storage = **23 passed, 0 failed**):
+
+```
+running 14 tests
+test paths::tests::env_port_defaults ... ok
+test backup::tests::rfc3339_formatting ... ok
+test version::tests::semver_parse_and_compare ... ok
+test version::tests::version_channel_matches_go ... ok
+test control::tests::parse_json_and_plain_lines ... ok
+test reclaim::tests::health_payload_parsing_mirrors_go_probe ... ok
+test flock::tests::second_acquire_fails_while_first_held ... ok
+test catalog::tests::snapshot_lookup_and_arena ... ok
+test backup::tests::unencrypted_envelope_roundtrip ... ok
+test reclaim::tests::shared_client_builds ... ok
+test storage::tests::pragmas_and_file_modes ... ok
+test storage::tests::idle_quiescence_with_short_injected_timeout ... ok
+test backup::tests::iteration_bounds_checked_like_go ... ok
+test backup::tests::encrypt_decrypt_roundtrip_and_errors ... ok
+test result: ok. 14 passed; 0 failed
+running 2 tests
+test rust_decrypts_go_golden_fixture ... ok
+test rust_encrypt_go_decrypts_via_backupcheck ... ok
+test result: ok. 2 passed; 0 failed
+running 5 tests
+test ctl_without_daemon_fails_cleanly ... ok
+test control_sock_ping_reload_shutdown_round_trip ... ok
+test second_instance_same_version_refused ... ok
+test flock_refuses_second_instance_on_other_port_same_data_dir ... ok
+test reclaim_older_instance_via_control_sock ... ok
+test result: ok. 5 passed; 0 failed
+running 2 tests
+test rust_open_never_creates_real_home_lapwing ... ok
+test rust_opens_go_wal_db_in_place_and_go_sees_rust_write ... ok
+test result: ok. 2 passed; 0 failed
+```
+
+Gate evidence inside those tests: Rust decrypts the committed Go golden
+backup (17 providers / 3652 models / 25 routes, no `sk-test-*` plaintext
+in envelope bytes) and a Rust-encrypted payload is decrypted by Go
+`backupcheck` (`BACKUPCHECK OK providers=2 models=5 routes=1`, wrong
+passphrase rejected both ways); Rust opens a Go-created WAL DB in place
+(providers=17, requests=2500, signatures=1000, `journal_mode=wal`,
+`cache_size=-512`, `mmap_size=0`, db 0600/dir 0700), loads the catalog
+(17/3652/25, `oracle-chat-model` context 128000 + pricing 1.5/3.0),
+writes a `rust-wal-probe` request row that Go `dbcheck` then sees
+(2501, marker=1). Supplemental manual smoke (not a cargo test): with
+`KEEP_TMP=1` the preserved oracle DB was copied to a fresh tmp dir;
+release `lapwingd` on PORT=18499 reported
+`{"status":"ok",...,"providers":17,"models":3652,"routes":25}` and
+`ctl ping|reload|shutdown` all returned `ok:true` with the same counts
+(oracle-live DB counts before Rust: `DBCHECK OK providers=17
+requests=2517 signatures=1001 marker=0` — 2500 seeded + oracle's live traffic).
+
+Go untouched verification: `KEEP_TMP=1 scripts/verify_contracts.sh
+--target go` exit 0, `CONTRACTS GO: 52/52 PASS`;
+`export PATH="/tmp/gosdk/go/bin:$PATH"; go build ./...` OK (plus
+`go vet` on the three new helpers OK).
+
+Real `~/.lapwing` untouched: never read/copied/opened (content-checked
+nowhere; metadata only via `stat`). `gateway.db` size=10031104
+mtime=1798057647 inode=68045731 mode=600 and `config.toml` size=1001
+mtime=1798049596 inode=77177220 — identical before and after M1. All
+test/daemon runs used mktemp dirs with
+`GATEWAY_DATA_DIR`/`HOME`/`XDG_CONFIG_HOME` inside them and PORT=18499
+(the flock-refusal subprocess test additionally starts its doomed second
+instance on 18599, since by construction the port is free there).
+
+Deviations from DESIGN/task text, with reasons:
+
+1. **reqwest `http2` feature added.** DESIGN §4 lists
+   rustls/stream/json/gzip, but reqwest 0.13.5 gates
+   `http2_initial_stream_window_size`/`..._connection_window_size`
+   behind `http2`; the mandated 256KiB/512KiB windows do not compile
+   without it.
+2. **System-sqlite linking workaround (`.cargo/config.toml`).** On this
+   machine libsqlite3-sys's pkg-config probe finds MacPorts
+   `/opt/local/lib/libsqlite3` (3.54). The repo-root cargo config sets
+   `PKG_CONFIG_LIBDIR` to a nonexistent dir (+ `PKG_CONFIG_PATH=`),
+   making the probe fail so the build falls back to bare `-lsqlite3` →
+   SDK stub → `/usr/lib/libsqlite3.dylib` (that path is dyld-cache/SDK
+   provided; there is no regular file). Verified by `otool -L` from both
+   repo-root and `rust/` cwds. `bundled-sqlite` cargo feature remains
+   the explicit opt-out.
+3. **`ListenOrReclaim` has no SIGTERM/SIGKILL PID escalation** (Go
+   discovers listener PIDs via lsof and kills). M1 does cooperative
+   shutdown only: control.sock `shutdown`, then Go-compatible
+   `POST /api/gateway/stop` fallback, 4.5s bind-retry; a non-cooperative
+   older instance produces a clear manual-quit error.
+4. **Startup order is port-reclaim before flock**, so an older
+   same-data-dir instance can be asked to exit and release its flock.
+   A second instance on a *different* port with the same data dir is
+   still flock-refused (tested). `LAPWINGD_VERSION` env override exists
+   solely so tests can spawn a fake older instance from the same binary.
+5. **Cargo WAL tests seed via new Go helper `dbseed`**, which writes
+   through the real `internal/config.SaveSecretsAndProvidersToDB` +
+   `SaveConfig` (exact Go settings payload/routes) with oracle-mirror
+   counts, instead of running the full port-bound `verify_contracts.sh`
+   inside every `cargo test`. The real oracle DB is still exercised by
+   the manual KEEP_TMP smoke above.
+6. **Go helper cache passthrough.** With HOME under tmp, `go run` would
+   recompile modernc/sqlite and re-download modules per invocation
+   (~40s). `tests/common` therefore passes the toolchain's
+   GOCACHE/GOMODCACHE (queried via `go env`, as verify_contracts.sh
+   already uses the normal Go cache for builds). Gateway runtime state
+   stays fully tmp-isolated; only toolchain caches are shared.
+7. Envelope pretty JSON does not HTML-escape `<>&` like Go
+   `MarshalIndent` (serde_json difference); semantically identical and
+   Go-decryptable (proven). `tracing` is declared per spec but M1 logs
+   via `eprintln!` (no subscriber crate in the DESIGN list);
+   `bytes`/`futures-util`/`tokio-stream`/`lru` are declared for M2–M4.
+8. Reader pool: pooled readers are capped at 2 and dropped on idle
+   quiesce; if both are checked out, a transient unpooled connection
+   serves the read instead of blocking (documented in `storage.rs`).
+   `control.sock` file is left behind on clean exit and stale-removed
+   on next start when no peer answers.
+
+Commits: `4789039` scaffold+health, `e618384` storage/catalog+WAL tests,
+`e594fb5` flock/control/reclaim+daemon tests, `7049254` backup crypto+
+parity tests, plus this checklist record (see `git log`). Not pushed;
+`git status` clean at record time.
