@@ -19,7 +19,10 @@ tower-http = { version = "0.6", features = ["trace"] }
 bytes = "1"
 futures-util = "0.3"
 tokio-stream = "0.1"
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "json", "gzip"] }
+# NOTE: DESIGN §4 lists rustls/stream/json/gzip, but reqwest 0.13 gates the
+# mandated HTTP/2 window setters behind the `http2` feature; without it the
+# 256KiB/512KiB window config does not compile. `http2` is therefore added.
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "json", "gzip", "http2"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 toml = "0.8"

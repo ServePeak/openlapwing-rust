@@ -230,16 +230,48 @@ pub fn wait_health(port: u16, timeout: std::time::Duration) -> Option<(u32, Stri
     last
 }
 
-pub fn spawn_lapwingd(area: &TempArea, port: u16, version_override: Option<&str>) -> Child {
+/// Spawn lapwingd with stdout+stderr appended to a log file inside the
+/// temp area (returned path) so failing tests can show daemon output.
+pub fn spawn_lapwingd(
+    area: &TempArea,
+    port: u16,
+    version_override: Option<&str>,
+) -> (Child, PathBuf) {
+    static LOG_SEQ: AtomicU64 = AtomicU64::new(0);
     let bin = env!("CARGO_BIN_EXE_lapwingd");
+    let log_path = area
+        .root
+        .join(format!("lapwingd-{port}-{}.log", LOG_SEQ.fetch_add(1, Ordering::SeqCst)));
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .expect("open daemon log");
+    let log_err = log.try_clone().expect("clone daemon log");
     let mut cmd = Command::new(bin);
     area.apply_env(&mut cmd);
     cmd.env("PORT", port.to_string());
     if let Some(v) = version_override {
         cmd.env("LAPWINGD_VERSION", v);
     }
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    cmd.spawn().expect("spawn lapwingd")
+    cmd.stdout(Stdio::from(log)).stderr(Stdio::from(log_err));
+    (cmd.spawn().expect("spawn lapwingd"), log_path)
+}
+
+/// Run `lapwingd ctl <cmd>` as a child with the isolated env.
+pub fn run_ctl(area: &TempArea, cmd_name: &str) -> (bool, String) {
+    let bin = env!("CARGO_BIN_EXE_lapwingd");
+    let mut cmd = Command::new(bin);
+    cmd.args(["ctl", cmd_name]);
+    area.apply_env(&mut cmd);
+    cmd.env_remove("PORT");
+    let out = cmd.output().expect("run lapwingd ctl");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (out.status.success(), combined)
 }
 
 /// Poll until the child exits (or timeout). Returns exit status if exited.

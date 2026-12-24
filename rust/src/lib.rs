@@ -3,6 +3,9 @@
 //! library surface. Full HTTP API parity lands in M2+.
 
 pub mod catalog;
+pub mod control;
+pub mod flock;
 pub mod paths;
+pub mod reclaim;
 pub mod storage;
 pub mod version;
