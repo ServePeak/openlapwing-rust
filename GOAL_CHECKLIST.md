@@ -61,12 +61,12 @@ SwiftPM work in M5/M6 (no Xcode, no SwiftUI macros, per spec §5).
   `ListenOrReclaim`, `.lapwing-backup` crypto.
   **Gate: `cargo test` passes bidirectional Go↔Rust backup decrypt + opening
   Go-created WAL `gateway.db` in place. — PASS (see M1 record below).**
-- [ ] **M2 — Rust Admin API, Streaming Catalog & Security.** `axum` server,
+- [x] **M2 — Rust Admin API, Streaming Catalog & Security.** `axum` server,
   DNS-rebinding/token middleware, streaming `/v1/models` + `/v1beta/models`,
   paginated `/api/models`, `/api/config`, `/api/routes`, `/api/stats`,
   `/api/chart`, `/api/logs`, `/api/backup/*`.
   **Gate: `cargo test` passes 403 DNS-rebinding tests, 400 route-cycle test,
-  and golden catalog parity.**
+  and golden catalog parity. — PASS (see M2 record below).**
 - [ ] **M3 — Router, Metrics & OpenAI/Anthropic Adapters.** Router, metrics
   batch writer, SSRF/header guards, OpenAI Chat/Responses, Anthropic Messages.
   **Gate: contract oracle passes 100% of OpenAI, Anthropic, router, and
@@ -377,3 +377,130 @@ Commits: `4789039` scaffold+health, `e618384` storage/catalog+WAL tests,
 `e594fb5` flock/control/reclaim+daemon tests, `7049254` backup crypto+
 parity tests, plus this checklist record (see `git log`). Not pushed;
 `git status` clean at record time.
+
+## M2 — Rust Admin API, Streaming Catalog & Security
+
+Status: **gate PASS** (recorded below). M2 adds only `rust/` changes across
+four code commits; the Go oracle stays intact (`scripts/verify_contracts.sh
+--target go` = 52/52, `go build ./...` OK).
+
+Toolchain (verbatim, same machine):
+`go version go1.27.5 darwin/amd64` (via `export PATH="/tmp/gosdk/go/bin:$PATH"`),
+`rustc 1.99.0 (b940084d7 2026-09-28)`, `cargo 1.99.0 (5f94df478 2026-08-27)`.
+Compiled lapwingd version: `0.1.18`.
+
+Exact verification commands run for the gate record:
+
+```
+export PATH="/tmp/gosdk/go/bin:$PATH"
+cargo test --manifest-path rust/Cargo.toml
+cargo build --release --manifest-path rust/Cargo.toml
+stat -f '%z bytes' rust/target/release/lapwingd
+otool -L rust/target/release/lapwingd
+go build ./...
+scripts/verify_contracts.sh --target go
+```
+
+### Verbatim `cargo test` summary (exit 0; 50 passed, 0 failed)
+
+```
+running 32 tests
+test backup::tests::rfc3339_formatting ... ok
+test device_config::tests::mask_and_masked_secret_match_go ... ok
+test device_config::tests::sanitize_active_drops_credentialess_vertex ... ok
+test control::tests::parse_json_and_plain_lines ... ok
+test device_config::tests::custom_header_validation_matches_go ... ok
+test guard::tests::admin_request_decisions ... ok
+test guard::tests::exact_host_allowlist ... ok
+test catalog::tests::snapshot_lookup_and_arena ... ok
+test backup::tests::unencrypted_envelope_roundtrip ... ok
+test guard::tests::token_file_mode_and_master_auth ... ok
+test guard::tests::origin_rules_mirror_go ... ok
+test metrics::tests::derived_tps_and_populate_rules ... ok
+test modality::tests::normalize_strips_prefixes ... ok
+test api::tests::aggregation_max_context_cheapest_and_route_min ... ok
+test paths::tests::env_port_defaults ... ok
+test modality::tests::modality_classification_mirrors_go ... ok
+test reclaim::tests::health_payload_parsing_mirrors_go_probe ... ok
+test routes::tests::indirect_cycle_named_like_go ... ok
+test routes::tests::normalize_and_effective_routes ... ok
+test flock::tests::second_acquire_fails_while_first_held ... ok
+test routes::tests::self_cycle_named_like_go ... ok
+test routes::tests::unknown_auto_and_duplicate_refs ... ok
+test guard::tests::token_written_0600_in_tmp ... ok
+test version::tests::semver_parse_and_compare ... ok
+test version::tests::version_channel_matches_go ... ok
+test reclaim::tests::shared_client_builds ... ok
+test metrics::tests::timestamp_parsing_mirrors_go ... ok
+test storage::tests::pragmas_and_file_modes ... ok
+test device_config::tests::toml_roundtrip_and_db_save ... ok
+test storage::tests::idle_quiescence_with_short_injected_timeout ... ok
+test backup::tests::iteration_bounds_checked_like_go ... ok
+test backup::tests::encrypt_decrypt_roundtrip_and_errors ... ok
+test result: ok. 32 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+
+running 0 tests (src/main.rs)
+test result: ok. 0 passed; 0 failed
+
+running 2 tests (tests/admin_config.rs)
+test routes_crud_and_models_pagination ... ok
+test config_masking_validation_and_preservation ... ok
+test result: ok. 2 passed; 0 failed
+
+running 1 test (tests/admin_guards.rs)
+test admin_token_and_dns_rebinding_guards ... ok
+test result: ok. 1 passed; 0 failed
+
+running 5 tests (tests/admin_stats_backup.rs)
+test gateway_stop_shuts_down_process ... ok
+test backup_export_preview_import_round_trip ... ok
+test logs_clear_empties_history ... ok
+test gateway_toggle_reload_and_m3_stubs ... ok
+test stats_chart_logs_and_analytics_parity ... ok
+test result: ok. 5 passed; 0 failed
+
+running 2 tests (tests/backup_parity.rs)
+test rust_decrypts_go_golden_fixture ... ok
+test rust_encrypt_go_decrypts_via_backupcheck ... ok
+test result: ok. 2 passed; 0 failed
+
+running 1 test (tests/catalog_api.rs)
+test golden_catalog_parity_openai_and_gemini ... ok
+test result: ok. 1 passed; 0 failed
+
+running 5 tests (tests/daemon_control.rs)
+test ctl_without_daemon_fails_cleanly ... ok
+test control_sock_ping_reload_shutdown_round_trip ... ok
+test flock_refuses_second_instance_on_other_port_same_data_dir ... ok
+test reclaim_older_instance_via_control_sock ... ok
+test second_instance_same_version_refused ... ok
+test result: ok. 5 passed; 0 failed
+
+running 2 tests (tests/storage_wal.rs)
+test rust_open_never_creates_real_home_lapwing ... ok
+test rust_opens_go_wal_db_in_place_and_go_sees_rust_write ... ok
+test result: ok. 2 passed; 0 failed
+
+Doc-tests lapwingd: 0 passed; 0 failed
+```
+
+Note: output above is the same run with blank lines/`Running` banners
+collapsed; per-binary counts and test names are verbatim.
+
+### Gate evidence
+
+- **403 DNS-rebinding suite:** `tests/admin_guards.rs` (`admin_token_and_dns_rebinding_guards`) plus `guard`/`device_config` unit tests cover exact Host allowlist (`127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>`), 403 for `localhost.evil.example` / `0.0.0.0` / lookalikes, per-boot 0600 `admin.token`, token-missing/wrong responses, and Origin/Sec-Fetch-Site write guard.
+- **400 route-cycle test:** `tests/admin_config.rs` covers POST `/api/config` self/indirect/unknown/auto cycle 400 with config unchanged, masked-key preservation, custom header/body validation; `routes` unit tests pin Go-identical cycle error names.
+- **Golden catalog parity:** `tests/catalog_api.rs` seeds the isolated 17-provider / 3652-model / 25-route fixture via Go `dbseed`, asserts `/v1/models` + `/v1beta/models` parity (3678 entries = 3652 models + 26 route entries), multi-provider max-context/cheapest-price aggregation, route min-context, and route-ID override precedence. `tests/admin_config.rs` verifies `/api/models` pagination (`total`, default limit 100, `limit=9999`→1000 clamp, `offset`, `has_more`, `q`, `provider`, `free`, `format=dual`, single-model lookup).
+- **Stats/chart/logs/backup/gateway:** `tests/admin_stats_backup.rs` verifies `/api/stats` (2500 seeded rows, 17 providers, 3652 models, `daily_stats` sum), `/api/chart?range=30d|7d&provider=`, `/api/logs` filters/pagination/`status=failed`/`modality=image`/`keyword`/page-size clamp, `/api/logs/analytics` summary/providers/models/series/filters + POST 405, `/api/logs/clear`, backup export/preview/import round-trip (encrypted, unencrypted no-secrets, wrong passphrase 400, short passphrase 400, invalid mode 400, GET 405), gateway toggle/reload/stop, and all M3 501 stubs.
+- **Release build:** `rust/target/release/lapwingd` = **5,608,664 bytes** (5.4M; M1 was 4,467,048 bytes). `otool -L` shows only Security.framework, CoreFoundation.framework, `/usr/lib/libsqlite3.dylib`, libiconv, libSystem — no MacPorts/Jemalloc/WebKit.
+- **Go oracle:** `scripts/verify_contracts.sh --target go` = **CONTRACTS GO: 52/52 PASS**; `go build ./...` OK. M2 commits touch only `rust/`.
+
+### M2 deviations / deferred items
+
+1. `/api/stats` omits `quota_usage` until the M3 router/pool exists (Go includes it when router is active); `frozen_providers` serializes `null` when empty to match Go's nil slice. `admin_stats_backup` pins both behaviors.
+2. M3 inference/health surfaces are registered as clearly-marked 501 JSON (`code:"not_implemented"`, "not implemented in M2 (lands in M3)"): `/api/providers/test`, `/api/providers/fetch-models`, `/api/models/test`, `/api/providers/models/status`, `/api/providers/unfreeze`, `/api/gateway/protocol-check`, `/api/check-health`, `/api/proxy/test`, `/api/models/scores`.
+3. M0 TODO #2 (save-time SSRF deny for link-local provider `base_url`) remains deferred to M3 alongside the router/media guards; M2 preserves Go behavior (save accepted, request fails at dial; media SSRF behavior unchanged).
+4. `/api/backup/preview` is implemented alongside export/import to mirror Go; `/api/models?format=dual` retains the legacy full dual-shape list for UI compatibility, while default `/api/models` is paginated (`limit` default 100, max 1000; closes M0 TODO #1).
+
+Commits: `dbfe176` admin token + host/origin guards, `5047cac` streaming `/v1/models` + `/v1beta/models`, `472f78f` `/api/config` + `/api/routes` CRUD + paginated `/api/models`, `65f50d811b` stats/chart/logs + backup HTTP + gateway control + stubs, plus this checklist record. Not pushed.
