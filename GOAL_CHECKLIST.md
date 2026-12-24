@@ -67,10 +67,10 @@ SwiftPM work in M5/M6 (no Xcode, no SwiftUI macros, per spec §5).
   `/api/chart`, `/api/logs`, `/api/backup/*`.
   **Gate: `cargo test` passes 403 DNS-rebinding tests, 400 route-cycle test,
   and golden catalog parity. — PASS (see M2 record below).**
-- [ ] **M3 — Router, Metrics & OpenAI/Anthropic Adapters.** Router, metrics
+- [x] **M3 — Router, Metrics & OpenAI/Anthropic Adapters.** Router, metrics
   batch writer, SSRF/header guards, OpenAI Chat/Responses, Anthropic Messages.
   **Gate: contract oracle passes 100% of OpenAI, Anthropic, router, and
-  failover vectors.**
+  failover vectors. — PASS (see M3 record below).**
 - [ ] **M4 — Gemini/Vertex & thoughtSignature P0 Parity.** Gemini/Vertex
   adapters + 256-entry SQLite-backed signature LRU (0 boot preload).
   **Gate: 300-turn eviction+restart replay passes AND
@@ -504,3 +504,80 @@ collapsed; per-binary counts and test names are verbatim.
 4. `/api/backup/preview` is implemented alongside export/import to mirror Go; `/api/models?format=dual` retains the legacy full dual-shape list for UI compatibility, while default `/api/models` is paginated (`limit` default 100, max 1000; closes M0 TODO #1).
 
 Commits: `dbfe176` admin token + host/origin guards, `5047cac` streaming `/v1/models` + `/v1beta/models`, `472f78f` `/api/config` + `/api/routes` CRUD + paginated `/api/models`, `65f50d811b` stats/chart/logs + backup HTTP + gateway control + stubs, plus this checklist record. Not pushed.
+
+## M3 — Router, Metrics & OpenAI/Anthropic Adapters
+
+Status: complete. Added `rust/src/router.rs` (route resolution + sticky
+affinity LRU + 429/cooldown/freeze tracking), `rust/src/adapter.rs`
+(OpenAI Chat/Responses + Anthropic Messages outbound/inbound adapters,
+provider URL resolution, upstream SSRF URL guard, remote-media placeholder,
+client-header allowlist + custom headers/body merge, usage extraction), and
+M3 wiring in `rust/src/api.rs`, `rust/src/metrics.rs`, `rust/src/main.rs`,
+`rust/src/lib.rs`.
+
+### Gate evidence
+
+Commands run (same machine, isolated temp dirs, stub upstream `:18500`,
+Rust daemon `:18499`):
+
+```
+export HOME=/Users/jia
+cargo test --manifest-path rust/Cargo.toml
+cargo build --release --manifest-path rust/Cargo.toml
+stat -f '%z bytes' rust/target/release/lapwingd
+otool -L rust/target/release/lapwingd
+# Go oracle binary built from scripts/contract_oracle/{oracle,stubupstream}
+# run directly against rust/target/debug/lapwingd with -gateway/-stub flags
+```
+
+- **`cargo test` — PASS: 62 passed, 0 failed** (44 lib unit incl. 6 router +
+  6 adapter; 2 admin_config; 1 admin_guards; 5 admin_stats_backup; 2
+  backup_parity; 1 catalog_api; 5 daemon_control; 2 storage_wal).
+- **M3 contract oracle vectors — 100% PASS** (verbatim lines from the run):
+
+```
+PASS chat-openai-content: status=200 text="oracle-chat-ok" x-provider="oracle-openai"
+PASS chat-openai-usage: prompt=11 completion=7 (stub 11/7)
+PASS chat-openai-logged-once: logs 0->1 newest_prompt=11 success=true
+PASS responses-openai: status=200 text="oracle-responses-ok" input_tokens=13
+PASS anthropic-messages: status=200 text="oracle-anthropic-ok" output_tokens=9 input_tokens=17
+PASS anthropic-count-tokens: status=200 input_tokens=3
+PASS nested-route-resolves: status=200 text="oracle-chat-ok" x-provider="oracle-openai"
+PASS failover-429-succeeds: status=200 text="oracle-chat-ok" x-provider="oracle-openai-backup"
+PASS failover-single-log-row: logs 0->1 attempts=2 newest_success=true first_outcome=rate_limited/429 last_outcome=ok
+PASS failover-stub-saw-both: stub saw 429-provider=true backup-provider=true
+PASS header-custom-passthrough: status=200 custom_header=true custom_body=true
+PASS header-forbidden-host-save-400: status=400 body={"error":"Invalid custom headers for provider oracle-openai: custom header \"Host\" is not allowed"}
+PASS header-client-allowlist: status=200 ua_forwarded=true evil_leaked=false stub_host="127.0.0.1:18500"
+PASS chat-stream-smoke: status=200 body_contains_text=true bytes=523
+PASS route-cycle-config-400 / route-cycle-self-400 / route-unknown-ref-400 / route-rejections-preserve-config
+```
+
+  Full Go oracle against the Rust daemon: **43/52 PASS**. Every M3 gate vector
+  passes; the 9 remaining failures are 8 M4/P0 items (Gemini/Vertex,
+  `thoughtSignature`, Gemini media-placeholder SSRF checks) plus
+  `api-models-smoke`, which asserts Go's legacy "ignore `limit`" behavior and
+  therefore intentionally rejects Rust's M2 pagination.
+- **Release build:** `rust/target/release/lapwingd` = **5,787,320 bytes**.
+  `otool -L` remains system-only: Security.framework, CoreFoundation.framework,
+  `/usr/lib/libsqlite3.dylib`, libiconv, libSystem.
+
+### M3 deviations / deferred items
+
+1. `/api/stats` still omits `quota_usage`; router quota usage counters
+   (`rpm/rpd/tpm/tpd`) are not yet ported. No M3 oracle vector covers them.
+2. The nine M2 admin/health 501 stubs remain stubs (manual provider/model
+   test, fetch-models, models status, unfreeze, gateway protocol-check,
+   check-health, proxy test, model scores). They are outside the M3 gate and
+   deferred to M4/M6; `tests/admin_stats_backup.rs` still pins their 501 JSON.
+3. Save-time link-local `base_url` deny remains Go behavior: config save
+   accepts it and the upstream request fails with `ssrf_blocked` at dial.
+   The media-URL placeholder is implemented in `adapter.rs`; the oracle's
+   Gemini media-SSRF vectors stay red until the M4 Gemini adapter exists.
+4. Gemini/Vertex inference returns 400 `unsupported_provider` (M4).
+5. `scripts/verify_contracts.sh --target rust` is not wired yet; M3 evidence
+   is the direct oracle run above. M4 must add the target and reconcile
+   `api-models-smoke` with the intentional M2 pagination change.
+
+Commits: M3 Rust + this record only; pre-existing uncommitted Go/web free-scope
+work was left untouched. Not pushed.
