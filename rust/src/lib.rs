@@ -2,5 +2,7 @@
 //! The binary in `main.rs` wires these together; integration tests use this
 //! library surface. Full HTTP API parity lands in M2+.
 
+pub mod catalog;
 pub mod paths;
+pub mod storage;
 pub mod version;

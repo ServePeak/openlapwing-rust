@@ -1,0 +1,17 @@
+# lapwingd must link the macOS system SQLite (/usr/lib/libsqlite3.dylib,
+# via the SDK .tbd stub), not a MacPorts/Homebrew libsqlite3 found through
+# pkg-config on this machine (/opt/local/lib, sqlite 3.54).
+#
+# libsqlite3-sys 0.39 always probes pkg-config in its linked (non-bundled)
+# build; the probe succeeds against MacPorts' sqlite3.pc. Pointing
+# PKG_CONFIG_LIBDIR at a nonexistent directory makes that probe find no
+# sqlite3.pc, so the build script falls back to a bare `-lsqlite3`, which
+# the macOS linker resolves to the SDK stub whose install name is
+# /usr/lib/libsqlite3.dylib (verify: `otool -L lapwingd | grep sqlite3`).
+# LIBSQLITE3_SYS_USE_PKG_CONFIG=0 is kept as belt-and-braces intent.
+# The `bundled-sqlite` cargo feature remains an explicit opt-out that links
+# vendored SQLite instead and ignores pkg-config entirely.
+[env]
+LIBSQLITE3_SYS_USE_PKG_CONFIG = { value = "0", force = true }
+PKG_CONFIG_LIBDIR = { value = "/nonexistent-lapwing-pkg-config-libdir", force = true }
+PKG_CONFIG_PATH = { value = "", force = true }
