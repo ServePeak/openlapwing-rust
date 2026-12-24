@@ -1,6 +1,7 @@
 //! lapwingd library: M1 core (storage, catalog, control IPC, backup crypto).
 //! The binary in `main.rs` wires these together; integration tests use this
 //! library surface. Full HTTP API parity lands in M2+.
+pub mod adapter;
 
 pub mod admin;
 pub mod api;
@@ -9,6 +10,7 @@ pub mod catalog;
 pub mod control;
 pub mod device_config;
 pub mod flock;
+pub mod router;
 pub mod metrics;
 pub mod guard;
 pub mod modality;

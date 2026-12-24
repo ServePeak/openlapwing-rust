@@ -214,7 +214,9 @@ fn main() {
             }
         });
 
-        // 5) HTTP API (M2: guards + streaming catalog + admin endpoints).
+        // 5) HTTP API (M2 admin + M3 inference/router/metrics).
+        let router_state = Arc::new(lapwingd::router::RouterState::new());
+        let metrics_writer = Arc::new(lapwingd::metrics::MetricsWriter::spawn(Arc::clone(&pool)));
         let state = lapwingd::api::ApiState {
             version: version.clone(),
             port,
@@ -226,6 +228,9 @@ fn main() {
             data_dir: data_dir.clone(),
             device: Arc::clone(&device),
             write_lock: Arc::new(std::sync::Mutex::new(())),
+            upstream_client: client.clone(),
+            router: router_state,
+            metrics: metrics_writer,
             shutdown_tx,
         };
         let app = lapwingd::api::build_router(state, Arc::clone(&tracker));

@@ -54,6 +54,9 @@ pub struct ApiState {
     pub device: Arc<RwLock<crate::device_config::DeviceConfig>>,
     /// Serializes config/routes writes (Go configWriteMu).
     pub write_lock: Arc<Mutex<()>>,
+    pub upstream_client: reqwest::Client,
+    pub router: Arc<crate::router::RouterState>,
+    pub metrics: Arc<crate::metrics::MetricsWriter>,
     pub shutdown_tx: watch::Sender<bool>,
 }
 
@@ -407,6 +410,14 @@ pub fn build_router(state: ApiState, tracker: Arc<ActivityTracker>) -> Router {
         .route("/api/providers/models/status", any(crate::admin::stub_models_status))
         .route("/api/models/test", any(crate::admin::stub_models_test))
         .route("/api/models/scores", any(crate::admin::stub_models_scores))
+        .route("/v1/chat/completions", any(chat_completions))
+        .route("/chat/completions", any(chat_completions))
+        .route("/v1/responses", any(responses_inference))
+        .route("/responses", any(responses_inference))
+        .route("/v1/messages", any(messages_inference))
+        .route("/messages", any(messages_inference))
+        .route("/v1/messages/count_tokens", any(messages_count_tokens))
+        .route("/messages/count_tokens", any(messages_count_tokens))
         .route("/v1/models", any(list_openai))
         .route("/v1/models/{*id}", any(single_openai))
         .route("/v1beta/models", any(list_gemini))
@@ -2613,6 +2624,541 @@ async fn api_models_single(
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     single_openai(State(state), method, Path(id), Query(q)).await
+}
+
+// ---------------------------------------------------------------------------
+// M3 inference endpoints (OpenAI Chat/Responses, Anthropic Messages)
+// ---------------------------------------------------------------------------
+
+use crate::adapter::{self, Protocol};
+use crate::metrics::{AttemptRecord, NewRequestRecord};
+
+fn inference_error(status: u16, message: &str, typ: &str, code: &str) -> Response {
+    let status_code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (
+        status_code,
+        Json(serde_json::json!({
+            "error": {
+                "message": message,
+                "type": typ,
+                "code": code,
+            }
+        })),
+    )
+        .into_response()
+}
+
+fn model_from_body(body: &serde_json::Value, cfg: &crate::device_config::DeviceConfig) -> String {
+    if let Some(m) = body.get("model").and_then(|v| v.as_str()) {
+        if !m.trim().is_empty() {
+            return m.trim().to_string();
+        }
+    }
+    if !cfg.default_model.trim().is_empty() {
+        return cfg.default_model.trim().to_string();
+    }
+    "auto".to_string()
+}
+
+fn target_provider_from(
+    headers: &HeaderMap,
+    body: &serde_json::Value,
+) -> Option<String> {
+    for name in ["x-target-provider", "x-provider", "x-gateway-provider"] {
+        if let Some(v) = header_str(headers, name) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    for key in ["target_provider", "provider"] {
+        if let Some(v) = body.get(key).and_then(|v| v.as_str()) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn affinity_key_from(headers: &HeaderMap, body: &serde_json::Value) -> String {
+    for name in ["x-opencode-session", "x-session-id", "x-gateway-session"] {
+        if let Some(v) = header_str(headers, name) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    if let Some(v) = body
+        .get("metadata")
+        .and_then(|m| m.get("session_id").or_else(|| m.get("session")))
+        .and_then(|v| v.as_str())
+    {
+        if !v.trim().is_empty() {
+            return v.trim().to_string();
+        }
+    }
+    // Deterministic first-user-message fingerprint (Go affinity baseKey).
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut found = false;
+    if let Some(msgs) = body.get("messages").and_then(|v| v.as_array()) {
+        for m in msgs {
+            if m.get("role").and_then(|v| v.as_str()) == Some("user") {
+                m.get("content").map(|c| c.to_string()).unwrap_or_default().hash(&mut hasher);
+                found = true;
+                break;
+            }
+        }
+    } else if let Some(input) = body.get("input") {
+        input.to_string().hash(&mut hasher);
+        found = true;
+    }
+    if found {
+        format!("first:{:x}", hasher.finish())
+    } else {
+        String::new()
+    }
+}
+
+fn client_name_from(headers: &HeaderMap) -> String {
+    for name in ["x-client", "x-lapwing-client", "user-agent"] {
+        if let Some(v) = header_str(headers, name) {
+            let t = v.trim();
+            if !t.is_empty() {
+                return t.chars().take(64).collect();
+            }
+        }
+    }
+    "Unknown".to_string()
+}
+
+async fn handle_inference(
+    state: ApiState,
+    headers: HeaderMap,
+    inbound: Protocol,
+    body: Bytes,
+) -> Response {
+    let json_body: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return inference_error(
+                400,
+                &format!("invalid JSON request body: {e}"),
+                "invalid_request_error",
+                "invalid_request",
+            )
+        }
+    };
+    if !json_body.is_object() {
+        return inference_error(
+            400,
+            "request body must be a JSON object",
+            "invalid_request_error",
+            "invalid_request",
+        );
+    }
+
+    let snap = state.snapshot();
+    let cfg = state.device();
+    let requested_model = model_from_body(&json_body, &cfg);
+    let target_provider = target_provider_from(&headers, &json_body);
+    let no_fallback = header_str(&headers, "x-no-fallback")
+        .map(|v| v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+        || header_str(&headers, "x-test")
+            .map(|v| v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+    let affinity_key = affinity_key_from(&headers, &json_body);
+    let client = client_name_from(&headers);
+
+    let candidates = match crate::router::resolve_candidates(
+        &snap,
+        &state.router,
+        &cfg,
+        &requested_model,
+        target_provider.as_deref(),
+        no_fallback,
+        &affinity_key,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            let status = e.status();
+            let typ = if status == 429 { "rate_limit_error" } else { "invalid_request_error" };
+            let code = match e {
+                crate::router::ResolveError::AllFrozen(_) => "rate_limit_frozen",
+                _ => "model_not_found",
+            };
+            return inference_error(status, &e.message(), typ, code);
+        }
+    };
+
+    let start_all = std::time::Instant::now();
+    let mut attempts: Vec<AttemptRecord> = Vec::new();
+    let mut last_error: Option<(u16, String, String)> = None;
+
+    for (idx, cand) in candidates.iter().enumerate() {
+        let ordinal = (idx + 1) as i64;
+        let Some(provider) = snap.provider_by_name(&cand.provider) else {
+            last_error = Some((502, format!("provider {} disappeared", cand.provider), "upstream_error".into()));
+            continue;
+        };
+        let prepared = match adapter::prepare_request(
+            &snap,
+            provider,
+            &cand.model,
+            inbound,
+            &json_body,
+            &headers,
+        ) {
+            Ok(p) => p,
+            Err(msg) => {
+                let outcome = if msg.contains("blocked") {
+                    "ssrf_blocked"
+                } else if msg.contains("not implemented") {
+                    "unsupported_provider"
+                } else {
+                    "invalid_request"
+                };
+                attempts.push(AttemptRecord {
+                    ordinal,
+                    provider: cand.provider.clone(),
+                    model: cand.model.clone(),
+                    outcome: outcome.to_string(),
+                    status_code: 0,
+                    duration_ms: 0,
+                    error_summary: msg.chars().take(200).collect(),
+                });
+                let status = if outcome == "unsupported_provider" { 400 } else { 502 };
+                last_error = Some((status, msg, outcome.to_string()));
+                break;
+            }
+        };
+        let body_bytes = match serde_json::to_vec(&prepared.body) {
+            Ok(b) => b,
+            Err(e) => {
+                last_error = Some((400, e.to_string(), "invalid_request".into()));
+                break;
+            }
+        };
+        let attempt_start = std::time::Instant::now();
+        let mut rb = state
+            .upstream_client
+            .post(&prepared.url)
+            .body(body_bytes)
+            .timeout(std::time::Duration::from_secs(120));
+        rb = match adapter::apply_headers(rb, &prepared.headers) {
+            Ok(b) => b,
+            Err(e) => {
+                last_error = Some((400, e, "invalid_request".into()));
+                break;
+            }
+        };
+        let resp = match rb.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                let dur = attempt_start.elapsed().as_millis() as i64;
+                let msg = format!("upstream request failed: {e}");
+                attempts.push(AttemptRecord {
+                    ordinal,
+                    provider: cand.provider.clone(),
+                    model: cand.model.clone(),
+                    outcome: "upstream_error".to_string(),
+                    status_code: 502,
+                    duration_ms: dur,
+                    error_summary: msg.chars().take(200).collect(),
+                });
+                last_error = Some((502, msg, "upstream_error".into()));
+                if idx + 1 < candidates.len() && !no_fallback && target_provider.is_none() {
+                    continue;
+                }
+                break;
+            }
+        };
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            let text = resp.text().await.unwrap_or_default();
+            let err = adapter::classify_upstream_status(status, &text);
+            if status == 429 {
+                state.router.record_rate_limit(&cand.provider, &cand.model);
+            }
+            let dur = attempt_start.elapsed().as_millis() as i64;
+            attempts.push(AttemptRecord {
+                ordinal,
+                provider: cand.provider.clone(),
+                model: cand.model.clone(),
+                outcome: err.outcome.clone(),
+                status_code: status as i64,
+                duration_ms: dur,
+                error_summary: err.message.chars().take(200).collect(),
+            });
+            last_error = Some((
+                adapter::adapter_error_status(&err),
+                err.message.clone(),
+                err.outcome.clone(),
+            ));
+            let can_failover = err.retryable
+                && idx + 1 < candidates.len()
+                && !no_fallback
+                && target_provider.is_none();
+            if can_failover {
+                continue;
+            }
+            break;
+        }
+
+        // ---- success ----
+        let dur = attempt_start.elapsed().as_millis() as i64;
+        attempts.push(AttemptRecord {
+            ordinal,
+            provider: cand.provider.clone(),
+            model: cand.model.clone(),
+            outcome: "ok".to_string(),
+            status_code: status as i64,
+            duration_ms: dur,
+            error_summary: String::new(),
+        });
+        let provider_name = cand.provider.clone();
+        let model_name = cand.model.clone();
+        state
+            .router
+            .record_affinity(&affinity_key, &provider_name, &model_name);
+
+        if prepared.stream {
+            use futures_util::StreamExt;
+            let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(16);
+            let metrics = Arc::clone(&state.metrics);
+            let router = Arc::clone(&state.router);
+            let kind = prepared.kind;
+            let attempts_task = attempts.clone();
+            let requested_task = requested_model.clone();
+            let client_task = client.clone();
+            let affinity_task = affinity_key.clone();
+            let start_task = start_all;
+            let provider_task = provider_name.clone();
+            let model_task = model_name.clone();
+            tokio::spawn(async move {
+                let mut stream = resp.bytes_stream();
+                let mut acc: Vec<u8> = Vec::new();
+                let mut ttft_ms: i64 = 0;
+                while let Some(item) = stream.next().await {
+                    match item {
+                        Ok(chunk) => {
+                            if ttft_ms == 0 {
+                                ttft_ms = start_task.elapsed().as_millis() as i64;
+                            }
+                            if acc.len() < (1 << 20) {
+                                acc.extend_from_slice(&chunk);
+                            }
+                            if tx.send(Ok(chunk)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx
+                                .send(Err(std::io::Error::new(
+                                    std::io::ErrorKind::Other,
+                                    e.to_string(),
+                                )))
+                                .await;
+                            break;
+                        }
+                    }
+                }
+                let usage = adapter::extract_stream_usage(kind, &acc);
+                let duration_total = start_task.elapsed().as_millis() as i64;
+                router.record_affinity(&affinity_task, &provider_task, &model_task);
+                metrics.record(NewRequestRecord {
+                    timestamp_epoch: crate::metrics::now_epoch(),
+                    client: client_task,
+                    requested_model: requested_task,
+                    provider: provider_task,
+                    model: model_task,
+                    prompt_tokens: usage.prompt_tokens,
+                    completion_tokens: usage.completion_tokens,
+                    cached_tokens: usage.cached_tokens,
+                    reasoning_tokens: usage.reasoning_tokens,
+                    duration_ms: duration_total,
+                    ttft_ms,
+                    status_code: 200,
+                    success: true,
+                    error_msg: String::new(),
+                    attempts: attempts_task,
+                    modality: "chat".to_string(),
+                    media_count: 0,
+                    task_id: String::new(),
+                });
+            });
+            let body_stream = Body::from_stream(
+                tokio_stream::wrappers::ReceiverStream::new(rx),
+            );
+            let mut builder = Response::builder()
+                .status(200)
+                .header("content-type", "text/event-stream")
+                .header("cache-control", "no-cache")
+                .header("x-provider", &provider_name)
+                .header("x-gateway-upstream", &provider_name)
+                .header("x-gateway-model", &model_name);
+            if let Ok(v) = HeaderValue::from_str(&provider_name) {
+                builder = builder.header("x-provider", v);
+            }
+            return builder.body(body_stream).unwrap_or_else(|_| {
+                inference_error(502, "failed to build streaming response", "server_error", "upstream_error")
+            });
+        }
+
+        let raw = match resp.bytes().await {
+            Ok(b) => b,
+            Err(e) => {
+                let msg = format!("read upstream response: {e}");
+                last_error = Some((502, msg, "upstream_error".into()));
+                break;
+            }
+        };
+        let upstream_json: serde_json::Value =
+            serde_json::from_slice(&raw).unwrap_or(serde_json::Value::Null);
+        let usage = adapter::extract_usage(prepared.kind, &upstream_json);
+        let same_protocol = matches!(
+            (inbound, prepared.kind),
+            (Protocol::Chat, adapter::UpstreamKind::OpenAiChat)
+                | (Protocol::Responses, adapter::UpstreamKind::OpenAiResponses)
+                | (Protocol::Messages, adapter::UpstreamKind::Anthropic)
+        );
+        let out_bytes: Vec<u8> = if same_protocol {
+            raw.to_vec()
+        } else {
+            serde_json::to_vec(&adapter::convert_response(
+                prepared.kind,
+                inbound,
+                &upstream_json,
+            ))
+            .unwrap_or_else(|_| raw.to_vec())
+        };
+        let duration_total = start_all.elapsed().as_millis() as i64;
+        state.metrics.record(NewRequestRecord {
+            timestamp_epoch: crate::metrics::now_epoch(),
+            client,
+            requested_model,
+            provider: provider_name.clone(),
+            model: model_name.clone(),
+            prompt_tokens: usage.prompt_tokens,
+            completion_tokens: usage.completion_tokens,
+            cached_tokens: usage.cached_tokens,
+            reasoning_tokens: usage.reasoning_tokens,
+            duration_ms: duration_total,
+            ttft_ms: 0,
+            status_code: status as i64,
+            success: true,
+            error_msg: String::new(),
+            attempts,
+            modality: "chat".to_string(),
+            media_count: 0,
+            task_id: String::new(),
+        });
+        let mut builder = Response::builder()
+            .status(status)
+            .header("content-type", "application/json")
+            .header("x-gateway-model", &model_name);
+        if let Ok(v) = HeaderValue::from_str(&provider_name) {
+            builder = builder
+                .header("x-provider", v.clone())
+                .header("x-gateway-upstream", v);
+        }
+        return builder.body(Body::from(out_bytes)).unwrap_or_else(|_| {
+            inference_error(502, "failed to build response", "server_error", "upstream_error")
+        });
+    }
+
+    // No candidate succeeded: log one failed row and return a structured error.
+    let (status, message, code) = last_error.unwrap_or_else(|| {
+        (
+            502,
+            "no upstream candidate succeeded".to_string(),
+            "upstream_error".to_string(),
+        )
+    });
+    let duration_total = start_all.elapsed().as_millis() as i64;
+    let last_provider = attempts.last().map(|a| a.provider.clone()).unwrap_or_default();
+    let last_model = attempts.last().map(|a| a.model.clone()).unwrap_or_default();
+    state.metrics.record(NewRequestRecord {
+        timestamp_epoch: crate::metrics::now_epoch(),
+        client,
+        requested_model,
+        provider: last_provider,
+        model: last_model,
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        cached_tokens: 0,
+        reasoning_tokens: 0,
+        duration_ms: duration_total,
+        ttft_ms: 0,
+        status_code: status as i64,
+        success: false,
+        error_msg: message.clone(),
+        attempts,
+        modality: "chat".to_string(),
+        media_count: 0,
+        task_id: String::new(),
+    });
+    let typ = if status == 429 {
+        "rate_limit_error"
+    } else if status >= 500 {
+        "server_error"
+    } else {
+        "invalid_request_error"
+    };
+    inference_error(status, &message, typ, &code)
+}
+
+async fn chat_completions(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    handle_inference(state, headers, Protocol::Chat, body).await
+}
+
+async fn responses_inference(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    handle_inference(state, headers, Protocol::Responses, body).await
+}
+
+async fn messages_inference(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    handle_inference(state, headers, Protocol::Messages, body).await
+}
+
+async fn messages_count_tokens(
+    State(_state): State<ApiState>,
+    body: Bytes,
+) -> Response {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return inference_error(
+            400,
+            "invalid JSON request body",
+            "invalid_request_error",
+            "invalid_request",
+        );
+    };
+    if !v.is_object() {
+        return inference_error(
+            400,
+            "request body must be a JSON object",
+            "invalid_request_error",
+            "invalid_request",
+        );
+    }
+    let n = adapter::usage_prompt_tokens(&v);
+    (StatusCode::OK, Json(serde_json::json!({"input_tokens": n}))).into_response()
 }
 
 #[cfg(test)]

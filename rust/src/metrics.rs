@@ -291,10 +291,10 @@ pub struct AttemptRecord {
     pub provider: String,
     pub model: String,
     pub outcome: String,
-    #[serde(skip_serializing_if = "is_zero_i64")]
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub status_code: i64,
     pub duration_ms: i64,
-    #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub error_summary: String,
 }
 
@@ -1924,6 +1924,185 @@ pub fn clear_logs(pool: &StoragePool) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     Ok(())
 }
+// ---------------------------------------------------------------------------
+// Request recording (M3): one `requests` row per logical request across
+// failover attempts, plus a batched writer (channel cap 512) over the
+// existing single SQLite writer connection.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct NewRequestRecord {
+    pub timestamp_epoch: i64,
+    pub client: String,
+    pub requested_model: String,
+    pub provider: String,
+    pub model: String,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub cached_tokens: i64,
+    pub reasoning_tokens: i64,
+    pub duration_ms: i64,
+    pub ttft_ms: i64,
+    pub status_code: i64,
+    pub success: bool,
+    pub error_msg: String,
+    pub attempts: Vec<AttemptRecord>,
+    pub modality: String,
+    pub media_count: i64,
+    pub task_id: String,
+}
+
+fn sqlite_local_datetime(epoch: i64) -> (String, String, String) {
+    let offset = local_offset(epoch);
+    let (y, mo, d, h, mi, s) = civil_from_epoch(epoch + offset);
+    (
+        format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}"),
+        format!("{y:04}-{mo:02}-{d:02}"),
+        format!("{h:02}:00"),
+    )
+}
+
+fn insert_one_request(conn: &Connection, rec: &NewRequestRecord) -> rusqlite::Result<()> {
+    let (ts, date, hour) = sqlite_local_datetime(rec.timestamp_epoch);
+    let total = rec.prompt_tokens + rec.completion_tokens;
+    let cache_hit = if rec.cached_tokens > 0 { 1 } else { 0 };
+    let status = if rec.status_code == 0 {
+        if rec.success { 200 } else { 500 }
+    } else {
+        rec.status_code
+    };
+    let attempts_json = if rec.attempts.is_empty() {
+        String::new()
+    } else {
+        serde_json::to_string(&rec.attempts).unwrap_or_default()
+    };
+    let modality = if rec.modality.is_empty() { "chat".to_string() } else { rec.modality.clone() };
+    conn.execute(
+        "INSERT INTO requests \
+         (timestamp, date, hour, client, requested_model, provider, model, prompt_tokens, completion_tokens, cached_tokens, cache_hit, reasoning_tokens, total_tokens, duration_ms, success, error_msg, ttft_ms, status_code, source, attempts_json, modality, media_count, task_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, 'gateway', ?19, ?20, ?21, ?22)",
+        rusqlite::params![
+            ts,
+            date,
+            hour,
+            rec.client,
+            rec.requested_model,
+            rec.provider,
+            rec.model,
+            rec.prompt_tokens,
+            rec.completion_tokens,
+            rec.cached_tokens,
+            cache_hit,
+            rec.reasoning_tokens,
+            total,
+            rec.duration_ms,
+            if rec.success { 1 } else { 0 },
+            rec.error_msg,
+            rec.ttft_ms,
+            status,
+            attempts_json,
+            modality,
+            rec.media_count,
+            rec.task_id,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Synchronous insert helper (used by tests and channel-full fallback).
+pub fn insert_request_sync(pool: &StoragePool, rec: &NewRequestRecord) -> Result<(), String> {
+    pool.with_writer(|conn| insert_one_request(conn, rec))
+        .map_err(|e| e.to_string())
+}
+
+fn insert_request_batch(pool: &StoragePool, batch: &[NewRequestRecord]) -> Result<(), String> {
+    pool.with_writer(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        for rec in batch {
+            insert_one_request(&tx, rec)?;
+        }
+        tx.commit()?;
+        Ok(())
+    })
+    .map_err(|e| e.to_string())
+}
+
+/// Batched request writer: channel capacity 512 (DESIGN §3), flushed
+/// immediately as batches become available on the existing writer thread.
+pub struct MetricsWriter {
+    tx: tokio::sync::mpsc::Sender<NewRequestRecord>,
+    pool: std::sync::Arc<StoragePool>,
+}
+
+pub const METRICS_CHANNEL_CAP: usize = 512;
+
+impl MetricsWriter {
+    pub fn spawn(pool: std::sync::Arc<StoragePool>) -> Self {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<NewRequestRecord>(METRICS_CHANNEL_CAP);
+        let pool_task = std::sync::Arc::clone(&pool);
+        tokio::spawn(async move {
+            while let Some(first) = rx.recv().await {
+                let mut batch = Vec::with_capacity(32);
+                batch.push(first);
+                while batch.len() < 64 {
+                    match rx.try_recv() {
+                        Ok(rec) => batch.push(rec),
+                        Err(_) => break,
+                    }
+                }
+                let pool_batch = std::sync::Arc::clone(&pool_task);
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Err(e) = insert_request_batch(&pool_batch, &batch) {
+                        eprintln!("[metrics] batch insert failed: {e}");
+                    }
+                })
+                .await;
+            }
+        });
+        Self { tx, pool }
+    }
+
+    /// Non-blocking enqueue; if the channel is full, fall back to a
+    /// blocking insert on the tokio blocking pool so no request row is lost.
+    pub fn record(&self, rec: NewRequestRecord) {
+        let pool = std::sync::Arc::clone(&self.pool);
+        match self.tx.try_send(rec) {
+            Ok(()) => {}
+            Err(tokio::sync::mpsc::error::TrySendError::Full(rec)) => {
+                tokio::spawn(async move {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = insert_request_sync(&pool, &rec);
+                    })
+                    .await;
+                });
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
+        }
+    }
+}
+
+impl std::fmt::Debug for MetricsWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MetricsWriter")
+            .field("channel_capacity", &METRICS_CHANNEL_CAP)
+            .field("closed", &self.tx.is_closed())
+            .finish()
+    }
+}
+
+pub fn request_attempt_outcome_for_status(status: u16) -> &'static str {
+    match status {
+        429 => "rate_limited",
+        401 | 403 => "auth_error",
+        500..=599 => "upstream_error",
+        _ => "invalid_request",
+    }
+}
+
+pub fn insert_request_row_for_test(pool: &StoragePool, rec: &NewRequestRecord) {
+    insert_request_sync(pool, rec).expect("insert request row");
+}
+
 
 #[cfg(test)]
 mod tests {
