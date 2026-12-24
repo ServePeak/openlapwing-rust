@@ -257,6 +257,9 @@ pub struct ModelEntry {
     pub currency: StrRef,
     /// Effective free flag precomputed at load (model > provider > None).
     pub free: Option<bool>,
+    /// Per-model `model_free` entry only (None = inherit provider level).
+    /// Added in M2 so GET /api/config can reconstruct the original map.
+    pub model_free: Option<bool>,
     pub quota: Option<QuotaSpec>,
     pub available: bool,
     pub disabled: bool,
@@ -264,6 +267,32 @@ pub struct ModelEntry {
     pub error: StrRef,
     pub updated_at: i64,
     pub supports_vision: Option<bool>,
+    /// Whether a `model_status` entry existed at load (M2: distinguishes
+    /// "no health record" from a zero-valued record, like Go map lookup).
+    pub has_health: bool,
+    /// Whether a `model_pricing` entry existed at load.
+    pub has_price: bool,
+}
+
+/// One provider's contribution to an aggregated (cross-provider) model.
+/// Precomputed at snapshot build (M2) so catalog listing streams from the
+/// index with no per-request HashMap grouping.
+#[derive(Clone)]
+pub struct AggContrib {
+    pub provider_idx: u32,
+    pub model_idx: u32,
+    /// Provider is active AND has required credentials (Go `provActive`).
+    pub prov_active: bool,
+    /// Go `effAvail` for this (provider, model) pair.
+    pub eff_avail: bool,
+}
+
+/// All provider contributions for one distinct model id, in first-appearance
+/// order (provider order, then model order within the provider).
+#[derive(Clone)]
+pub struct AggregatedModel {
+    pub id: StrRef,
+    pub contribs: Vec<AggContrib>,
 }
 
 impl ModelEntry {
@@ -296,7 +325,45 @@ pub struct CatalogSnapshot {
     models: Vec<ModelEntry>,
     routes: Vec<RouteData>,
     active_providers: Vec<StrRef>,
+    /// True when ActiveProviders was nil in Go terms (all providers active).
+    active_implicit_all: bool,
+    /// Cross-provider aggregated models in first-appearance order (M2).
+    aggregated: Vec<AggregatedModel>,
     index: CatalogIndex,
+}
+
+/// Go `ProviderConfig.HasRequiredCredentials` on plain strings
+/// (internal/config/config.go:366).
+pub fn has_required_credentials(
+    provider_type: &str,
+    name: &str,
+    auth_type: &str,
+    api_key: &str,
+    credentials_json: &str,
+) -> bool {
+    let typ = provider_type.trim().to_lowercase();
+    let nm = name.trim().to_lowercase();
+    let is_vertex = typ == "gcp_vertex_ai" || typ == "vertex_ai" || typ == "gcp" || nm == "gcp" || nm.starts_with("gcp-");
+    if is_vertex {
+        if effective_auth_type_str(auth_type, api_key, credentials_json) == "credentials_json" {
+            return !credentials_json.trim().is_empty();
+        }
+        return !api_key.trim().is_empty();
+    }
+    true
+}
+
+/// Go `ProviderConfig.EffectiveAuthType` on plain strings.
+pub fn effective_auth_type_str(auth_type: &str, api_key: &str, credentials_json: &str) -> &'static str {
+    if auth_type.trim().eq_ignore_ascii_case("credentials_json") {
+        "credentials_json"
+    } else if auth_type.trim().eq_ignore_ascii_case("api_key") {
+        "api_key"
+    } else if !credentials_json.trim().is_empty() && api_key.trim().is_empty() {
+        "credentials_json"
+    } else {
+        "api_key"
+    }
 }
 
 impl fmt::Debug for CatalogSnapshot {
@@ -329,6 +396,16 @@ impl CatalogSnapshot {
     }
 
     pub fn build(rows: Vec<ProviderRow>, active_providers: Vec<String>, routes: Vec<RouteData>) -> Self {
+        Self::build_with_active(rows, Some(active_providers), routes)
+    }
+
+    /// `active_providers = None` means Go-nil ActiveProviders (all providers
+    /// implicitly active); `Some(list)` is the explicit list (possibly empty).
+    pub fn build_with_active(
+        rows: Vec<ProviderRow>,
+        active_providers: Option<Vec<String>>,
+        routes: Vec<RouteData>,
+    ) -> Self {
         let mut arena = ArenaBuilder { buf: String::new() };
         let mut providers: Vec<ProviderEntry> = Vec::with_capacity(rows.len());
         let mut models: Vec<ModelEntry> = Vec::new();
@@ -373,6 +450,7 @@ impl CatalogSnapshot {
                     output_per_1m: price.and_then(|p| p.output_per_1m),
                     currency: arena.intern(price.map(|p| p.currency.as_str()).unwrap_or("")),
                     free: s.effective_model_free(model_id),
+                    model_free: s.model_free.get(model_id).copied(),
                     quota: s.model_quotas.get(model_id).cloned(),
                     available: health.map(|h| h.available).unwrap_or(false),
                     disabled: health.map(|h| h.disabled).unwrap_or(false),
@@ -380,6 +458,8 @@ impl CatalogSnapshot {
                     error: arena.intern(health.map(|h| h.error.as_str()).unwrap_or("")),
                     updated_at: health.map(|h| h.updated_at).unwrap_or(0),
                     supports_vision: health.and_then(|h| h.supports_vision),
+                    has_health: health.is_some(),
+                    has_price: price.is_some(),
                 };
                 models.push(entry);
                 index.by_model.entry(fnv1a64(model_id)).or_default().push(midx);
@@ -412,13 +492,80 @@ impl CatalogSnapshot {
             });
         }
 
-        let active: Vec<StrRef> = active_providers.iter().map(|a| arena.intern(a)).collect();
+        let active: Vec<StrRef> = active_providers
+            .as_ref()
+            .map(|list| list.iter().map(|a| arena.intern(a)).collect())
+            .unwrap_or_default();
+
+        // Cross-provider aggregation (build-time grouping into CatalogIndex;
+        // request handlers stream from this with no per-request HashMap).
+        // Mirrors Go handleModels aggregation inputs: provActive (active +
+        // credentials) and effAvail (multimodal vs verified-available).
+        let mut aggregated: Vec<AggregatedModel> = Vec::new();
+        let mut group_index: HashMap<u64, Vec<usize>> = HashMap::new();
+        for (midx, m) in models.iter().enumerate() {
+            let (off, len) = (m.id.0 as usize, m.id.1 as usize);
+            let id_str: &str = arena.buf.get(off..off + len).unwrap_or("");
+            let prov = &providers[m.provider_idx as usize];
+            let (poff, plen) = (prov.name.0 as usize, prov.name.1 as usize);
+            let pname: &str = arena.buf.get(poff..poff + plen).unwrap_or("");
+            let is_active = match &active_providers {
+                None => true,
+                Some(list) => list.iter().any(|a| a.trim().eq_ignore_ascii_case(pname.trim())),
+            };
+            let (toff, tlen) = (prov.provider_type.0 as usize, prov.provider_type.1 as usize);
+            let (aoff, alen) = (prov.auth_type.0 as usize, prov.auth_type.1 as usize);
+            let (koff, klen) = (prov.api_key.0 as usize, prov.api_key.1 as usize);
+            let (coff, clen) = (prov.credentials_json.0 as usize, prov.credentials_json.1 as usize);
+            let prov_active = is_active
+                && has_required_credentials(
+                    arena.buf.get(toff..toff + tlen).unwrap_or(""),
+                    pname,
+                    arena.buf.get(aoff..aoff + alen).unwrap_or(""),
+                    arena.buf.get(koff..koff + klen).unwrap_or(""),
+                    arena.buf.get(coff..coff + clen).unwrap_or(""),
+                );
+            let eff_avail = if crate::modality::is_supported_multimodal_model_name(id_str) {
+                prov_active && !m.disabled
+            } else {
+                prov_active && m.available && !m.disabled
+            };
+            let contrib = AggContrib {
+                provider_idx: m.provider_idx,
+                model_idx: midx as u32,
+                prov_active,
+                eff_avail,
+            };
+            let h = fnv1a64(id_str);
+            let mut found: Option<usize> = None;
+            if let Some(cands) = group_index.get(&h) {
+                for &gi in cands {
+                    let g = &aggregated[gi];
+                    let (goff, glen) = (g.id.0 as usize, g.id.1 as usize);
+                    if arena.buf.get(goff..goff + glen).unwrap_or("") == id_str {
+                        found = Some(gi);
+                        break;
+                    }
+                }
+            }
+            match found {
+                Some(gi) => aggregated[gi].contribs.push(contrib),
+                None => {
+                    let gi = aggregated.len();
+                    aggregated.push(AggregatedModel { id: m.id, contribs: vec![contrib] });
+                    group_index.entry(h).or_default().push(gi);
+                }
+            }
+        }
+
         Self {
             arena: arena.buf,
             providers,
             models,
             routes,
             active_providers: active,
+            active_implicit_all: active_providers.is_none(),
+            aggregated,
             index,
         }
     }
@@ -458,6 +605,48 @@ impl CatalogSnapshot {
     }
     pub fn active_provider_names(&self) -> Vec<&str> {
         self.active_providers.iter().map(|r| self.arena_str(*r)).collect()
+    }
+    /// Go-nil ActiveProviders when implicit-all, else the explicit list.
+    pub fn active_providers_opt(&self) -> Option<Vec<String>> {
+        if self.active_implicit_all {
+            None
+        } else {
+            Some(self.active_provider_names().iter().map(|s| s.to_string()).collect())
+        }
+    }
+    pub fn active_implicit_all(&self) -> bool {
+        self.active_implicit_all
+    }
+    /// Go `IsProviderNameActive` (case-insensitive; nil list = all active).
+    pub fn is_provider_active(&self, name: &str) -> bool {
+        if self.active_implicit_all {
+            return true;
+        }
+        let target = name.trim();
+        self.active_provider_names().iter().any(|a| a.trim().eq_ignore_ascii_case(target))
+    }
+    pub fn provider_has_required_credentials(&self, p: &ProviderEntry) -> bool {
+        has_required_credentials(
+            self.arena_str(p.provider_type),
+            self.arena_str(p.name),
+            self.arena_str(p.auth_type),
+            self.arena_str(p.api_key),
+            self.arena_str(p.credentials_json),
+        )
+    }
+    pub fn provider_effective_auth_type(&self, p: &ProviderEntry) -> &'static str {
+        effective_auth_type_str(
+            self.arena_str(p.auth_type),
+            self.arena_str(p.api_key),
+            self.arena_str(p.credentials_json),
+        )
+    }
+    /// Cross-provider aggregated models in first-appearance order (M2).
+    pub fn aggregated_models(&self) -> &[AggregatedModel] {
+        &self.aggregated
+    }
+    pub fn aggregated_id(&self, g: &AggregatedModel) -> &str {
+        self.arena_str(g.id)
     }
 
     pub fn model_id(&self, m: &ModelEntry) -> &str {
@@ -578,22 +767,51 @@ pub fn load_from_pool(pool: &StoragePool, data_dir: &Path) -> StorageResult<Arc<
         Ok(out)
     })?;
 
-    let active: Vec<String> = pool
-        .with_reader(|conn| {
-            let v: Result<String, _> = conn.query_row(
-                "SELECT value FROM gateway_secrets WHERE key = 'active_providers'",
-                [],
-                |row| row.get(0),
-            );
-            Ok(match v {
-                Ok(raw) => serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default(),
-                Err(_) => Vec::new(),
+    // ActiveProviders resolution mirrors Go LoadSecretsAndProvidersFromDB
+    // (store.go:329-345): a parseable `active_providers` secret wins
+    // (filtered to existing provider names, exact match; JSON null ->
+    // empty list), otherwise the enabled-column fallback is used, and an
+    // empty fallback means Go-nil (implicit all-active).
+    let enabled_fallback: Vec<String> = rows.iter().filter(|r| r.enabled).map(|r| r.name.clone()).collect();
+    let active: Option<Vec<String>> = {
+        let raw: Option<String> = pool
+            .with_reader(|conn| {
+                let v: Result<String, _> = conn.query_row(
+                    "SELECT value FROM gateway_secrets WHERE key = 'active_providers'",
+                    [],
+                    |row| row.get(0),
+                );
+                Ok(v.ok())
             })
-        })
-        .unwrap_or_default();
+            .unwrap_or(None);
+        match raw {
+            Some(raw) if !raw.is_empty() => match serde_json::from_str::<Option<Vec<String>>>(&raw) {
+                Ok(Some(list)) => Some(
+                    list.into_iter()
+                        .filter(|a| rows.iter().any(|r| &r.name == a))
+                        .collect(),
+                ),
+                Ok(None) => Some(Vec::new()), // JSON "null": Go filtered empty slice
+                Err(_) => {
+                    if enabled_fallback.is_empty() {
+                        None
+                    } else {
+                        Some(enabled_fallback.clone())
+                    }
+                }
+            },
+            _ => {
+                if enabled_fallback.is_empty() {
+                    None
+                } else {
+                    Some(enabled_fallback.clone())
+                }
+            }
+        }
+    };
 
     let routes = load_routes_from_config(data_dir)?;
-    Ok(Arc::new(CatalogSnapshot::build(rows, active, routes)))
+    Ok(Arc::new(CatalogSnapshot::build_with_active(rows, active, routes)))
 }
 
 #[cfg(test)]

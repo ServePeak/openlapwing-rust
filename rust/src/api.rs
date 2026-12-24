@@ -1,0 +1,1630 @@
+//! HTTP API (M2): guard middleware, streaming catalog, health.
+//! Admin config/routes/stats/logs/backup handlers land in later M2 stages
+//! in this same module. Catalog listing streams per-entry JSON chunks
+//! from the precomputed `CatalogSnapshot` aggregation (`aggregated`) and
+//! typed entry structs — no `serde_json::Value` trees, no per-request
+//! HashMap grouping (DESIGN §4).
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+
+use arc_swap::ArcSwap;
+use axum::{
+    body::Body,
+    extract::{ConnectInfo, Path, Query, Request, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::any,
+    Json, Router,
+};
+use bytes::Bytes;
+use serde::Serialize;
+
+use crate::catalog::{
+    AggregatedModel, AggContrib, CatalogSnapshot, ModelEntry, ProviderEntry, RouteData,
+};
+use crate::modality::{
+    detect_model_modality, is_chat_capable_model_name, is_media_only_provider_type,
+    is_supported_multimodal_model_name, normalize_model_id,
+};
+use crate::routes as route_cfg;
+use crate::storage::{ActivityTracker, StoragePool};
+
+pub const CORS_ALLOW_METHODS: &str = "GET, POST, PUT, DELETE, OPTIONS";
+// Go allow-headers list (server.go:584) + X-Lapwing-Token for the native UI.
+pub const CORS_ALLOW_HEADERS: &str = "Content-Type, Authorization, x-api-key, x-goog-api-key, anthropic-version, anthropic-beta, x-opencode-session, X-Target-Provider, X-Provider, X-Gateway-Provider, X-Codex-Version, X-No-Fallback, X-Test, Mcp-Session-Id, MCP-Protocol-Version, Accept, X-Lapwing-Token";
+pub const CORS_EXPOSE_HEADERS: &str = "X-Provider, X-Gateway-Upstream, X-Gateway-Model, X-Request-ID, Retry-After, Mcp-Session-Id";
+
+#[derive(Clone)]
+pub struct ApiState {
+    pub version: String,
+    pub port: u16,
+    pub catalog: Arc<ArcSwap<CatalogSnapshot>>,
+    pub admin_token: String,
+    /// Gateway master API key (authorization for catalog endpoints).
+    pub master_key: Arc<RwLock<String>>,
+    pub paused: Arc<AtomicBool>,
+}
+
+impl ApiState {
+    pub fn port_str(&self) -> String {
+        self.port.to_string()
+    }
+    pub fn master_key(&self) -> String {
+        self.master_key.read().map(|g| g.clone()).unwrap_or_default()
+    }
+    pub fn snapshot(&self) -> Arc<CatalogSnapshot> {
+        self.catalog.load_full()
+    }
+}
+
+/// Master key bootstrap: `$GATEWAY_API_KEY` wins when set (Go LoadSecrets
+/// behavior), otherwise the `gateway_api_key` SQLite secret.
+pub fn load_master_key(pool: &StoragePool) -> String {
+    if let Ok(v) = std::env::var("GATEWAY_API_KEY") {
+        if !v.is_empty() {
+            return v;
+        }
+    }
+    pool.with_reader(|conn| {
+        conn.query_row(
+            "SELECT value FROM gateway_secrets WHERE key = 'gateway_api_key'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+    })
+    .ok()
+    .unwrap_or_default()
+}
+
+#[derive(Serialize)]
+struct ErrorBody {
+    error: String,
+}
+
+#[derive(Serialize)]
+struct ApiErrorObject {
+    message: String,
+    #[serde(rename = "type")]
+    typ: String,
+    code: String,
+}
+
+#[derive(Serialize)]
+struct UnauthorizedBody {
+    error: ApiErrorObject,
+}
+
+fn json_error(status: u16, message: &str) -> Response {
+    let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (code, Json(ErrorBody { error: message.to_string() })).into_response()
+}
+
+fn unauthorized_response() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(UnauthorizedBody {
+            error: ApiErrorObject {
+                message: "Incorrect API key provided.".to_string(),
+                typ: "invalid_request_error".to_string(),
+                code: "invalid_api_key".to_string(),
+            },
+        }),
+    )
+        .into_response()
+}
+
+#[derive(Serialize)]
+struct GeminiErrorObject {
+    code: u16,
+    message: String,
+    status: String,
+}
+
+#[derive(Serialize)]
+struct GeminiErrorBody {
+    error: GeminiErrorObject,
+}
+
+fn gemini_error(status: u16, grpc_status: &str, message: &str) -> Response {
+    let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (
+        code,
+        Json(GeminiErrorBody {
+            error: GeminiErrorObject {
+                code: status,
+                message: message.to_string(),
+                status: grpc_status.to_string(),
+            },
+        }),
+    )
+        .into_response()
+}
+
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|v| v.to_str().ok())
+}
+
+fn add_cors_headers(resp: &mut Response, origin_echo: Option<&str>, vary_origin: bool) {
+    let h = resp.headers_mut();
+    h.insert("access-control-allow-methods", HeaderValue::from_static(CORS_ALLOW_METHODS));
+    h.insert("access-control-allow-headers", HeaderValue::from_static(CORS_ALLOW_HEADERS));
+    h.insert("access-control-expose-headers", HeaderValue::from_static(CORS_EXPOSE_HEADERS));
+    if let Some(origin) = origin_echo {
+        if let Ok(v) = HeaderValue::from_str(origin) {
+            h.insert("access-control-allow-origin", v);
+        }
+        if vary_origin {
+            h.insert("vary", HeaderValue::from_static("Origin"));
+        }
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+                out.push(bytes[i]);
+                i += 1;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn query_param(query: Option<&str>, key: &str) -> Option<String> {
+    let q = query?;
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if percent_decode(k) == key {
+                return Some(percent_decode(v));
+            }
+        } else if percent_decode(pair) == key {
+            return Some(String::new());
+        }
+    }
+    None
+}
+
+fn is_admin_path(path: &str) -> bool {
+    path == "/api/health" || path.starts_with("/api/")
+}
+
+fn is_catalog_path(path: &str) -> bool {
+    path == "/v1/models"
+        || path.starts_with("/v1/models/")
+        || path == "/v1beta/models"
+        || path.starts_with("/v1beta/models/")
+        || path == "/models"
+        || path.starts_with("/models/")
+}
+
+/// Guard middleware mirroring Go outer handler (server.go:533-618) plus the
+/// M2 admin token:
+/// - admin paths: token OR loopback+exact Host; Origin guard for all
+///   methods; Sec-Fetch-Site guard for writes (see crate::guard).
+/// - catalog paths: proxy Origin guard + master-key auth (loopback may
+///   omit the key only when no master key is configured), valid admin
+///   token also satisfies auth.
+/// - OPTIONS preflight short-circuits 200 after the Origin check
+///   (Go returns before its Host check — mirrored quirk).
+async fn guard_middleware(
+    State(state): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let query = req.uri().query().map(|s| s.to_string());
+    let headers = req.headers().clone();
+    let host = header_str(&headers, "host").unwrap_or("").to_string();
+    let origin = header_str(&headers, "origin").map(|s| s.to_string());
+    let sec_fetch = header_str(&headers, "sec-fetch-site").map(|s| s.to_string());
+    let token = header_str(&headers, "x-lapwing-token").map(|s| s.to_string());
+    let admin = is_admin_path(&path);
+    let catalog = is_catalog_path(&path);
+
+    let origin_allowed = match origin.as_deref() {
+        None => true,
+        Some(o) if o.trim().is_empty() => true,
+        Some(o) => {
+            if admin {
+                crate::guard::is_allowed_admin_origin(o, &host)
+            } else {
+                crate::guard::is_allowed_proxy_origin(o, &host)
+            }
+        }
+    };
+    let origin_echo: Option<&str> = match origin.as_deref() {
+        Some(o) if origin_allowed && !o.trim().is_empty() => Some(o),
+        _ => None,
+    };
+
+    if method == Method::OPTIONS && (admin || catalog) {
+        if !origin_allowed {
+            let mut resp = json_error(403, "forbidden cross-origin preflight");
+            add_cors_headers(&mut resp, None, false);
+            return resp;
+        }
+        let mut resp = (StatusCode::OK, ()).into_response();
+        add_cors_headers(&mut resp, origin_echo, origin_echo.is_some());
+        return resp;
+    }
+
+    if admin {
+        let decision = crate::guard::check_admin_request(
+            &crate::guard::AdminRequest {
+                method: method.as_str(),
+                host: Some(&host),
+                origin: origin.as_deref(),
+                sec_fetch_site: sec_fetch.as_deref(),
+                lapwing_token: token.as_deref(),
+                peer,
+            },
+            state.port,
+            &state.admin_token,
+        );
+        if let Err((status, message)) = decision {
+            let mut resp = json_error(status, message);
+            add_cors_headers(&mut resp, origin_echo, origin_echo.is_some());
+            return resp;
+        }
+    } else if catalog {
+        if !origin_allowed {
+            let mut resp = json_error(403, "forbidden cross-origin request");
+            add_cors_headers(&mut resp, None, false);
+            return resp;
+        }
+        let token_ok = crate::guard::lapwing_token_valid(token.as_deref(), &state.admin_token);
+        if !token_ok {
+            let master = state.master_key();
+            let allowed = crate::guard::master_key_allows(
+                &master,
+                peer.ip().is_loopback(),
+                header_str(&headers, "authorization"),
+                header_str(&headers, "x-api-key"),
+                header_str(&headers, "x-goog-api-key"),
+                query_param(query.as_deref(), "key").as_deref(),
+            );
+            if !allowed {
+                let mut resp = unauthorized_response();
+                add_cors_headers(&mut resp, origin_echo, origin_echo.is_some());
+                return resp;
+            }
+        }
+    }
+
+    let mut resp = next.run(req).await.into_response();
+    add_cors_headers(&mut resp, origin_echo, origin_echo.is_some());
+    resp
+}
+
+/// In-flight tracking middleware: the idle-quiescence task only fires
+/// after this count has been zero for the full idle window.
+async fn track_inflight(
+    State(tracker): State<Arc<ActivityTracker>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let _guard = tracker.track();
+    next.run(req).await.into_response()
+}
+
+/// Build the full axum router. Handlers are registered here; expansion in
+/// later M2 stages adds routes without touching main.rs.
+pub fn build_router(state: ApiState, tracker: Arc<ActivityTracker>) -> Router {
+    Router::new()
+        .route("/api/health", any(health))
+        .route("/v1/models", any(list_openai))
+        .route("/v1/models/{*id}", any(single_openai))
+        .route("/v1beta/models", any(list_gemini))
+        .route("/v1beta/models/{*id}", any(single_gemini))
+        .route("/models", any(list_openai))
+        .route("/models/{*id}", any(single_openai))
+        .with_state(state.clone())
+        .layer(middleware::from_fn_with_state(state, guard_middleware))
+        .layer(middleware::from_fn_with_state(tracker, track_inflight))
+}
+
+// ---------------------------------------------------------------------------
+// Health (extended in stage D with device-derived pending-restart fields)
+// ---------------------------------------------------------------------------
+
+pub fn go_os_name() -> &'static str {
+    match std::env::consts::OS {
+        "macos" => "darwin",
+        other => match other {
+            "windows" => "windows",
+            "linux" => "linux",
+            _ => "darwin",
+        },
+    }
+}
+
+pub fn app_mode() -> String {
+    match std::env::var("LAPWINGD_APP_MODE") {
+        Ok(v) if v.trim().eq_ignore_ascii_case("desktop") => "desktop".to_string(),
+        _ => "cli".to_string(),
+    }
+}
+
+#[derive(Serialize)]
+struct HealthResponse {
+    status: &'static str,
+    port: String,
+    listen_port: String,
+    listen_allow_lan: bool,
+    pending_restart: bool,
+    host_os: &'static str,
+    host_arch: &'static str,
+    version: String,
+    channel: &'static str,
+    commit: String,
+    build_time: String,
+    app_mode: String,
+    paused: bool,
+    providers: usize,
+    models: usize,
+    routes: usize,
+}
+
+async fn health(State(state): State<ApiState>) -> Json<HealthResponse> {
+    let snap = state.snapshot();
+    Json(HealthResponse {
+        status: "ok",
+        port: state.port_str(),
+        listen_port: state.port_str(),
+        listen_allow_lan: false,
+        pending_restart: false,
+        host_os: go_os_name(),
+        host_arch: std::env::consts::ARCH,
+        version: state.version.clone(),
+        channel: crate::version::version_channel(&state.version),
+        commit: String::new(),
+        build_time: String::new(),
+        app_mode: app_mode(),
+        paused: state.paused.load(Ordering::SeqCst),
+        providers: snap.provider_count(),
+        models: snap.model_count(),
+        routes: snap.route_count(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Catalog entries (Go handleModels + buildRouteModelEntry mirrors)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default)]
+pub struct PriceParts {
+    pub input: Option<f64>,
+    pub output: Option<f64>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct PricingEntry {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completion: Option<f64>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct ModelEntryJson {
+    pub id: String,
+    pub object: &'static str,
+    #[serde(rename = "type")]
+    pub typ: &'static str,
+    pub display_name: String,
+    pub created: i64,
+    pub created_at: String,
+    pub owned_by: String,
+    pub providers: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub available_providers: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unavailable_providers: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub all_providers: Option<Vec<String>>,
+    pub root: String,
+    pub description: String,
+    pub available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_length: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_input_tokens: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_price_per_1m: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_price_per_1m: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pricing: Option<PricingEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<i64>,
+    pub modality: String,
+    pub modalities: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_route: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route_strategy: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overrides_model: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_auto: Option<bool>,
+}
+
+impl ModelEntryJson {
+    pub fn context(&self) -> Option<i64> {
+        self.context_length
+    }
+}
+
+/// Go `applyModelMetadata` (server.go:1190).
+fn apply_metadata(entry: &mut ModelEntryJson, context: i64, cheapest: &Option<PriceParts>) {
+    if context > 0 {
+        entry.context_length = Some(context);
+        entry.context_window = Some(context);
+        entry.max_input_tokens = Some(context);
+    }
+    let Some(cheapest) = cheapest else { return };
+    entry.input_price_per_1m = cheapest.input;
+    entry.output_price_per_1m = cheapest.output;
+    let pricing = PricingEntry {
+        prompt: cheapest.input.map(|v| v / 1_000_000.0),
+        completion: cheapest.output.map(|v| v / 1_000_000.0),
+    };
+    if pricing.prompt.is_some() || pricing.completion.is_some() {
+        entry.pricing = Some(pricing);
+    }
+}
+
+pub fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+pub fn now_rfc3339() -> String {
+    crate::backup::format_rfc3339_utc(now_unix())
+}
+
+/// Internal catalog row: serialized entry plus filter metadata.
+#[derive(Clone)]
+pub struct CatalogEntryInternal {
+    pub json: ModelEntryJson,
+    /// All provider names (real models) or route providers (routes).
+    pub all_providers: Vec<String>,
+    pub free_known_true: bool,
+}
+
+fn append_unique(dst: &mut Vec<String>, val: &str) {
+    if !dst.iter().any(|x| x == val) {
+        dst.push(val.to_string());
+    }
+}
+
+pub fn provider_by_lower<'a>(snap: &'a CatalogSnapshot, name: &str) -> Option<&'a ProviderEntry> {
+    let key = name.trim().to_lowercase();
+    snap.providers().iter().rev().find(|p| snap.provider_name(p).trim().to_lowercase() == key)
+}
+
+/// Go `providerOffersModel` (routes_api.go:138): exact/case-insensitive
+/// first, then normalized equality. Returns the stored model id.
+pub fn provider_offers_model(snap: &CatalogSnapshot, p: &ProviderEntry, target: &str) -> Option<String> {
+    let clean = normalize_model_id(target);
+    for m in &snap.models()[p.model_range.clone()] {
+        let id = snap.model_id(m);
+        if id == target || id.eq_ignore_ascii_case(target) {
+            return Some(id.to_string());
+        }
+    }
+    for m in &snap.models()[p.model_range.clone()] {
+        let id = snap.model_id(m);
+        if normalize_model_id(id) == clean {
+            return Some(id.to_string());
+        }
+    }
+    None
+}
+
+/// Find a model entry within one provider: exact, then case-insensitive,
+/// then normalized (mirrors Go LookupModelStatus candidate order).
+pub fn find_entry_in_provider<'a>(
+    snap: &'a CatalogSnapshot,
+    p: &ProviderEntry,
+    model: &str,
+) -> Option<&'a ModelEntry> {
+    let range = &snap.models()[p.model_range.clone()];
+    for m in range.iter() {
+        if snap.model_id(m) == model {
+            return Some(m);
+        }
+    }
+    for m in range.iter() {
+        if snap.model_id(m).eq_ignore_ascii_case(model) {
+            return Some(m);
+        }
+    }
+    let clean = normalize_model_id(model);
+    for m in range.iter() {
+        if normalize_model_id(snap.model_id(m)) == clean {
+            return Some(m);
+        }
+    }
+    None
+}
+
+/// Go `isProviderModelDisabled` (routes_api.go:122) on snapshot entries.
+pub fn is_provider_model_disabled(snap: &CatalogSnapshot, p: &ProviderEntry, model: &str) -> bool {
+    let Some(entry) = find_entry_in_provider(snap, p, model) else {
+        return false;
+    };
+    if is_supported_multimodal_model_name(model) {
+        entry.disabled
+    } else {
+        entry.disabled || !entry.available
+    }
+}
+
+fn exact_entry<'a>(snap: &'a CatalogSnapshot, p: &ProviderEntry, model_exact: &str) -> Option<&'a ModelEntry> {
+    snap.models()[p.model_range.clone()]
+        .iter()
+        .find(|m| snap.model_id(m) == model_exact)
+}
+
+// -- Route status evaluation (Go evaluateRoutesStatusWithFrozen mirror,
+//    frozen always empty in M2; auto pool = verified pool, M3 adds ranking) --
+
+#[derive(Clone)]
+pub struct RouteTargetStatusInternal {
+    pub provider: String,
+    pub model: String,
+    pub route: String,
+    pub enabled: bool,
+    pub available: bool,
+    pub matched_providers: Vec<String>,
+    pub reason: &'static str,
+    pub latency_ms: i64,
+    pub leaf_targets: Vec<crate::catalog::RouteTargetData>,
+}
+
+#[derive(Clone)]
+pub struct RouteStatusInternal {
+    pub id: String,
+    pub description: String,
+    pub strategy: String,
+    pub enabled: bool,
+    pub builtin: bool,
+    pub overrides_model: bool,
+    pub available: bool,
+    pub available_targets: usize,
+    pub enabled_targets: usize,
+    pub total_targets: usize,
+    pub pool_providers: usize,
+    pub pool_models: usize,
+    pub modality: String,
+    pub modalities: Vec<String>,
+    pub targets: Vec<RouteTargetStatusInternal>,
+    pub meta_context: i64,
+    pub meta_cheapest: Option<PriceParts>,
+    pub free_known_true: bool,
+}
+
+fn infer_route_modalities(
+    is_auto: bool,
+    strategy: &str,
+    targets: &[RouteTargetStatusInternal],
+) -> (String, Vec<String>) {
+    if is_auto && strategy == route_cfg::STRATEGY_AUTO_POOL {
+        return ("chat".to_string(), vec!["chat".to_string()]);
+    }
+    let collect = |only_enabled: bool| -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let add = |model: &str, out: &mut Vec<String>| {
+            let m = detect_model_modality(model).to_string();
+            if !out.contains(&m) {
+                out.push(m);
+            }
+        };
+        for t in targets {
+            if only_enabled && !t.enabled {
+                continue;
+            }
+            for leaf in &t.leaf_targets {
+                add(&leaf.model, &mut out);
+            }
+            if t.model.trim().is_empty() {
+                continue;
+            }
+            add(&t.model, &mut out);
+        }
+        out
+    };
+    let mut mods = collect(true);
+    if mods.is_empty() {
+        mods = collect(false);
+    }
+    if mods.is_empty() {
+        return ("chat".to_string(), vec!["chat".to_string()]);
+    }
+    (mods[0].clone(), mods)
+}
+
+fn collect_leaf_targets(
+    by_lower: &[(String, RouteData)],
+    route_id: &str,
+    visited: &mut Vec<String>,
+    depth: usize,
+) -> Vec<crate::catalog::RouteTargetData> {
+    if depth > 10 || route_cfg::is_auto_id(route_id) {
+        return Vec::new();
+    }
+    let key = route_id.trim().to_lowercase();
+    if visited.contains(&key) {
+        return Vec::new();
+    }
+    let Some(nested) = by_lower.iter().rev().find(|(k, _)| *k == key).map(|(_, v)| v) else {
+        return Vec::new();
+    };
+    if !route_cfg::route_is_enabled(nested) {
+        return Vec::new();
+    }
+    visited.push(key.clone());
+    let mut out = Vec::new();
+    for lt in nested.targets.clone() {
+        if !lt.enabled {
+            continue;
+        }
+        if !lt.route.trim().is_empty() {
+            out.extend(collect_leaf_targets(by_lower, &lt.route, visited, depth + 1));
+            continue;
+        }
+        out.push(lt);
+    }
+    visited.retain(|k| *k != key);
+    out
+}
+
+/// Verified auto-pool targets (Go PreviewAutoPool set, provider order —
+/// ranking/cooldown/frozen land with the M3 router).
+fn verified_auto_pool_targets(snap: &CatalogSnapshot) -> Vec<RouteTargetStatusInternal> {
+    // Effective active provider entries (Go effectiveActiveNames order).
+    let mut entries: Vec<&ProviderEntry> = Vec::new();
+    if snap.active_implicit_all() {
+        for p in snap.providers() {
+            entries.push(p);
+        }
+    } else {
+        let mut seen: Vec<String> = Vec::new();
+        for name in snap.active_provider_names() {
+            let key = name.trim().to_lowercase();
+            if seen.contains(&key) {
+                continue;
+            }
+            if let Some(p) = provider_by_lower(snap, name) {
+                seen.push(key);
+                entries.push(p);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for p in entries {
+        let ptype = snap.arena_str(p.provider_type);
+        if is_media_only_provider_type(ptype) {
+            continue;
+        }
+        let pname = snap.provider_name(p).to_string();
+        for m in &snap.models()[p.model_range.clone()] {
+            let id = snap.model_id(m);
+            let trimmed = id.trim();
+            if trimmed.is_empty() || !is_chat_capable_model_name(trimmed) {
+                continue;
+            }
+            if !(m.available && !m.disabled) {
+                continue;
+            }
+            out.push(RouteTargetStatusInternal {
+                provider: pname.clone(),
+                model: trimmed.to_string(),
+                route: String::new(),
+                enabled: true,
+                available: true,
+                matched_providers: vec![pname.clone()],
+                reason: "",
+                latency_ms: m.latency_ms,
+                leaf_targets: Vec::new(),
+            });
+        }
+    }
+    out
+}
+
+/// Go `routeTargetModelMetadata` mirror (routes_api.go:490): minimum
+/// known context (unknown ignored), cheapest price by summed known sides.
+/// Nested-leaf targets contribute context only (Go quirk preserved).
+fn route_target_model_metadata(
+    snap: &CatalogSnapshot,
+    targets: &[RouteTargetStatusInternal],
+) -> (i64, Option<PriceParts>, bool) {
+    let mut min_context: i64 = 0;
+    let mut has_context = false;
+    let mut seen_context: Vec<String> = Vec::new();
+    let mut cheapest: Option<PriceParts> = None;
+    let mut cheapest_sum = 0.0f64;
+    let mut has_price = false;
+    let mut any_free = false;
+
+    let add_context = |snap: &CatalogSnapshot, p: &ProviderEntry, model_id: &str,
+                             seen: &mut Vec<String>, min_c: &mut i64, has_c: &mut bool| {
+        let Some(entry) = exact_entry(snap, p, model_id) else { return };
+        let Some(ctx) = entry.context.filter(|c| *c > 0) else { return };
+        let key = format!("{}\u{0}{}", snap.provider_name(p).to_lowercase(), model_id);
+        if seen.contains(&key) {
+            return;
+        }
+        seen.push(key);
+        if !*has_c || ctx < *min_c {
+            *min_c = ctx;
+            *has_c = true;
+        }
+    };
+    let add_price = |snap: &CatalogSnapshot, p: &ProviderEntry, model_id: &str,
+                          cheapest: &mut Option<PriceParts>, sum: &mut f64, has: &mut bool| {
+        let Some(entry) = exact_entry(snap, p, model_id) else { return };
+        if !entry.has_price {
+            return;
+        }
+        let parts = PriceParts { input: entry.input_per_1m, output: entry.output_per_1m };
+        let mut s = 0.0;
+        let mut known = false;
+        if let Some(v) = parts.input {
+            s += v;
+            known = true;
+        }
+        if let Some(v) = parts.output {
+            s += v;
+            known = true;
+        }
+        if known && (!*has || s < *sum) {
+            *cheapest = Some(parts);
+            *sum = s;
+            *has = true;
+        }
+    };
+    let add_free = |snap: &CatalogSnapshot, p: &ProviderEntry, model_id: &str, any_free: &mut bool| {
+        if let Some(entry) = exact_entry(snap, p, model_id) {
+            if entry.free == Some(true) {
+                *any_free = true;
+            }
+        }
+    };
+
+    fn resolve_candidates<'a>(
+        snap: &'a CatalogSnapshot,
+        provider_name: &str,
+        model_id: &str,
+    ) -> Vec<&'a ProviderEntry> {
+        if !provider_name.trim().is_empty() {
+            return provider_by_lower(snap, provider_name).into_iter().collect();
+        }
+        snap.providers()
+            .iter()
+            .filter(|p| {
+                snap.models()[p.model_range.clone()]
+                    .iter()
+                    .any(|m| snap.model_id(m).eq_ignore_ascii_case(model_id))
+            })
+            .collect()
+    }
+
+    for t in targets {
+        if !t.enabled {
+            continue;
+        }
+        if !t.leaf_targets.is_empty() {
+            // Nested route reference: Go aggregates context only here.
+            for leaf in &t.leaf_targets {
+                for p in resolve_candidates(snap, &leaf.provider, &leaf.model) {
+                    add_context(snap, p, &leaf.model, &mut seen_context, &mut min_context, &mut has_context);
+                    add_free(snap, p, &leaf.model, &mut any_free);
+                }
+            }
+            continue;
+        }
+        if !t.matched_providers.is_empty() {
+            for mp in &t.matched_providers {
+                if let Some(p) = provider_by_lower(snap, mp) {
+                    add_context(snap, p, &t.model, &mut seen_context, &mut min_context, &mut has_context);
+                    add_price(snap, p, &t.model, &mut cheapest, &mut cheapest_sum, &mut has_price);
+                    add_free(snap, p, &t.model, &mut any_free);
+                }
+            }
+            continue;
+        }
+        for p in resolve_candidates(snap, &t.provider, &t.model) {
+            add_context(snap, p, &t.model, &mut seen_context, &mut min_context, &mut has_context);
+            add_price(snap, p, &t.model, &mut cheapest, &mut cheapest_sum, &mut has_price);
+            add_free(snap, p, &t.model, &mut any_free);
+        }
+    }
+    (min_context, cheapest, any_free)
+}
+
+pub fn evaluate_routes_status(snap: &CatalogSnapshot) -> Vec<RouteStatusInternal> {
+    // Stored routes by lowercase id (normalized, last wins — Go map build).
+    let mut by_lower: Vec<(String, RouteData)> = Vec::new();
+    for rc in snap.routes() {
+        let norm = route_cfg::normalize_route(rc);
+        let key = norm.id.to_lowercase();
+        if let Some(slot) = by_lower.iter_mut().find(|(k, _)| *k == key) {
+            slot.1 = norm;
+        } else {
+            by_lower.push((key, norm));
+        }
+    }
+    fn find_route<'a>(lower: &str, by_lower: &'a [(String, RouteData)]) -> Option<&'a RouteData> {
+        by_lower.iter().rev().find(|(k, _)| k == lower).map(|(_, v)| v)
+    }
+
+    // Real model ids on active providers (Go realModelIDs; no creds check).
+    let mut real_ids_lower: Vec<String> = Vec::new();
+    for p in snap.providers() {
+        if !snap.is_provider_active(snap.provider_name(p)) {
+            continue;
+        }
+        for m in &snap.models()[p.model_range.clone()] {
+            let id = snap.model_id(m).trim();
+            if id.is_empty() || is_provider_model_disabled(snap, p, id) {
+                continue;
+            }
+            real_ids_lower.push(id.to_lowercase());
+        }
+    }
+
+    let auto_targets = verified_auto_pool_targets(snap);
+    let effective = route_cfg::effective_routes(snap.routes());
+    let mut items: Vec<RouteStatusInternal> = Vec::new();
+
+    for rc_raw in &effective {
+        let rc = route_cfg::normalize_route(rc_raw);
+        let strategy = route_cfg::effective_strategy(&rc.id, &rc.strategy);
+        let is_auto = route_cfg::is_auto_id(&rc.id);
+        let mut target_statuses: Vec<RouteTargetStatusInternal> = Vec::new();
+        let mut enabled_count = 0usize;
+        let mut avail_count = 0usize;
+
+        for t in &rc.targets {
+            let mut ts = RouteTargetStatusInternal {
+                provider: t.provider.clone(),
+                model: t.model.clone(),
+                route: t.route.trim().to_string(),
+                enabled: t.enabled,
+                available: false,
+                matched_providers: Vec::new(),
+                reason: "",
+                latency_ms: 0,
+                leaf_targets: Vec::new(),
+            };
+            if !t.enabled {
+                ts.reason = "disabled";
+                target_statuses.push(ts);
+                continue;
+            }
+            enabled_count += 1;
+
+            if !t.route.trim().is_empty() {
+                let ref_lower = t.route.trim().to_lowercase();
+                let nested = find_route(&ref_lower, &by_lower);
+                match nested {
+                    None => ts.reason = "route_missing",
+                    Some(n) if route_cfg::is_auto_id(t.route.trim()) => {
+                        let _ = n;
+                        ts.reason = "route_missing";
+                    }
+                    Some(n) if !route_cfg::route_is_enabled(n) => ts.reason = "route_disabled",
+                    Some(_) => {
+                        let leaves = collect_leaf_targets(&by_lower, t.route.trim(), &mut Vec::new(), 0);
+                        ts.leaf_targets = leaves.clone();
+                        let mut matched: Vec<String> = Vec::new();
+                        for leaf in &leaves {
+                            let candidates: Vec<&ProviderEntry> = if !leaf.provider.trim().is_empty() {
+                                provider_by_lower(snap, &leaf.provider).into_iter().collect()
+                            } else {
+                                snap.providers().iter().collect()
+                            };
+                            for p in candidates {
+                                let pname = snap.provider_name(p);
+                                if !snap.is_provider_active(pname) || !snap.provider_has_required_credentials(p) {
+                                    continue;
+                                }
+                                if let Some(exact) = provider_offers_model(snap, p, &leaf.model) {
+                                    if !is_provider_model_disabled(snap, p, &exact) {
+                                        matched.push(pname.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        if !matched.is_empty() {
+                            ts.available = true;
+                            ts.matched_providers = matched;
+                            avail_count += 1;
+                        } else if leaves.is_empty() {
+                            ts.reason = "route_disabled";
+                        } else {
+                            ts.reason = "no_matching_provider";
+                        }
+                    }
+                }
+                target_statuses.push(ts);
+                continue;
+            }
+
+            if !t.provider.trim().is_empty() {
+                match provider_by_lower(snap, &t.provider) {
+                    None => ts.reason = "provider_missing",
+                    Some(p) => {
+                        let pname = snap.provider_name(p).to_string();
+                        if !snap.is_provider_active(&pname) || !snap.provider_has_required_credentials(p) {
+                            ts.reason = "provider_inactive";
+                        } else if is_provider_model_disabled(snap, p, &t.model) {
+                            ts.reason = "model_disabled";
+                        } else {
+                            ts.available = true;
+                            ts.matched_providers = vec![pname];
+                            avail_count += 1;
+                        }
+                    }
+                }
+            } else {
+                let mut matched: Vec<String> = Vec::new();
+                for p in snap.providers() {
+                    let pname = snap.provider_name(p);
+                    if !snap.is_provider_active(pname) || !snap.provider_has_required_credentials(p) {
+                        continue;
+                    }
+                    if let Some(exact) = provider_offers_model(snap, p, &t.model) {
+                        if !is_provider_model_disabled(snap, p, &exact) {
+                            matched.push(pname.to_string());
+                        }
+                    }
+                }
+                if !matched.is_empty() {
+                    ts.available = true;
+                    ts.matched_providers = matched;
+                    avail_count += 1;
+                } else {
+                    ts.reason = "no_matching_provider";
+                }
+            }
+            target_statuses.push(ts);
+        }
+
+        let mut route_avail = avail_count > 0;
+        let mut pool_providers = 0usize;
+        let mut pool_models = 0usize;
+        if is_auto && strategy == route_cfg::STRATEGY_AUTO_POOL {
+            target_statuses = auto_targets.clone();
+            enabled_count = target_statuses.len();
+            avail_count = target_statuses.iter().filter(|t| t.available).count();
+            let mut provs: Vec<String> = Vec::new();
+            for t in &target_statuses {
+                append_unique(&mut provs, &t.provider);
+            }
+            pool_providers = provs.len();
+            pool_models = target_statuses.len();
+            route_avail = avail_count > 0;
+        }
+
+        let (modality, modalities) = infer_route_modalities(is_auto, &strategy, &target_statuses);
+        let (meta_context, meta_cheapest, free_any) = route_target_model_metadata(snap, &target_statuses);
+        let total_targets = target_statuses.len();
+        items.push(RouteStatusInternal {
+            id: rc.id.clone(),
+            description: rc.description.clone(),
+            strategy,
+            enabled: route_cfg::route_is_enabled(&rc),
+            builtin: is_auto,
+            overrides_model: !is_auto && real_ids_lower.contains(&rc.id.to_lowercase()),
+            available: route_avail,
+            available_targets: avail_count,
+            enabled_targets: enabled_count,
+            total_targets,
+            pool_providers,
+            pool_models,
+            modality,
+            modalities,
+            targets: target_statuses,
+            meta_context,
+            meta_cheapest,
+            free_known_true: free_any,
+        });
+    }
+    items
+}
+
+/// Go `buildRouteModelEntry` (routes_api.go:598).
+fn build_route_entry(
+    item: &RouteStatusInternal,
+    now: i64,
+    now_rfc: &str,
+) -> CatalogEntryInternal {
+    let mut providers: Vec<String> = Vec::new();
+    if item.builtin && item.strategy == route_cfg::STRATEGY_AUTO_POOL {
+        for t in &item.targets {
+            if !t.enabled || (item.available && !t.available) {
+                continue;
+            }
+            for mp in &t.matched_providers {
+                append_unique(&mut providers, mp);
+            }
+            if t.matched_providers.is_empty() && !t.provider.is_empty() {
+                append_unique(&mut providers, &t.provider);
+            }
+        }
+    } else {
+        for t in &item.targets {
+            if !t.enabled {
+                continue;
+            }
+            if item.available && !t.available {
+                continue;
+            }
+            for mp in &t.matched_providers {
+                append_unique(&mut providers, mp);
+            }
+            if !item.available && t.matched_providers.is_empty() && !t.provider.is_empty() {
+                append_unique(&mut providers, &t.provider);
+            }
+        }
+    }
+
+    let desc = if !item.description.is_empty() {
+        item.description.clone()
+    } else if item.builtin && item.strategy == route_cfg::STRATEGY_AUTO_POOL {
+        "Automatic routing that selects the best model and provider based on context and cache affinity".to_string()
+    } else {
+        let parts: Vec<String> = item
+            .targets
+            .iter()
+            .filter(|t| t.enabled)
+            .map(|t| {
+                if !t.route.is_empty() {
+                    format!("route:{}", t.route)
+                } else if !t.provider.is_empty() {
+                    format!("{}/{}", t.provider, t.model)
+                } else {
+                    t.model.clone()
+                }
+            })
+            .collect();
+        format!("Route ({}): {}", item.strategy, parts.join(" -> "))
+    };
+
+    let owned_by = if item.builtin { "gateway" } else { "route" }.to_string();
+    let modality = if item.modality.is_empty() || item.modalities.is_empty() {
+        infer_route_modalities(item.builtin, &item.strategy, &item.targets).0
+    } else {
+        item.modality.clone()
+    };
+    let modalities = if item.modalities.is_empty() {
+        infer_route_modalities(item.builtin, &item.strategy, &item.targets).1
+    } else {
+        item.modalities.clone()
+    };
+
+    let mut entry = ModelEntryJson {
+        id: item.id.clone(),
+        object: "model",
+        typ: "model",
+        display_name: item.id.clone(),
+        created: now,
+        created_at: now_rfc.to_string(),
+        owned_by,
+        providers: providers.clone(),
+        available_providers: None,
+        unavailable_providers: None,
+        all_providers: None,
+        root: item.id.clone(),
+        description: desc,
+        available: item.available,
+        context_length: None,
+        context_window: None,
+        max_input_tokens: None,
+        input_price_per_1m: None,
+        output_price_per_1m: None,
+        pricing: None,
+        latency_ms: Some(0),
+        modality: modality.clone(),
+        modalities: {
+            let mut m = modalities;
+            if m.is_empty() {
+                m = vec![modality];
+            }
+            m
+        },
+        is_route: Some(true),
+        route_strategy: Some(item.strategy.clone()),
+        overrides_model: Some(item.overrides_model),
+        is_auto: if item.builtin { Some(true) } else { None },
+    };
+    apply_metadata(&mut entry, item.meta_context, &item.meta_cheapest);
+    CatalogEntryInternal {
+        json: entry,
+        all_providers: providers,
+        free_known_true: item.free_known_true,
+    }
+}
+
+/// Build one aggregated real-model entry (Go handleModels agg loop).
+fn build_agg_entry(
+    snap: &CatalogSnapshot,
+    group: &AggregatedModel,
+    show_all: bool,
+    now: i64,
+    now_rfc: &str,
+) -> Option<CatalogEntryInternal> {
+    let contribs: Vec<&AggContrib> = group
+        .contribs
+        .iter()
+        .filter(|c| show_all || (c.prov_active && c.eff_avail))
+        .collect();
+    if contribs.is_empty() {
+        return None;
+    }
+    let id = snap.aggregated_id(group).to_string();
+    let first = contribs[0];
+    let first_prov = snap.providers().get(first.provider_idx as usize)?;
+    let first_name = snap.provider_name(first_prov).to_string();
+    let first_type = snap.arena_str(first_prov.provider_type).to_string();
+
+    let mut all_provs: Vec<String> = Vec::new();
+    let mut avail_provs: Vec<String> = Vec::new();
+    let mut unavail_provs: Vec<String> = Vec::new();
+    let mut max_context: i64 = 0;
+    let mut cheapest: Option<PriceParts> = None;
+    let mut cheapest_sum = 0.0f64;
+    let mut has_price = false;
+    let mut avail_latency: i64 = 0;
+    let mut any_latency: i64 = 0;
+    let mut free_any = false;
+
+    for c in &contribs {
+        let p = &snap.providers()[c.provider_idx as usize];
+        let pname = snap.provider_name(p);
+        append_unique(&mut all_provs, pname);
+        let m = &snap.models()[c.model_idx as usize];
+        if let Some(ctx) = m.context {
+            if ctx > max_context {
+                max_context = ctx;
+            }
+        }
+        if m.has_price {
+            let mut sum = 0.0;
+            let mut known = false;
+            if let Some(v) = m.input_per_1m {
+                sum += v;
+                known = true;
+            }
+            if let Some(v) = m.output_per_1m {
+                sum += v;
+                known = true;
+            }
+            if known && (!has_price || sum < cheapest_sum) {
+                cheapest = Some(PriceParts { input: m.input_per_1m, output: m.output_per_1m });
+                cheapest_sum = sum;
+                has_price = true;
+            }
+        }
+        if c.eff_avail {
+            append_unique(&mut avail_provs, pname);
+            if m.available && !m.disabled && m.latency_ms > 0 {
+                if avail_latency == 0 || m.latency_ms < avail_latency {
+                    avail_latency = m.latency_ms;
+                }
+            }
+        } else {
+            append_unique(&mut unavail_provs, pname);
+        }
+        if m.latency_ms > 0 {
+            if any_latency == 0 || m.latency_ms < any_latency {
+                any_latency = m.latency_ms;
+            }
+        }
+        if m.free == Some(true) {
+            free_any = true;
+        }
+    }
+
+    let is_avail = !avail_provs.is_empty();
+    let display_provs = if is_avail { avail_provs.clone() } else { all_provs.clone() };
+    let owner = display_provs.first().cloned().unwrap_or_else(|| first_name.clone());
+    let desc = if display_provs.len() == 1 && display_provs[0] == first_name {
+        format!("[{first_type}] Provider: {first_name}")
+    } else {
+        format!("Providers: {}", display_provs.join(", "))
+    };
+    let modality = detect_model_modality(&id).to_string();
+    let lat = if is_avail { avail_latency } else { any_latency };
+    let mut entry = ModelEntryJson {
+        id: id.clone(),
+        object: "model",
+        typ: "model",
+        display_name: id.clone(),
+        created: now,
+        created_at: now_rfc.to_string(),
+        owned_by: owner,
+        providers: display_provs,
+        available_providers: Some(avail_provs),
+        unavailable_providers: Some(unavail_provs),
+        all_providers: Some(all_provs.clone()),
+        root: id.clone(),
+        description: desc,
+        available: is_avail,
+        context_length: None,
+        context_window: None,
+        max_input_tokens: None,
+        input_price_per_1m: None,
+        output_price_per_1m: None,
+        pricing: None,
+        latency_ms: if lat > 0 { Some(lat) } else { None },
+        modality: modality.clone(),
+        modalities: vec![modality],
+        is_route: None,
+        route_strategy: None,
+        overrides_model: None,
+        is_auto: None,
+    };
+    apply_metadata(&mut entry, max_context, &cheapest);
+    Some(CatalogEntryInternal {
+        json: entry,
+        all_providers: all_provs,
+        free_known_true: free_any,
+    })
+}
+
+/// Full catalog list in Go order: route entries first (deduping overridden
+/// real models), then aggregated models in first-appearance order.
+pub fn collect_catalog_entries(
+    snap: &CatalogSnapshot,
+    show_all: bool,
+    now: i64,
+    now_rfc: &str,
+) -> Vec<CatalogEntryInternal> {
+    let agg: Vec<CatalogEntryInternal> = snap
+        .aggregated_models()
+        .iter()
+        .filter_map(|g| build_agg_entry(snap, g, show_all, now, now_rfc))
+        .collect();
+
+    let route_items = evaluate_routes_status(snap);
+    let mut route_entries: Vec<CatalogEntryInternal> = Vec::new();
+    let mut route_ids_lower: Vec<String> = Vec::new();
+    for item in &route_items {
+        if !item.enabled {
+            continue;
+        }
+        if item.builtin && !item.available && agg.is_empty() && snap.routes().is_empty() {
+            continue;
+        }
+        route_ids_lower.push(item.id.to_lowercase());
+        route_entries.push(build_route_entry(item, now, now_rfc));
+    }
+
+    let mut merged = route_entries;
+    merged.extend(
+        agg.into_iter()
+            .filter(|e| !route_ids_lower.contains(&e.json.id.to_lowercase())),
+    );
+    merged
+}
+
+#[derive(Serialize)]
+pub struct GeminiEntry {
+    pub name: String,
+    #[serde(rename = "baseModelId")]
+    pub base_model_id: String,
+    #[serde(rename = "displayName")]
+    pub display_name: String,
+    #[serde(rename = "supportedGenerationMethods")]
+    pub supported_generation_methods: Vec<String>,
+    #[serde(rename = "inputTokenLimit", skip_serializing_if = "Option::is_none")]
+    pub input_token_limit: Option<i64>,
+}
+
+pub fn gemini_entry(e: &CatalogEntryInternal) -> GeminiEntry {
+    GeminiEntry {
+        name: format!("models/{}", e.json.id),
+        base_model_id: e.json.id.clone(),
+        display_name: e.json.id.clone(),
+        supported_generation_methods: vec![
+            "generateContent".to_string(),
+            "streamGenerateContent".to_string(),
+            "countTokens".to_string(),
+        ],
+        input_token_limit: e.json.context().filter(|c| *c > 0),
+    }
+}
+
+fn stream_body(chunks: Vec<Bytes>) -> Response {
+    let stream = futures_util::stream::iter(
+        chunks.into_iter().map(Ok::<Bytes, std::io::Error>),
+    );
+    Response::builder()
+        .header("content-type", "application/json")
+        .body(Body::from_stream(stream))
+        .expect("stream response builder")
+}
+
+/// Streaming OpenAI-shape list (DESIGN: /v1/models is OpenAI shape only).
+async fn list_openai(State(state): State<ApiState>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let show_all = q.get("all").map(|v| v == "true").unwrap_or(false);
+    let snap = state.snapshot();
+    let now = now_unix();
+    let now_rfc = crate::backup::format_rfc3339_utc(now);
+    let entries = collect_catalog_entries(&snap, show_all, now, &now_rfc);
+    let first_id: Option<String> = entries.first().map(|e| e.json.id.clone());
+    let last_id: Option<String> = entries.last().map(|e| e.json.id.clone());
+    let mut chunks: Vec<Bytes> = Vec::with_capacity(entries.len() + 2);
+    chunks.push(Bytes::from_static(b"{\"object\":\"list\",\"data\":["));
+    for (i, e) in entries.iter().enumerate() {
+        let mut s = String::new();
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str(&serde_json::to_string(&e.json).unwrap_or_else(|_| "{}".to_string()));
+        chunks.push(Bytes::from(s));
+    }
+    let footer = format!(
+        "],\"has_more\":false,\"first_id\":{},\"last_id\":{}}}",
+        serde_json::to_string(&first_id).unwrap_or_else(|_| "null".to_string()),
+        serde_json::to_string(&last_id).unwrap_or_else(|_| "null".to_string())
+    );
+    chunks.push(Bytes::from(footer));
+    stream_body(chunks)
+}
+
+/// Streaming Gemini-shape list (DESIGN: /v1beta/models is Gemini only;
+/// Go's builder sets inputTokenLimit only — no outputTokenLimit).
+async fn list_gemini(State(state): State<ApiState>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let show_all = q.get("all").map(|v| v == "true").unwrap_or(false);
+    let snap = state.snapshot();
+    let now = now_unix();
+    let now_rfc = crate::backup::format_rfc3339_utc(now);
+    let entries = collect_catalog_entries(&snap, show_all, now, &now_rfc);
+    let mut chunks: Vec<Bytes> = Vec::with_capacity(entries.len() + 2);
+    chunks.push(Bytes::from_static(b"{\"models\":["));
+    for (i, e) in entries.iter().enumerate() {
+        let mut s = String::new();
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str(&serde_json::to_string(&gemini_entry(e)).unwrap_or_else(|_| "{}".to_string()));
+        chunks.push(Bytes::from(s));
+    }
+    chunks.push(Bytes::from_static(b"]}"));
+    stream_body(chunks)
+}
+
+/// Go `parseGeminiModelAndAction` on the wildcard remainder.
+fn gemini_action(id: &str) -> Option<(String, String)> {
+    let colon = id.rfind(':')?;
+    let action = id[colon + 1..].trim();
+    if !matches!(action, "generateContent" | "streamGenerateContent" | "countTokens") {
+        return None;
+    }
+    let mut model_part = id[..colon].trim().to_string();
+    if let Some(stripped) = model_part.strip_prefix("models/") {
+        model_part = stripped.to_string();
+    }
+    let model_part = model_part.trim_matches('/').to_string();
+    Some((model_part, action.to_string()))
+}
+
+fn gemini_action_stub(method: &Method, action: &str) -> Response {
+    if *method != Method::POST {
+        return gemini_error(405, "INVALID_ARGUMENT", "Method not allowed");
+    }
+    gemini_error(
+        501,
+        "UNIMPLEMENTED",
+        &format!("Gemini inference ({action}) lands in M4 (adapters); not implemented in M2"),
+    )
+}
+
+fn clean_single_id(single: &str) -> String {
+    let mut s = single.trim_matches('/').to_string();
+    if let Some(stripped) = s.strip_prefix("models/") {
+        s = stripped.to_string();
+    }
+    if let Some(stripped) = s.strip_prefix("google/") {
+        s = stripped.to_string();
+    }
+    s
+}
+
+fn find_entry<'a>(entries: &'a [CatalogEntryInternal], single: &str) -> Option<&'a CatalogEntryInternal> {
+    let clean = clean_single_id(single);
+    entries.iter().find(|e| {
+        let id = &e.json.id;
+        id.eq_ignore_ascii_case(single)
+            || id.eq_ignore_ascii_case(&clean)
+            || id.strip_prefix("google/").map(|s| s.eq_ignore_ascii_case(&clean)).unwrap_or(false)
+            || id.strip_prefix("Google/").map(|s| s.eq_ignore_ascii_case(&clean)).unwrap_or(false)
+    })
+}
+
+async fn single_openai(
+    State(state): State<ApiState>,
+    method: Method,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    if let Some((_, action)) = gemini_action(&id) {
+        return gemini_action_stub(&method, &action);
+    }
+    let show_all = q.get("all").map(|v| v == "true").unwrap_or(false);
+    let snap = state.snapshot();
+    let now = now_unix();
+    let now_rfc = crate::backup::format_rfc3339_utc(now);
+    let entries = collect_catalog_entries(&snap, show_all, now, &now_rfc);
+    if let Some(e) = find_entry(&entries, &id) {
+        return Json(e.json.clone()).into_response();
+    }
+    // Go auto special case: routeItems[0] is the built-in auto route.
+    if id.trim().eq_ignore_ascii_case("auto") {
+        let items = evaluate_routes_status(&snap);
+        if let Some(first) = items.first() {
+            let entry = build_route_entry(first, now, &now_rfc);
+            return Json(entry.json).into_response();
+        }
+    }
+    // Go placeholder for unknown single ids (200, owned_by "unknown").
+    #[derive(Serialize)]
+    struct Placeholder {
+        id: String,
+        object: &'static str,
+        #[serde(rename = "type")]
+        typ: &'static str,
+        display_name: String,
+        created: i64,
+        created_at: String,
+        owned_by: &'static str,
+        providers: Vec<String>,
+    }
+    Json(Placeholder {
+        id: id.clone(),
+        object: "model",
+        typ: "model",
+        display_name: id.clone(),
+        created: now,
+        created_at: now_rfc,
+        owned_by: "unknown",
+        providers: Vec::new(),
+    })
+    .into_response()
+}
+
+async fn single_gemini(
+    State(state): State<ApiState>,
+    method: Method,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    if let Some((_, action)) = gemini_action(&id) {
+        return gemini_action_stub(&method, &action);
+    }
+    let show_all = q.get("all").map(|v| v == "true").unwrap_or(false);
+    let snap = state.snapshot();
+    let now = now_unix();
+    let now_rfc = crate::backup::format_rfc3339_utc(now);
+    let entries = collect_catalog_entries(&snap, show_all, now, &now_rfc);
+    if let Some(e) = find_entry(&entries, &id) {
+        return Json(gemini_entry(e)).into_response();
+    }
+    gemini_error(404, "NOT_FOUND", &format!("model not found: {id}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::{ModelHealth, ModelPrice, ProviderRow, ProviderSettingsPayload, RouteTargetData};
+    use std::collections::HashMap;
+
+    fn row(name: &str, model: &str, ctx: i64, inp: f64, outp: f64, latency: i64) -> ProviderRow {
+        let mut s = ProviderSettingsPayload {
+            base_url: "http://127.0.0.1:18500/v1".into(),
+            api_key: "sk-test-fake".into(),
+            models: vec![model.to_string()],
+            ..Default::default()
+        };
+        s.model_status.insert(model.to_string(), ModelHealth { available: true, latency_ms: latency, updated_at: 1700000000, ..Default::default() });
+        s.model_context.insert(model.to_string(), ctx);
+        s.model_pricing.insert(model.to_string(), ModelPrice { input_per_1m: Some(inp), output_per_1m: Some(outp), currency: "USD".into() });
+        ProviderRow { name: name.into(), provider_type: "openai_compatible".into(), enabled: true, settings: s }
+    }
+
+    fn tgt(provider: &str, model: &str) -> RouteTargetData {
+        RouteTargetData { provider: provider.into(), model: model.into(), route: String::new(), enabled: true }
+    }
+    fn tgt_route(r: &str) -> RouteTargetData {
+        RouteTargetData { provider: String::new(), model: String::new(), route: r.into(), enabled: true }
+    }
+
+    #[test]
+    fn aggregation_max_context_cheapest_and_route_min() {
+        let snap = CatalogSnapshot::build_with_active(
+            vec![
+                row("pa", "shared-model", 100000, 10.0, 20.0, 30),
+                row("pb", "shared-model", 50000, 1.0, 2.0, 5),
+            ],
+            Some(vec!["pa".into(), "pb".into()]),
+            vec![
+                RouteData { id: "r-shared".into(), description: String::new(), strategy: "priority".into(), enabled: true, targets: vec![tgt("pa", "shared-model"), tgt("pb", "shared-model")] },
+                RouteData { id: "r-nest".into(), description: String::new(), strategy: "priority".into(), enabled: true, targets: vec![tgt_route("r-shared")] },
+            ],
+        );
+        let entries = collect_catalog_entries(&snap, false, 1700000000, "2023-11-14T22:13:20Z");
+        let ids: Vec<&str> = entries.iter().map(|e| e.json.id.as_str()).collect();
+        assert_eq!(ids, vec!["auto", "r-shared", "r-nest", "shared-model"]);
+
+        let by_id = |id: &str| entries.iter().find(|e| e.json.id == id).unwrap();
+        let shared = by_id("shared-model");
+        assert_eq!(shared.json.context_length, Some(100000), "max context across providers");
+        assert_eq!(shared.json.input_price_per_1m, Some(1.0), "cheapest price");
+        assert_eq!(shared.json.output_price_per_1m, Some(2.0));
+        assert_eq!(shared.json.pricing.as_ref().unwrap().prompt, Some(0.000001));
+        assert_eq!(shared.json.providers, vec!["pa", "pb"]);
+        assert_eq!(shared.json.latency_ms, Some(5), "min available latency");
+        assert_eq!(shared.json.description, "Providers: pa, pb");
+
+        let r = by_id("r-shared");
+        assert_eq!(r.json.context_length, Some(50000), "route min context");
+        assert_eq!(r.json.input_price_per_1m, Some(1.0), "route cheapest price");
+        assert_eq!(r.json.is_route, Some(true));
+        assert_eq!(r.json.providers, vec!["pa", "pb"]);
+
+        let nest = by_id("r-nest");
+        assert_eq!(nest.json.context_length, Some(50000), "nested route min context via leaves");
+        assert_eq!(nest.json.providers, vec!["pa", "pb"]);
+        assert_eq!(nest.json.input_price_per_1m, None, "Go quirk: nested leaves contribute context only, not price");
+        assert_eq!(nest.json.description, "Route (priority): route:r-shared");
+
+        let auto = by_id("auto");
+        assert_eq!(auto.json.is_auto, Some(true));
+        assert_eq!(auto.json.available, true);
+        assert!(auto.json.providers.contains(&"pa".to_string()));
+
+        // Gemini shaping mirrors Go builder (context -> inputTokenLimit only).
+        let g = gemini_entry(shared);
+        assert_eq!(g.name, "models/shared-model");
+        assert_eq!(g.input_token_limit, Some(100000));
+        let _ = HashMap::<String, String>::new();
+        let _ = (
+            crate::catalog::effective_auth_type_str("", "", ""),
+            crate::catalog::has_required_credentials("openai_compatible", "x", "", "", ""),
+        );
+    }
+}
