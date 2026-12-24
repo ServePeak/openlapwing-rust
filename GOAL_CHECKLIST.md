@@ -570,10 +570,16 @@ PASS route-cycle-config-400 / route-cycle-self-400 / route-unknown-ref-400 / rou
    test, fetch-models, models status, unfreeze, gateway protocol-check,
    check-health, proxy test, model scores). They are outside the M3 gate and
    deferred to M4/M6; `tests/admin_stats_backup.rs` still pins their 501 JSON.
-3. Save-time link-local `base_url` deny remains Go behavior: config save
-   accepts it and the upstream request fails with `ssrf_blocked` at dial.
-   The media-URL placeholder is implemented in `adapter.rs`; the oracle's
-   Gemini media-SSRF vectors stay red until the M4 Gemini adapter exists.
+3. Save-time link-local `base_url` denial: **decided not to add a save-time
+   deny**. Go and the contract-oracle fixture deliberately save
+   `oracle-metadata` with `http://169.254.169.254/v1` and expect
+   `seed-config-accepted` 200 (17 providers), then require the request to be
+   blocked. Rust enforces request-time `validate_upstream_url` (unit test
+   rejects `169.254.169.254` and `metadata.google.internal`, allows loopback;
+   oracle `ssrf-provider-metadata-not-served` PASS: 502 `ssrf_blocked` in
+   1 ms). A save-time deny would break the 17-provider oracle seed. The
+   media-URL placeholder is implemented in `adapter.rs`; the oracle's Gemini
+   media-SSRF vectors stay red until the M4 Gemini adapter exists.
 4. Gemini/Vertex inference returns 400 `unsupported_provider` (M4).
 5. `scripts/verify_contracts.sh --target rust` is not wired yet; M3 evidence
    is the direct oracle run above. M4 must add the target and reconcile
