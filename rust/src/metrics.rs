@@ -2040,6 +2040,7 @@ pub struct MetricsWriter {
     tx: tokio::sync::mpsc::Sender<MetricsMsg>,
     pool: std::sync::Arc<StoragePool>,
     task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    overflow: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 pub const METRICS_CHANNEL_CAP: usize = 512;
@@ -2087,11 +2088,13 @@ impl MetricsWriter {
             tx,
             pool,
             task: std::sync::Mutex::new(Some(task)),
+            overflow: std::sync::Mutex::new(Vec::new()),
         }
     }
 
     /// Non-blocking enqueue; if the channel is full, fall back to a
     /// blocking insert on the tokio blocking pool so no request row is lost.
+    /// Overflow inserts are tracked and awaited by `shutdown`.
     pub fn record(&self, rec: NewRequestRecord) {
         let pool = std::sync::Arc::clone(&self.pool);
         match self.tx.try_send(MetricsMsg::Record(rec)) {
@@ -2100,19 +2103,25 @@ impl MetricsWriter {
                 let MetricsMsg::Record(rec) = msg else {
                     return;
                 };
-                tokio::spawn(async move {
+                let handle = tokio::spawn(async move {
                     let _ = tokio::task::spawn_blocking(move || {
-                        let _ = insert_request_sync(&pool, &rec);
+                        if let Err(e) = insert_request_sync(&pool, &rec) {
+                            eprintln!("[metrics] overflow insert failed: {e}");
+                        }
                     })
                     .await;
                 });
+                let mut guard = self.overflow.lock().unwrap_or_else(|e| e.into_inner());
+                guard.retain(|h| !h.is_finished());
+                guard.push(handle);
             }
             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
         }
     }
 
-    /// Flush all enqueued rows and stop the writer task. Called during
-    /// graceful shutdown after the HTTP server has drained in-flight work.
+    /// Flush all enqueued rows, stop the writer task, and await every
+    /// overflow insert. Called during graceful shutdown after the HTTP server
+    /// has drained in-flight work.
     pub async fn shutdown(&self) {
         let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
         if self.tx.send(MetricsMsg::Flush(ack_tx)).await.is_ok() {
@@ -2124,6 +2133,13 @@ impl MetricsWriter {
             .unwrap_or_else(|e| e.into_inner())
             .take();
         if let Some(handle) = handle {
+            let _ = handle.await;
+        }
+        let overflow = {
+            let mut guard = self.overflow.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for handle in overflow {
             let _ = handle.await;
         }
     }
@@ -2190,10 +2206,27 @@ mod tests {
             std::process::id()
         ));
         let pool = StoragePool::open(&dir).expect("open pool");
+        // Hold the shared SQLite writer lock while enqueueing more than the
+        // 512-slot channel capacity so both the bounded channel and overflow
+        // inserts are in flight when shutdown starts.
+        let pool_hold = std::sync::Arc::clone(&pool);
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let hold = std::thread::spawn(move || {
+            pool_hold
+                .with_writer(|_c| {
+                    let _ = locked_tx.send(());
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    Ok(())
+                })
+                .expect("hold writer lock");
+        });
+        locked_rx.recv().expect("writer lock acquired");
+
+        let total = METRICS_CHANNEL_CAP + 188;
         let writer = MetricsWriter::spawn(std::sync::Arc::clone(&pool));
-        for i in 0..150 {
+        for i in 0..total {
             writer.record(NewRequestRecord {
-                timestamp_epoch: 1_700_000_000 + i,
+                timestamp_epoch: 1_700_000_000 + i as i64,
                 client: "c".into(),
                 requested_model: "m".into(),
                 provider: "p".into(),
@@ -2214,10 +2247,14 @@ mod tests {
             });
         }
         writer.shutdown().await;
+        hold.join().expect("hold thread");
         let count: i64 = pool
             .with_reader(|c| Ok(c.query_row("SELECT COUNT(*) FROM requests", [], |r| r.get(0))?))
             .expect("count rows");
-        assert_eq!(count, 150, "shutdown must flush every queued record");
+        assert_eq!(
+            count, total as i64,
+            "shutdown must flush queued and overflow records"
+        );
         drop(writer);
         drop(pool);
         let _ = std::fs::remove_dir_all(&dir);
