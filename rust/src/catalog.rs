@@ -15,7 +15,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use crate::storage::{StoragePool, StorageResult};
@@ -25,7 +25,7 @@ use crate::storage::{StoragePool, StorageResult};
 // pricing.go, routes.go, store.go providerSettingsPayload).
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ModelHealth {
     #[serde(default)]
     pub available: bool,
@@ -48,7 +48,7 @@ impl ModelHealth {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ModelPrice {
     #[serde(default)]
     pub input_per_1m: Option<f64>,
@@ -58,7 +58,7 @@ pub struct ModelPrice {
     pub currency: String,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct QuotaSpec {
     #[serde(default)]
     pub quota_type: String,
