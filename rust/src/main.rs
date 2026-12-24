@@ -150,6 +150,12 @@ fn main() {
         snapshot.route_count(),
         pool.db_path().display()
     );
+    let device_cfg = match lapwingd::device_config::load_device_config(&pool, &data_dir, &snapshot) {
+        Ok(d) => d,
+        Err(e) => fatal("load device config", &e),
+    };
+    let device = Arc::new(std::sync::RwLock::new(device_cfg));
+    let master_key = Arc::new(std::sync::RwLock::new(lapwingd::api::load_master_key(&pool)));
     let catalog = Arc::new(ArcSwap::new(snapshot));
     let client = reclaim::build_upstream_client();
     let addr: std::net::SocketAddr = match format!("127.0.0.1:{port}").parse() {
@@ -197,7 +203,9 @@ fn main() {
             data_dir: data_dir.clone(),
             port,
             version: version.clone(),
-            shutdown_tx,
+            shutdown_tx: shutdown_tx.clone(),
+            device: Arc::clone(&device),
+            master_key: Arc::clone(&master_key),
         };
         let sock_path = paths::control_socket_path(&data_dir);
         let control_handle = tokio::spawn(async move {
@@ -212,8 +220,13 @@ fn main() {
             port,
             catalog: Arc::clone(&catalog),
             admin_token: admin_token.clone(),
-            master_key: Arc::new(std::sync::RwLock::new(lapwingd::api::load_master_key(&pool))),
+            master_key: Arc::clone(&master_key),
             paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pool: Arc::clone(&pool),
+            data_dir: data_dir.clone(),
+            device: Arc::clone(&device),
+            write_lock: Arc::new(std::sync::Mutex::new(())),
+            shutdown_tx,
         };
         let app = lapwingd::api::build_router(state, Arc::clone(&tracker));
 

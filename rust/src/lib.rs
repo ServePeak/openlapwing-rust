@@ -6,6 +6,7 @@ pub mod api;
 pub mod backup;
 pub mod catalog;
 pub mod control;
+pub mod device_config;
 pub mod flock;
 pub mod guard;
 pub mod modality;

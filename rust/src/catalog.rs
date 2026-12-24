@@ -84,7 +84,7 @@ pub struct QuotaSpec {
 
 /// Mirror of Go `providerSettingsPayload` (the `settings_config` JSONblob).
 /// Load-time only: converted into arena ranges by the builder.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ProviderSettingsPayload {
     #[serde(default)]
     pub label: String,

@@ -5,10 +5,11 @@
 //! typed entry structs — no `serde_json::Value` trees, no per-request
 //! HashMap grouping (DESIGN §4).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use arc_swap::ArcSwap;
 use axum::{
@@ -21,7 +22,8 @@ use axum::{
     Json, Router,
 };
 use bytes::Bytes;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 
 use crate::catalog::{
     AggregatedModel, AggContrib, CatalogSnapshot, ModelEntry, ProviderEntry, RouteData,
@@ -47,6 +49,12 @@ pub struct ApiState {
     /// Gateway master API key (authorization for catalog endpoints).
     pub master_key: Arc<RwLock<String>>,
     pub paused: Arc<AtomicBool>,
+    pub pool: Arc<StoragePool>,
+    pub data_dir: PathBuf,
+    pub device: Arc<RwLock<crate::device_config::DeviceConfig>>,
+    /// Serializes config/routes writes (Go configWriteMu).
+    pub write_lock: Arc<Mutex<()>>,
+    pub shutdown_tx: watch::Sender<bool>,
 }
 
 impl ApiState {
@@ -54,10 +62,49 @@ impl ApiState {
         self.port.to_string()
     }
     pub fn master_key(&self) -> String {
-        self.master_key.read().map(|g| g.clone()).unwrap_or_default()
+        self.master_key
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|e| e.into_inner().clone())
     }
     pub fn snapshot(&self) -> Arc<CatalogSnapshot> {
         self.catalog.load_full()
+    }
+    pub fn device(&self) -> crate::device_config::DeviceConfig {
+        self.device
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|e| e.into_inner().clone())
+    }
+    pub fn set_device(&self, d: crate::device_config::DeviceConfig) {
+        match self.device.write() {
+            Ok(mut g) => *g = d,
+            Err(e) => *e.into_inner() = d,
+        }
+    }
+    pub fn set_master_key(&self, k: String) {
+        match self.master_key.write() {
+            Ok(mut g) => *g = k,
+            Err(e) => *e.into_inner() = k,
+        }
+    }
+    /// Reload snapshot (+ device + master key) from SQLite/config.toml.
+    pub fn reload_all(&self) -> Result<(), String> {
+        let snap = crate::catalog::load_from_pool(&self.pool, &self.data_dir)
+            .map_err(|e| e.to_string())?;
+        let dev = crate::device_config::load_device_config(&self.pool, &self.data_dir, &snap)
+            .map_err(|e| e.to_string())?;
+        let master = load_master_key(&self.pool);
+        self.catalog.store(snap);
+        self.set_device(dev);
+        self.set_master_key(master);
+        Ok(())
+    }
+    fn reload_snapshot_only(&self) -> Result<(), String> {
+        let snap = crate::catalog::load_from_pool(&self.pool, &self.data_dir)
+            .map_err(|e| e.to_string())?;
+        self.catalog.store(snap);
+        Ok(())
     }
 }
 
@@ -336,6 +383,10 @@ async fn track_inflight(
 pub fn build_router(state: ApiState, tracker: Arc<ActivityTracker>) -> Router {
     Router::new()
         .route("/api/health", any(health))
+        .route("/api/models", any(api_models_paginated))
+        .route("/api/models/{*id}", any(api_models_single))
+        .route("/api/config", any(api_config))
+        .route("/api/routes", any(api_routes))
         .route("/v1/models", any(list_openai))
         .route("/v1/models/{*id}", any(single_openai))
         .route("/v1beta/models", any(list_gemini))
@@ -391,12 +442,15 @@ struct HealthResponse {
 
 async fn health(State(state): State<ApiState>) -> Json<HealthResponse> {
     let snap = state.snapshot();
+    let dev = state.device();
+    let pending_restart = (!dev.port.is_empty() && dev.port != state.port_str())
+        || dev.cfg_allow_lan() != false;
     Json(HealthResponse {
         status: "ok",
         port: state.port_str(),
         listen_port: state.port_str(),
         listen_allow_lan: false,
-        pending_restart: false,
+        pending_restart,
         host_os: go_os_name(),
         host_arch: std::env::consts::ARCH,
         version: state.version.clone(),
@@ -1545,6 +1599,1000 @@ async fn single_gemini(
         return Json(gemini_entry(e)).into_response();
     }
     gemini_error(404, "NOT_FOUND", &format!("model not found: {id}"))
+}
+
+// ---------------------------------------------------------------------------
+// /api/models: server-paginated (M2; closes M0 TODO #1) + dual fallback
+// /api/config, /api/routes: admin config parity (Go server.go/routes_api.go)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Default, Clone)]
+struct RouteTargetIn {
+    #[serde(default)]
+    provider: String,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    route: String,
+    #[serde(default)]
+    enabled: Option<bool>,
+}
+
+#[derive(Deserialize, Default, Clone)]
+struct RouteIn {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    strategy: String,
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    targets: Vec<RouteTargetIn>,
+}
+
+impl From<RouteIn> for RouteData {
+    fn from(r: RouteIn) -> Self {
+        RouteData {
+            id: r.id,
+            description: r.description,
+            strategy: r.strategy,
+            enabled: r.enabled.unwrap_or(true),
+            targets: r
+                .targets
+                .into_iter()
+                .map(|t| crate::catalog::RouteTargetData {
+                    provider: t.provider,
+                    model: t.model,
+                    route: t.route,
+                    enabled: t.enabled.unwrap_or(true),
+                })
+                .collect(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct RouteTargetJson {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    provider: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    model: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    route: String,
+    enabled: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct RouteJson {
+    id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    description: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    strategy: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    targets: Vec<RouteTargetJson>,
+}
+
+fn route_to_json(r: &RouteData) -> RouteJson {
+    RouteJson {
+        id: r.id.clone(),
+        description: r.description.clone(),
+        strategy: r.strategy.clone(),
+        enabled: Some(r.enabled),
+        targets: r
+            .targets
+            .iter()
+            .map(|t| RouteTargetJson {
+                provider: t.provider.clone(),
+                model: t.model.clone(),
+                route: t.route.clone(),
+                enabled: Some(t.enabled),
+            })
+            .collect(),
+    }
+}
+
+#[derive(Serialize)]
+pub struct RouteTargetStatusJson {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub provider: String,
+    pub model: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub route: String,
+    pub enabled: bool,
+    pub available: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub matched_providers: Vec<String>,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    pub reason: String,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub latency_ms: i64,
+}
+
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[derive(Serialize)]
+pub struct RouteStatusJson {
+    pub id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    pub strategy: String,
+    pub enabled: bool,
+    pub builtin: bool,
+    pub overrides_model: bool,
+    pub available: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub all_frozen: bool,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub frozen_remaining_ms: i64,
+    pub available_targets: usize,
+    pub enabled_targets: usize,
+    pub total_targets: usize,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub pool_providers: usize,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub pool_models: usize,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub context_length: i64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub modality: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub modalities: Vec<String>,
+    pub targets: Vec<RouteTargetStatusJson>,
+}
+
+pub fn route_status_json(item: &RouteStatusInternal) -> RouteStatusJson {
+    RouteStatusJson {
+        id: item.id.clone(),
+        description: item.description.clone(),
+        strategy: item.strategy.clone(),
+        enabled: item.enabled,
+        builtin: item.builtin,
+        overrides_model: item.overrides_model,
+        available: item.available,
+        all_frozen: false,
+        frozen_remaining_ms: 0,
+        available_targets: item.available_targets,
+        enabled_targets: item.enabled_targets,
+        total_targets: item.total_targets,
+        pool_providers: item.pool_providers,
+        pool_models: item.pool_models,
+        context_length: item.meta_context,
+        modality: item.modality.clone(),
+        modalities: item.modalities.clone(),
+        targets: item
+            .targets
+            .iter()
+            .map(|t| RouteTargetStatusJson {
+                provider: t.provider.clone(),
+                model: t.model.clone(),
+                route: t.route.clone(),
+                enabled: t.enabled,
+                available: t.available,
+                matched_providers: t.matched_providers.clone(),
+                reason: t.reason.to_string(),
+                latency_ms: t.latency_ms,
+            })
+            .collect(),
+    }
+}
+
+fn routes_status_json(snap: &CatalogSnapshot) -> Vec<RouteStatusJson> {
+    evaluate_routes_status(snap).iter().map(route_status_json).collect()
+}
+
+#[derive(Serialize)]
+struct MediaPoolJson {
+    modality: String,
+    endpoint: String,
+    available_models: usize,
+    pool_providers: usize,
+    targets: Vec<RouteTargetStatusJson>,
+}
+
+#[derive(Serialize)]
+struct MediaPoolsJson {
+    image: MediaPoolJson,
+    audio_tts: MediaPoolJson,
+    audio_stt: MediaPoolJson,
+    music: MediaPoolJson,
+    video: MediaPoolJson,
+}
+
+fn media_pools_json() -> MediaPoolsJson {
+    let pool = |modality: &str, endpoint: &str| MediaPoolJson {
+        modality: modality.to_string(),
+        endpoint: endpoint.to_string(),
+        available_models: 0,
+        pool_providers: 0,
+        targets: Vec::new(),
+    };
+    MediaPoolsJson {
+        image: pool("image", "/v1/images/generations"),
+        audio_tts: pool("audio_tts", "/v1/audio/speech"),
+        audio_stt: pool("audio_stt", "/v1/audio/transcriptions"),
+        music: pool("music", "/v1/audio/music"),
+        video: pool("video", "/v1/videos"),
+    }
+}
+
+#[derive(Serialize)]
+struct RoutesListBody {
+    routes: Vec<RouteStatusJson>,
+    media_pools: MediaPoolsJson,
+    frozen_providers: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct RoutesWriteBody {
+    status: &'static str,
+    routes: Vec<RouteStatusJson>,
+}
+
+/// Go `persistRoutes` (routes_api.go:698): normalize + validate the full
+/// list, save config.toml, refresh device state + catalog snapshot.
+/// Caller holds the write lock. Errors map to 500 at HTTP layer (Go).
+fn persist_routes_locked(state: &ApiState, next: &[RouteData]) -> Result<(), String> {
+    let normalized = route_cfg::normalize_routes(next);
+    route_cfg::validate_routes(&normalized)?;
+    let mut nd = state.device();
+    nd.routes = normalized;
+    crate::device_config::save_config_toml(&state.data_dir, &nd)?;
+    state.set_device(nd);
+    state.reload_snapshot_only()?;
+    Ok(())
+}
+
+async fn api_routes(
+    State(state): State<ApiState>,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    match method {
+        Method::GET => {
+            let snap = state.snapshot();
+            Json(RoutesListBody {
+                routes: routes_status_json(&snap),
+                media_pools: media_pools_json(),
+                frozen_providers: Vec::new(),
+            })
+            .into_response()
+        }
+        Method::POST => {
+            if body.len() > (1 << 20) {
+                return json_error(400, "Invalid JSON: http: request body too large");
+            }
+            let incoming: RouteData = match serde_json::from_slice::<RouteIn>(&body) {
+                Ok(r) => RouteData::from(r),
+                Err(e) => return json_error(400, &format!("Invalid JSON: {e}")),
+            };
+            let incoming = route_cfg::normalize_route(&incoming);
+            if route_cfg::is_auto_id(&incoming.id) {
+                return json_error(400, "Built-in route \"auto\" already exists; use PUT to update it");
+            }
+            if let Err(e) = route_cfg::validate_route(&incoming) {
+                return json_error(400, &e);
+            }
+            let _guard = state.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let cur = state.device().routes;
+            if cur.iter().any(|r| r.id.trim().eq_ignore_ascii_case(&incoming.id)) {
+                return json_error(409, &format!("route id {:?} already exists", incoming.id));
+            }
+            let mut next = cur;
+            next.push(incoming);
+            match persist_routes_locked(&state, &next) {
+                Ok(()) => {}
+                Err(e) => return json_error(500, &e),
+            }
+            drop(_guard);
+            let snap = state.snapshot();
+            let mut resp = Json(RoutesWriteBody {
+                status: "ok",
+                routes: routes_status_json(&snap),
+            })
+            .into_response();
+            *resp.status_mut() = StatusCode::CREATED;
+            resp
+        }
+        Method::PUT => {
+            if body.len() > (1 << 20) {
+                return json_error(400, "Invalid JSON: http: request body too large");
+            }
+            #[derive(Deserialize)]
+            struct PutPayload {
+                #[serde(default)]
+                original_id: String,
+                route: RouteIn,
+            }
+            let payload: PutPayload = match serde_json::from_slice(&body) {
+                Ok(p) => p,
+                Err(e) => return json_error(400, &format!("Invalid JSON: {e}")),
+            };
+            let incoming = route_cfg::normalize_route(&RouteData::from(payload.route));
+            let mut orig_id = payload.original_id.trim().to_string();
+            if orig_id.is_empty() {
+                orig_id = incoming.id.clone();
+            }
+            if route_cfg::is_auto_id(&orig_id) && !route_cfg::is_auto_id(&incoming.id) {
+                return json_error(400, "Built-in route \"auto\" cannot be renamed");
+            }
+            if !route_cfg::is_auto_id(&orig_id) && route_cfg::is_auto_id(&incoming.id) {
+                return json_error(400, "Cannot rename a custom route to reserved id \"auto\"");
+            }
+            if let Err(e) = route_cfg::validate_route(&incoming) {
+                return json_error(400, &e);
+            }
+            let _guard = state.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let cur = state.device().routes;
+            let mut next: Vec<RouteData> = Vec::new();
+            let mut replaced = false;
+            for existing in &cur {
+                if existing.id.trim().eq_ignore_ascii_case(&orig_id) {
+                    next.push(incoming.clone());
+                    replaced = true;
+                    continue;
+                }
+                if existing.id.trim().eq_ignore_ascii_case(&incoming.id) {
+                    return json_error(409, &format!("route id {:?} already exists", incoming.id));
+                }
+                next.push(existing.clone());
+            }
+            if !replaced {
+                if route_cfg::is_auto_id(&incoming.id) {
+                    let mut with_auto = vec![incoming.clone()];
+                    with_auto.extend(next);
+                    next = with_auto;
+                } else {
+                    return json_error(404, &format!("route {:?} not found", orig_id));
+                }
+            }
+            match persist_routes_locked(&state, &next) {
+                Ok(()) => {}
+                Err(e) => return json_error(500, &e),
+            }
+            drop(_guard);
+            let snap = state.snapshot();
+            Json(RoutesWriteBody {
+                status: "ok",
+                routes: routes_status_json(&snap),
+            })
+            .into_response()
+        }
+        Method::DELETE => {
+            let id = q.get("id").map(|s| s.trim().to_string()).unwrap_or_default();
+            if id.is_empty() {
+                return json_error(400, "Missing route id");
+            }
+            if route_cfg::is_auto_id(&id) {
+                return json_error(400, "Built-in route \"auto\" cannot be deleted");
+            }
+            let _guard = state.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let cur = state.device().routes;
+            let mut next: Vec<RouteData> = Vec::new();
+            let mut removed = false;
+            for existing in &cur {
+                if existing.id.trim().eq_ignore_ascii_case(&id) {
+                    removed = true;
+                    continue;
+                }
+                next.push(existing.clone());
+            }
+            if !removed {
+                return json_error(404, &format!("route {:?} not found", id));
+            }
+            match persist_routes_locked(&state, &next) {
+                Ok(()) => {}
+                Err(e) => return json_error(500, &e),
+            }
+            drop(_guard);
+            let snap = state.snapshot();
+            Json(RoutesWriteBody {
+                status: "ok",
+                routes: routes_status_json(&snap),
+            })
+            .into_response()
+        }
+        _ => json_error(405, "Method not allowed"),
+    }
+}
+
+// -- /api/config ------------------------------------------------------------
+
+#[derive(Serialize)]
+struct ConfigJson {
+    host: String,
+    port: String,
+    proxy_url: String,
+    db_path: String,
+    api_key: String,
+    default_model: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    fallback_model: String,
+    active_providers: Option<Vec<String>>,
+    affinity_policy: String,
+    allow_lan: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auto_fallback: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    log_retention_days: Option<i64>,
+    verbose_logging: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    launch_at_login: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    minimize_to_tray: Option<bool>,
+    setup_completed: bool,
+    providers: Vec<crate::device_config::ProviderFull>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    routes: Vec<RouteJson>,
+}
+
+#[derive(Serialize)]
+struct LanJson {
+    allow_lan: bool,
+    listen_allow_lan: bool,
+    listen_port: String,
+    pending_restart: bool,
+    local_ip: String,
+    port: String,
+    lan_url: String,
+}
+
+#[derive(Serialize)]
+struct ConfigResponse {
+    config: ConfigJson,
+    listen_port: String,
+    listen_allow_lan: bool,
+    pending_restart: bool,
+    host_os: &'static str,
+    host_arch: &'static str,
+    version: String,
+    lan: LanJson,
+}
+
+#[cfg(unix)]
+fn get_local_ip() -> String {
+    // Go getLocalIP (server.go:2258): first non-loopback IPv4 starting
+    // 192.168. / 10. / 172. via interface enumeration.
+    unsafe {
+        let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut head) != 0 || head.is_null() {
+            return String::new();
+        }
+        let mut result = String::new();
+        let mut cur = head;
+        let mut guard = 0usize;
+        while !cur.is_null() && guard < 256 {
+            guard += 1;
+            let node = &*cur;
+            if !node.ifa_addr.is_null() && (*node.ifa_addr).sa_family as i32 == libc::AF_INET {
+                let sin = node.ifa_addr as *const libc::sockaddr_in;
+                // s_addr is stored in network byte order (memory order ==
+                // dotted-quad order), so native-endian bytes are the octets.
+                let octets = (*sin).sin_addr.s_addr.to_ne_bytes();
+                let s = format!("{}.{}.{}.{}", octets[0], octets[1], octets[2], octets[3]);
+                if s.starts_with("192.168.") || s.starts_with("10.") || s.starts_with("172.") {
+                    result = s;
+                    break;
+                }
+            }
+            cur = node.ifa_next;
+        }
+        libc::freeifaddrs(head);
+        result
+    }
+}
+
+#[cfg(not(unix))]
+fn get_local_ip() -> String {
+    String::new()
+}
+
+fn get_config_response(state: &ApiState) -> Response {
+    let snap = state.snapshot();
+    let dev = state.device();
+    let mut providers = crate::device_config::snapshot_to_full_providers(&snap);
+    for p in &mut providers {
+        p.api_key = crate::device_config::mask_secret_key(&p.api_key);
+        p.credentials_json = if p.credentials_json.trim().is_empty() {
+            String::new()
+        } else {
+            "••••••••".to_string()
+        };
+    }
+    let cfg_allow_lan = dev.cfg_allow_lan();
+    let listen_port = state.port_str();
+    let pending_restart = (!dev.port.is_empty() && dev.port != listen_port) || cfg_allow_lan != false;
+    let local_ip = get_local_ip();
+    let lan_url = if !local_ip.is_empty() {
+        format!("http://{local_ip}:{listen_port}")
+    } else {
+        String::new()
+    };
+    Json(ConfigResponse {
+        config: ConfigJson {
+            host: dev.host.clone(),
+            port: dev.port.clone(),
+            proxy_url: dev.proxy_url.clone(),
+            db_path: state.pool.db_path().display().to_string(),
+            api_key: crate::device_config::mask_secret_key(&dev.api_key),
+            default_model: dev.default_model.clone(),
+            fallback_model: dev.fallback_model.clone(),
+            active_providers: dev.active_providers.clone(),
+            affinity_policy: dev.affinity_policy.clone(),
+            allow_lan: dev.allow_lan,
+            auto_fallback: dev.auto_fallback,
+            log_retention_days: dev.log_retention_days,
+            verbose_logging: dev.verbose_logging,
+            launch_at_login: Some(dev.is_launch_at_login_enabled()),
+            minimize_to_tray: dev.minimize_to_tray,
+            setup_completed: dev.setup_completed,
+            providers,
+            routes: dev.routes.iter().map(route_to_json).collect(),
+        },
+        listen_port: listen_port.clone(),
+        listen_allow_lan: false,
+        pending_restart,
+        host_os: go_os_name(),
+        host_arch: std::env::consts::ARCH,
+        version: state.version.clone(),
+        lan: LanJson {
+            allow_lan: cfg_allow_lan,
+            listen_allow_lan: false,
+            listen_port,
+            pending_restart,
+            local_ip,
+            port: dev.port.clone(),
+            lan_url,
+        },
+    })
+    .into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct IncomingConfig {
+    #[serde(default)]
+    host: Option<String>,
+    #[serde(default)]
+    port: Option<String>,
+    #[serde(default)]
+    proxy_url: Option<String>,
+    #[serde(default)]
+    db_path: Option<String>,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    default_model: Option<String>,
+    #[serde(default)]
+    fallback_model: Option<String>,
+    #[serde(default)]
+    active_providers: Option<Vec<String>>,
+    #[serde(default)]
+    affinity_policy: Option<String>,
+    #[serde(default)]
+    allow_lan: Option<bool>,
+    #[serde(default)]
+    auto_fallback: Option<bool>,
+    #[serde(default)]
+    log_retention_days: Option<i64>,
+    #[serde(default)]
+    verbose_logging: Option<bool>,
+    #[serde(default)]
+    launch_at_login: Option<bool>,
+    #[serde(default)]
+    minimize_to_tray: Option<bool>,
+    #[serde(default)]
+    setup_completed: Option<bool>,
+    #[serde(default)]
+    providers: Option<Vec<crate::device_config::ProviderFull>>,
+    #[serde(default)]
+    routes: Option<Vec<RouteIn>>,
+}
+
+#[derive(Serialize)]
+struct ConfigPostBody {
+    success: bool,
+    restart_required: bool,
+    message: String,
+}
+
+fn post_config_response(state: &ApiState, body: &Bytes) -> Response {
+    if body.len() > (8 << 20) {
+        return json_error(400, "Failed to read request body: http: request body too large");
+    }
+    let root: serde_json::Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => return json_error(400, &format!("Invalid JSON: {e}")),
+    };
+    // Go unwraps {"config": {...}} when present and non-null; rawFields are
+    // the inner object's keys (presence drives preservation semantics).
+    let (inner, raw_fields): (serde_json::Value, HashSet<String>) = match root.get("config") {
+        Some(cfg) if !cfg.is_null() => {
+            let fields = cfg
+                .as_object()
+                .map(|o| o.keys().cloned().collect())
+                .unwrap_or_default();
+            (cfg.clone(), fields)
+        }
+        _ => {
+            let fields = root
+                .as_object()
+                .map(|o| o.keys().cloned().collect())
+                .unwrap_or_default();
+            (root.clone(), fields)
+        }
+    };
+    let incoming: IncomingConfig = match serde_json::from_value(inner) {
+        Ok(c) => c,
+        Err(e) => return json_error(400, &format!("Invalid JSON: {e}")),
+    };
+
+    // Custom header/body validation runs before any state change (Go order).
+    if let Some(providers) = &incoming.providers {
+        for p in providers {
+            if let Some(headers) = &p.custom_headers {
+                if let Err(e) = crate::device_config::validate_custom_headers(headers) {
+                    return json_error(
+                        400,
+                        &format!("Invalid custom headers for provider {}: {e}", p.name),
+                    );
+                }
+            }
+            if let Some(cbody) = &p.custom_body {
+                if let Err(e) = crate::device_config::validate_custom_body(cbody) {
+                    return json_error(
+                        400,
+                        &format!("Invalid custom body for provider {}: {e}", p.name),
+                    );
+                }
+            }
+        }
+    }
+
+    let _guard = state.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let old_device = state.device();
+    let snap = state.snapshot();
+    let old_providers = crate::device_config::snapshot_to_full_providers(&snap);
+
+    let mut new_device = old_device.clone();
+    if let Some(v) = &incoming.host {
+        if !v.is_empty() { new_device.host = v.clone(); }
+    }
+    if let Some(v) = &incoming.port {
+        if !v.is_empty() { new_device.port = v.clone(); }
+    }
+    if let Some(v) = &incoming.default_model {
+        if !v.is_empty() { new_device.default_model = v.clone(); }
+    }
+    if raw_fields.contains("proxy_url") {
+        new_device.proxy_url = incoming.proxy_url.clone().unwrap_or_default();
+    }
+    if !raw_fields.contains("api_key") {
+        // keep old (already cloned)
+    } else {
+        let v = incoming.api_key.clone().unwrap_or_default();
+        if !crate::device_config::is_masked_secret(&v) {
+            new_device.api_key = v;
+        }
+    }
+    if raw_fields.contains("allow_lan") {
+        new_device.allow_lan = incoming.allow_lan.unwrap_or(false);
+        if !new_device.allow_lan && new_device.host == "0.0.0.0" {
+            new_device.host = "127.0.0.1".to_string();
+        }
+    }
+    if raw_fields.contains("verbose_logging") {
+        new_device.verbose_logging = incoming.verbose_logging.unwrap_or(false);
+    }
+    if incoming.launch_at_login.is_none() {
+        new_device.launch_at_login = Some(old_device.is_launch_at_login_enabled());
+    } else {
+        new_device.launch_at_login = incoming.launch_at_login;
+    }
+    if !raw_fields.contains("setup_completed") {
+        // keep old
+    } else {
+        new_device.setup_completed = incoming.setup_completed.unwrap_or(false);
+    }
+    new_device.auto_fallback = Some(
+        incoming
+            .auto_fallback
+            .unwrap_or_else(|| old_device.is_auto_fallback_enabled()),
+    );
+    new_device.log_retention_days = Some(
+        incoming
+            .log_retention_days
+            .unwrap_or_else(|| old_device.effective_log_retention_days()),
+    );
+    new_device.minimize_to_tray = Some(
+        incoming
+            .minimize_to_tray
+            .unwrap_or_else(|| old_device.is_minimize_to_tray_enabled()),
+    );
+    if raw_fields.contains("fallback_model") {
+        new_device.fallback_model = incoming.fallback_model.clone().unwrap_or_default();
+    }
+    if let Some(v) = &incoming.db_path {
+        if !v.is_empty() { new_device.db_path = v.clone(); }
+    }
+    if let Some(v) = &incoming.affinity_policy {
+        if !v.is_empty() { new_device.affinity_policy = v.clone(); }
+    }
+
+    // Providers with Go preservation semantics for omitted/masked fields.
+    let mut new_providers: Vec<crate::device_config::ProviderFull> =
+        if !raw_fields.contains("providers") && !old_providers.is_empty() {
+            old_providers.clone()
+        } else {
+            incoming.providers.clone().unwrap_or_default()
+        };
+    for i in 0..new_providers.len() {
+        let oldp = old_providers
+            .iter()
+            .find(|o| o.name.trim().eq_ignore_ascii_case(new_providers[i].name.trim()))
+            .cloned();
+        if let Some(oldp) = oldp {
+            let p = &mut new_providers[i];
+            if crate::device_config::is_masked_secret(&p.api_key) || p.api_key.is_empty() {
+                p.api_key = oldp.api_key.clone();
+            }
+            let cred = p.credentials_json.clone();
+            if crate::device_config::is_masked_secret(&cred)
+                || (cred.trim().is_empty()
+                    && p.effective_auth_type() == "credentials_json"
+                    && !oldp.credentials_json.is_empty())
+            {
+                p.credentials_json = oldp.credentials_json.clone();
+            }
+            if p.model_status.is_none() { p.model_status = oldp.model_status.clone(); }
+            if p.model_pricing.is_none() { p.model_pricing = oldp.model_pricing.clone(); }
+            if p.model_context.is_none() { p.model_context = oldp.model_context.clone(); }
+            if p.model_free.is_none() { p.model_free = oldp.model_free.clone(); }
+            if p.free.is_none() { p.free = oldp.free; }
+            if p.custom_headers.is_none() { p.custom_headers = oldp.custom_headers.clone(); }
+            if p.custom_body.is_none() { p.custom_body = oldp.custom_body.clone(); }
+            if p.source.is_empty() { p.source = oldp.source.clone(); }
+            if p.quota_spec.is_none() { p.quota_spec = oldp.quota_spec.clone(); }
+            if p.model_quotas.is_none() { p.model_quotas = oldp.model_quotas.clone(); }
+            let endpoint_changed = p.base_url.trim() != oldp.base_url.trim()
+                || !p.provider_type.trim().eq_ignore_ascii_case(oldp.provider_type.trim());
+            if endpoint_changed && p.models_fetched_at == oldp.models_fetched_at {
+                p.models_fetched_at = 0;
+            } else if p.models_fetched_at == 0 && oldp.models_fetched_at > 0 && !endpoint_changed {
+                p.models_fetched_at = oldp.models_fetched_at;
+            }
+        }
+        // Single credential mechanism per provider (Go).
+        if new_providers[i].effective_auth_type() == "credentials_json" {
+            new_providers[i].api_key.clear();
+        } else {
+            new_providers[i].credentials_json.clear();
+        }
+    }
+
+    if raw_fields.contains("active_providers") {
+        new_device.active_providers = incoming.active_providers.clone();
+    } else {
+        new_device.active_providers = old_device.active_providers.clone();
+    }
+
+    if !raw_fields.contains("routes") {
+        new_device.routes = old_device.routes.clone();
+    } else {
+        let raw_routes: Vec<RouteData> = incoming
+            .routes
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .map(RouteData::from)
+            .collect();
+        // Task/Go ValidateRoutes duplicate semantics: reject duplicates in
+        // the raw list (Go HTTP layer pre-dedups via NormalizeRoutes — the
+        // Rust surface follows ValidateRoutes itself; see checklist).
+        if let Some(dup) = route_cfg::find_duplicate_route_id(&raw_routes) {
+            drop(_guard);
+            return json_error(400, &format!("Invalid routes: duplicate route id {dup:?}"));
+        }
+        let normalized = route_cfg::normalize_routes(&raw_routes);
+        if let Err(e) = route_cfg::validate_routes(&normalized) {
+            drop(_guard);
+            return json_error(400, &format!("Invalid routes: {e}"));
+        }
+        new_device.routes = normalized;
+    }
+
+    crate::device_config::sanitize_active_providers(&mut new_device, &new_providers);
+
+    if let Err(e) = crate::device_config::save_secrets_and_providers(
+        &state.pool,
+        &new_device,
+        &new_providers,
+        true,
+    ) {
+        drop(_guard);
+        return json_error(500, &format!("Failed to save credentials to SQLite: {e}"));
+    }
+    if let Err(e) = crate::device_config::save_config_toml(&state.data_dir, &new_device) {
+        let _ = crate::device_config::save_secrets_and_providers(
+            &state.pool,
+            &old_device,
+            &old_providers,
+            false,
+        );
+        drop(_guard);
+        return json_error(500, &format!("Failed to save device config: {e}"));
+    }
+
+    state.set_device(new_device.clone());
+    if let Err(e) = state.reload_snapshot_only() {
+        eprintln!("[lapwingd] warn: catalog reload after config save failed: {e}");
+    }
+    state.set_master_key(load_master_key(&state.pool));
+    drop(_guard);
+
+    let new_listen_lan = new_device.cfg_allow_lan();
+    let restart_required = new_device.port != state.port_str() || new_listen_lan != false;
+    Json(ConfigPostBody {
+        success: true,
+        restart_required,
+        message: if restart_required {
+            "Configuration saved (port or LAN bind changes take effect after gateway restart)"
+                .to_string()
+        } else {
+            "Configuration saved and applied".to_string()
+        },
+    })
+    .into_response()
+}
+
+async fn api_config(State(state): State<ApiState>, method: Method, body: Bytes) -> Response {
+    match method {
+        Method::GET => get_config_response(&state),
+        Method::POST => post_config_response(&state, &body),
+        _ => json_error(405, "Method Not Allowed"),
+    }
+}
+
+// -- /api/models pagination ---------------------------------------------------
+
+#[derive(Serialize)]
+struct ApiModelsPage {
+    object: &'static str,
+    data: Vec<ModelEntryJson>,
+    total: usize,
+    offset: usize,
+    limit: usize,
+    has_more: bool,
+    first_id: Option<String>,
+    last_id: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ApiModelsDual {
+    object: &'static str,
+    data: Vec<ModelEntryJson>,
+    models: Vec<GeminiEntry>,
+    has_more: bool,
+    first_id: Option<String>,
+    last_id: Option<String>,
+}
+
+fn parse_usize(q: &HashMap<String, String>, key: &str) -> Option<usize> {
+    q.get(key).and_then(|v| v.trim().parse::<usize>().ok())
+}
+
+async fn api_models_paginated(
+    State(state): State<ApiState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let show_all = q.get("all").map(|v| v == "true").unwrap_or(false);
+    let snap = state.snapshot();
+    let now = now_unix();
+    let now_rfc = crate::backup::format_rfc3339_utc(now);
+    let entries = collect_catalog_entries(&snap, show_all, now, &now_rfc);
+
+    if q.get("format").map(|v| v == "dual").unwrap_or(false) {
+        // Legacy full dual-shape list (Go handleModels response), ignoring
+        // pagination params exactly like Go ignores them.
+        let first_id = entries.first().map(|e| e.json.id.clone());
+        let last_id = entries.last().map(|e| e.json.id.clone());
+        let models: Vec<GeminiEntry> = entries.iter().map(gemini_entry).collect();
+        return Json(ApiModelsDual {
+            object: "list",
+            data: entries.into_iter().map(|e| e.json).collect(),
+            models,
+            has_more: false,
+            first_id,
+            last_id,
+        })
+        .into_response();
+    }
+
+    let q_lower = q.get("q").map(|s| s.to_lowercase()).filter(|s| !s.is_empty());
+    let provider_lower = q
+        .get("provider")
+        .map(|s| s.to_lowercase())
+        .filter(|s| !s.is_empty());
+    let free_filter: Option<bool> = q.get("free").and_then(|v| match v.trim().to_lowercase().as_str() {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    });
+
+    let filtered: Vec<CatalogEntryInternal> = entries
+        .into_iter()
+        .filter(|e| {
+            if let Some(needle) = &q_lower {
+                if !e.json.id.to_lowercase().contains(needle.as_str()) {
+                    return false;
+                }
+            }
+            if let Some(needle) = &provider_lower {
+                let hit = e.json.providers.iter().chain(e.all_providers.iter())
+                    .any(|p| p.to_lowercase() == *needle);
+                if !hit {
+                    return false;
+                }
+            }
+            if let Some(want_free) = free_filter {
+                if e.free_known_true != want_free {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+
+    let total = filtered.len();
+    let offset = parse_usize(&q, "offset").unwrap_or(0);
+    let mut limit = parse_usize(&q, "limit").unwrap_or(100);
+    if limit == 0 {
+        limit = 100;
+    }
+    if limit > 1000 {
+        limit = 1000;
+    }
+    let page: Vec<ModelEntryJson> = filtered
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .map(|e| e.json)
+        .collect();
+    let has_more = offset + page.len() < total;
+    let first_id = page.first().map(|e| e.id.clone());
+    let last_id = page.last().map(|e| e.id.clone());
+    Json(ApiModelsPage {
+        object: "list",
+        data: page,
+        total,
+        offset,
+        limit,
+        has_more,
+        first_id,
+        last_id,
+    })
+    .into_response()
+}
+
+async fn api_models_single(
+    State(state): State<ApiState>,
+    method: Method,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    single_openai(State(state), method, Path(id), Query(q)).await
 }
 
 #[cfg(test)]

@@ -83,6 +83,8 @@ pub struct ControlState {
     pub port: u16,
     pub version: String,
     pub shutdown_tx: watch::Sender<bool>,
+    pub device: Arc<std::sync::RwLock<crate::device_config::DeviceConfig>>,
+    pub master_key: Arc<std::sync::RwLock<String>>,
 }
 
 impl ControlState {
@@ -108,6 +110,21 @@ impl ControlState {
                 let data_dir = self.data_dir.clone();
                 match tokio::task::spawn_blocking(move || catalog::load_from_pool(&pool, &data_dir)).await {
                     Ok(Ok(snapshot)) => {
+                        // Refresh device prefs + master key alongside the
+                        // catalog so HTTP handlers observe the same state.
+                        if let Ok(dev) =
+                            crate::device_config::load_device_config(&self.pool, &self.data_dir, &snapshot)
+                        {
+                            match self.device.write() {
+                                Ok(mut g) => *g = dev,
+                                Err(e) => *e.into_inner() = dev,
+                            }
+                            let mk = crate::api::load_master_key(&self.pool);
+                            match self.master_key.write() {
+                                Ok(mut g) => *g = mk,
+                                Err(e) => *e.into_inner() = mk,
+                            }
+                        }
                         self.catalog.store(snapshot);
                         self.counts_response("reloaded")
                     }
