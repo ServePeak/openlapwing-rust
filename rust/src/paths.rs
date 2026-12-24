@@ -15,6 +15,7 @@ pub const DB_FILE_NAME: &str = "gateway.db";
 pub const CONFIG_FILE_NAME: &str = "config.toml";
 pub const LOCK_FILE_NAME: &str = "lapwing.lock";
 pub const CONTROL_SOCKET_NAME: &str = "control.sock";
+pub const ADMIN_TOKEN_NAME: &str = "admin.token";
 
 /// Pure resolution (no filesystem side effects).
 pub fn default_data_dir() -> PathBuf {
@@ -73,6 +74,10 @@ pub fn lock_path(data_dir: &Path) -> PathBuf {
 
 pub fn control_socket_path(data_dir: &Path) -> PathBuf {
     data_dir.join(CONTROL_SOCKET_NAME)
+}
+
+pub fn admin_token_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(ADMIN_TOKEN_NAME)
 }
 
 /// Create the data dir (0700) if needed and tighten an existing dir to 0700.

@@ -217,6 +217,80 @@ pub fn http_get(port: u16, path: &str) -> Option<(u32, String)> {
     Some((status, body))
 }
 
+/// Raw HTTP request with caller-controlled headers (for Host/Origin/token
+/// guard tests). Returns (status, decoded body, raw response headers).
+/// Handles both content-length and chunked bodies (streaming catalog).
+pub fn http_raw(
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> Option<(u32, String, String)> {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).ok()?;
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(15)))
+        .ok();
+    let has_host = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host"));
+    let mut req = format!("{method} {path} HTTP/1.1\r\n");
+    if !has_host {
+        req.push_str(&format!("Host: 127.0.0.1:{port}\r\n"));
+    }
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if let Some(b) = body {
+        req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+    }
+    req.push_str("Connection: close\r\n\r\n");
+    if let Some(b) = body {
+        req.push_str(b);
+    }
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut raw: Vec<u8> = Vec::new();
+    stream.read_to_end(&mut raw).ok()?;
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+    let status: u32 = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let payload = &raw[split + 4..];
+    let body_bytes: Vec<u8> = if head.to_lowercase().contains("transfer-encoding: chunked") {
+        let mut out: Vec<u8> = Vec::new();
+        let mut pos = 0usize;
+        loop {
+            // Find end of chunk-size line.
+            let mut eol = pos;
+            while eol + 1 < payload.len() && !(payload[eol] == b'\r' && payload[eol + 1] == b'\n') {
+                eol += 1;
+            }
+            if eol + 1 >= payload.len() {
+                break;
+            }
+            let size_str = String::from_utf8_lossy(&payload[pos..eol]).into_owned();
+            let size = usize::from_str_radix(size_str.trim().split(';').next().unwrap_or("0"), 16)
+                .unwrap_or(0);
+            pos = eol + 2;
+            if size == 0 {
+                break;
+            }
+            let end = (pos + size).min(payload.len());
+            out.extend_from_slice(&payload[pos..end]);
+            pos = end + 2; // skip trailing CRLF
+            if pos > payload.len() {
+                break;
+            }
+        }
+        out
+    } else {
+        payload.to_vec()
+    };
+    Some((status, String::from_utf8_lossy(&body_bytes).into_owned(), head))
+}
+
 pub fn wait_health(port: u16, timeout: std::time::Duration) -> Option<(u32, String)> {
     let deadline = std::time::Instant::now() + timeout;
     let mut last = None;

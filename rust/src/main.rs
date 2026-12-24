@@ -19,7 +19,8 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use axum::{
-    extract::{Request, State},
+    extract::{ConnectInfo, Request, State},
+    http::StatusCode,
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
@@ -65,6 +66,47 @@ async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
         models: snap.model_count(),
         routes: snap.route_count(),
     })
+}
+
+#[derive(Clone)]
+struct GuardState {
+    port: u16,
+    admin_token: String,
+}
+
+fn header_str<'a>(req: &'a Request, name: &str) -> Option<&'a str> {
+    req.headers().get(name).and_then(|v| v.to_str().ok())
+}
+
+/// Admin guard middleware (M2 stage A; full API in api.rs): /api/* requires
+/// a valid X-Lapwing-Token or loopback peer + exact-match Host, plus the
+/// Origin/Sec-Fetch write guard. See lapwingd::guard for Go parity notes.
+async fn admin_guard(
+    State(g): State<GuardState>,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path().to_string();
+    if path == "/api/health" || path.starts_with("/api/") {
+        let decision = lapwingd::guard::check_admin_request(
+            &lapwingd::guard::AdminRequest {
+                method: req.method().as_str(),
+                host: header_str(&req, "host"),
+                origin: header_str(&req, "origin"),
+                sec_fetch_site: header_str(&req, "sec-fetch-site"),
+                lapwing_token: header_str(&req, "x-lapwing-token"),
+                peer,
+            },
+            g.port,
+            &g.admin_token,
+        );
+        if let Err((status, message)) = decision {
+            let code = StatusCode::from_u16(status).unwrap_or(StatusCode::FORBIDDEN);
+            return (code, Json(serde_json::json!({ "error": message }))).into_response();
+        }
+    }
+    next.run(req).await.into_response()
 }
 
 /// In-flight tracking middleware: the idle-quiescence task only fires
@@ -185,6 +227,12 @@ fn main() {
         Ok(p) => p,
         Err(e) => fatal("open storage pool", &e),
     };
+    // Per-boot 256-bit admin token (0600 file, overwritten every boot).
+    let admin_token = lapwingd::guard::generate_admin_token();
+    let token_path = paths::admin_token_path(&data_dir);
+    if let Err(e) = lapwingd::guard::write_admin_token(&token_path, &admin_token) {
+        eprintln!("[lapwingd] warn: cannot write admin token {}: {e}", token_path.display());
+    }
     let snapshot = match catalog::load_from_pool(&pool, &data_dir) {
         Ok(s) => s,
         Err(e) => fatal("load catalog snapshot", &e),
@@ -262,6 +310,13 @@ fn main() {
             .route("/api/health", get(health))
             .with_state(state)
             .layer(middleware::from_fn_with_state(
+                GuardState {
+                    port,
+                    admin_token: admin_token.clone(),
+                },
+                admin_guard,
+            ))
+            .layer(middleware::from_fn_with_state(
                 Arc::clone(&tracker),
                 track_inflight,
             ));
@@ -289,7 +344,12 @@ fn main() {
         };
 
         eprintln!("[lapwingd] listening on {addr} (control.sock {})", paths::control_socket_path(&data_dir).display());
-        let serve_result = axum::serve(listener, app).with_graceful_shutdown(graceful).await;
+        let serve_result = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(graceful)
+        .await;
         control_handle.abort();
         match serve_result {
             Ok(()) => 0,

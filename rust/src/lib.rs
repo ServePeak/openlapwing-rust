@@ -6,6 +6,7 @@ pub mod backup;
 pub mod catalog;
 pub mod control;
 pub mod flock;
+pub mod guard;
 pub mod paths;
 pub mod reclaim;
 pub mod storage;
