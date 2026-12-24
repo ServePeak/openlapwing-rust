@@ -1,0 +1,6 @@
+//! lapwingd library: M1 core (storage, catalog, control IPC, backup crypto).
+//! The binary in `main.rs` wires these together; integration tests use this
+//! library surface. Full HTTP API parity lands in M2+.
+
+pub mod paths;
+pub mod version;
