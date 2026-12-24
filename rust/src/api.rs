@@ -145,7 +145,7 @@ struct UnauthorizedBody {
     error: ApiErrorObject,
 }
 
-fn json_error(status: u16, message: &str) -> Response {
+pub(crate) fn json_error(status: u16, message: &str) -> Response {
     let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (code, Json(ErrorBody { error: message.to_string() })).into_response()
 }
@@ -387,6 +387,26 @@ pub fn build_router(state: ApiState, tracker: Arc<ActivityTracker>) -> Router {
         .route("/api/models/{*id}", any(api_models_single))
         .route("/api/config", any(api_config))
         .route("/api/routes", any(api_routes))
+        .route("/api/stats", any(crate::admin::api_stats))
+        .route("/api/chart", any(crate::admin::api_chart))
+        .route("/api/logs", any(crate::admin::api_logs))
+        .route("/api/logs/analytics", any(crate::admin::api_logs_analytics))
+        .route("/api/logs/clear", any(crate::admin::api_logs_clear))
+        .route("/api/backup/export", any(crate::admin::api_backup_export))
+        .route("/api/backup/preview", any(crate::admin::api_backup_preview))
+        .route("/api/backup/import", any(crate::admin::api_backup_import))
+        .route("/api/gateway/reload", any(crate::admin::api_gateway_reload))
+        .route("/api/gateway/toggle", any(crate::admin::api_gateway_toggle))
+        .route("/api/gateway/stop", any(crate::admin::api_gateway_stop))
+        .route("/api/gateway/protocol-check", any(crate::admin::stub_protocol_check))
+        .route("/api/check-health", any(crate::admin::stub_check_health))
+        .route("/api/proxy/test", any(crate::admin::stub_proxy_test))
+        .route("/api/providers/test", any(crate::admin::stub_provider_test))
+        .route("/api/providers/unfreeze", any(crate::admin::stub_unfreeze))
+        .route("/api/providers/fetch-models", any(crate::admin::stub_fetch_models))
+        .route("/api/providers/models/status", any(crate::admin::stub_models_status))
+        .route("/api/models/test", any(crate::admin::stub_models_test))
+        .route("/api/models/scores", any(crate::admin::stub_models_scores))
         .route("/v1/models", any(list_openai))
         .route("/v1/models/{*id}", any(single_openai))
         .route("/v1beta/models", any(list_gemini))

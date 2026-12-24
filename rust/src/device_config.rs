@@ -836,7 +836,7 @@ struct ConfigSnapshotBackup {
 
 /// Go `CreateConfigSnapshotBackup` (store.go:363): 0600 JSON snapshots in
 /// `<data>/backups/`, keeping the newest 10.
-fn create_config_snapshot_backup(db_path: &Path, cfg: &DeviceConfig, providers: &[ProviderFull]) -> Result<(), String> {
+pub(crate) fn create_config_snapshot_backup(db_path: &Path, cfg: &DeviceConfig, providers: &[ProviderFull]) -> Result<(), String> {
     if db_path.as_os_str().is_empty() || db_path == Path::new(":memory:") {
         return Ok(());
     }
