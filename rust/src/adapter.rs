@@ -19,6 +19,7 @@ use axum::http::HeaderMap;
 use reqwest::header::{HeaderName, HeaderValue};
 use serde_json::{json, Map, Value};
 
+use crate::signatures::{next_call_id, normalize_model_name, SignatureEntry, SignatureStore};
 use crate::catalog::{CatalogSnapshot, ProviderEntry};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +27,7 @@ pub enum Protocol {
     Chat,
     Responses,
     Messages,
+    Gemini,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,7 +35,15 @@ pub enum UpstreamKind {
     OpenAiChat,
     OpenAiResponses,
     Anthropic,
+    GeminiStudio,
+    GeminiVertex,
     Unsupported,
+}
+
+impl UpstreamKind {
+    pub fn is_gemini(self) -> bool {
+        matches!(self, UpstreamKind::GeminiStudio | UpstreamKind::GeminiVertex)
+    }
 }
 
 pub fn upstream_kind(provider_type: &str) -> UpstreamKind {
@@ -43,6 +53,12 @@ pub fn upstream_kind(provider_type: &str) -> UpstreamKind {
         }
         "openai_responses" | "responses" => UpstreamKind::OpenAiResponses,
         "anthropic" | "anthropic_messages" | "claude" => UpstreamKind::Anthropic,
+        "google_ai_studio" | "ai_studio" | "google_gemini" | "gemini" | "gemini_studio" => {
+            UpstreamKind::GeminiStudio
+        }
+        "gcp_vertex_ai" | "gcp_vertex" | "vertex_ai" | "vertex" | "gcp" => {
+            UpstreamKind::GeminiVertex
+        }
         _ => UpstreamKind::Unsupported,
     }
 }
@@ -81,6 +97,95 @@ pub fn resolve_messages_url(base_url: &str) -> String {
     }
 }
 
+fn append_query_pairs(base: String, pairs: &[(&str, &str)]) -> String {
+    if pairs.is_empty() {
+        return base;
+    }
+    match reqwest::Url::parse(&base) {
+        Ok(mut u) => {
+            {
+                let mut q = u.query_pairs_mut();
+                for (k, v) in pairs {
+                    if !v.is_empty() {
+                        q.append_pair(k, v);
+                    }
+                }
+            }
+            u.to_string()
+        }
+        Err(_) => base,
+    }
+}
+
+pub fn resolve_gemini_studio_url(base_url: &str, model: &str, stream: bool, api_key: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    let base = if base.is_empty() {
+        "https://generativelanguage.googleapis.com"
+    } else {
+        base
+    };
+    let action = if stream { "streamGenerateContent" } else { "generateContent" };
+    let mut target = if base.contains("/models") {
+        format!("{base}/{model}:{action}")
+    } else if base.ends_with("/v1beta") || base.ends_with("/v1") {
+        format!("{base}/models/{model}:{action}")
+    } else {
+        format!("{base}/v1beta/models/{model}:{action}")
+    };
+    let mut pairs: Vec<(&str, &str)> = Vec::new();
+    if stream {
+        pairs.push(("alt", "sse"));
+    }
+    let key = api_key.trim();
+    if !key.is_empty() {
+        pairs.push(("key", key));
+    }
+    target = append_query_pairs(target, &pairs);
+    target
+}
+
+pub fn resolve_gemini_vertex_url(
+    base_url: &str,
+    project_id: &str,
+    location: &str,
+    model: &str,
+    stream: bool,
+    api_key: &str,
+) -> String {
+    let location = {
+        let v = location.trim();
+        if v.is_empty() { "global" } else { v }
+    };
+    let base = base_url.trim().trim_end_matches('/');
+    let host_default = if location.eq_ignore_ascii_case("global") {
+        "https://aiplatform.googleapis.com".to_string()
+    } else {
+        format!("https://{location}-aiplatform.googleapis.com")
+    };
+    let base = if base.is_empty() { host_default.as_str() } else { base };
+    let action = if stream { "streamGenerateContent" } else { "generateContent" };
+    let project = project_id.trim();
+    let mut target = if base.contains("/models") {
+        format!("{base}/{model}:{action}")
+    } else if project.is_empty() {
+        format!("{base}/v1/publishers/google/models/{model}:{action}")
+    } else {
+        format!(
+            "{base}/v1/projects/{project}/locations/{location}/publishers/google/models/{model}:{action}"
+        )
+    };
+    let mut pairs: Vec<(&str, &str)> = Vec::new();
+    if stream {
+        pairs.push(("alt", "sse"));
+    }
+    let key = api_key.trim();
+    if !key.is_empty() {
+        pairs.push(("key", key));
+    }
+    target = append_query_pairs(target, &pairs);
+    target
+}
+
 fn host_is_blocked(host: &str) -> bool {
     let h = host.trim().trim_matches(|c| c == '[' || c == ']').to_lowercase();
     if h == "metadata.google.internal" || h == "metadata" {
@@ -111,6 +216,34 @@ pub fn validate_upstream_url(url: &str) -> Result<(), String> {
         return Err(format!("provider host {host} is blocked (link-local/metadata SSRF guard)"));
     }
     Ok(())
+}
+
+fn percent_encode_query(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.as_bytes() {
+        match *b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char)
+            }
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
+/// Redact a provider API key from transport/error text, both raw and as the
+/// percent-encoded query value used in Gemini/Vertex URLs.
+pub fn redact_query_secret(input: &str, secret: &str) -> String {
+    let s = secret.trim();
+    if s.is_empty() {
+        return input.to_string();
+    }
+    let mut out = input.replace(s, "[REDACTED]");
+    let encoded = percent_encode_query(s);
+    if encoded != s {
+        out = out.replace(&encoded, "[REDACTED]");
+    }
+    out
 }
 
 /// True when a remote media URL points at a private/loopback/link-local
@@ -387,6 +520,428 @@ fn ensure_object(body: &Value) -> Result<Map<String, Value>, String> {
         .ok_or_else(|| "request body must be a JSON object".to_string())
 }
 
+fn media_part_from_url(url: &str) -> Value {
+    let trimmed = url.trim();
+    if let Some(rest) = trimmed.strip_prefix("data:") {
+        if let Some((header, data)) = rest.split_once(',') {
+            let mime = header.split(';').next().unwrap_or("").trim();
+            if !mime.is_empty() && !data.is_empty() {
+                return json!({"inlineData": {"mimeType": mime, "data": data}});
+            }
+        }
+    }
+    // Remote URLs are never fetched by the adapter (SSRF guard); private
+    // remote media becomes Go's `[Remote Media: <url>]` placeholder text.
+    json!({"text": format!("[Remote Media: {trimmed}]")})
+}
+
+fn extract_image_url(block: &Value) -> Option<String> {
+    if let Some(v) = block.get("image_url") {
+        if let Some(s) = v.as_str() {
+            return Some(s.to_string());
+        }
+        if let Some(s) = v.get("url").and_then(|x| x.as_str()) {
+            return Some(s.to_string());
+        }
+    }
+    for k in ["url", "file_url", "file_data"] {
+        if let Some(s) = block.get(k).and_then(|x| x.as_str()) {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+fn gemini_parts_from_openai_content(content: &Value) -> Vec<Value> {
+    let mut parts = Vec::new();
+    match content {
+        Value::String(s) => {
+            if !s.trim().is_empty() {
+                parts.push(json!({"text": s}));
+            }
+        }
+        Value::Array(arr) => {
+            for block in arr {
+                if let Some(s) = block.as_str() {
+                    if !s.trim().is_empty() {
+                        parts.push(json!({"text": s}));
+                    }
+                    continue;
+                }
+                if let Some(audio) = block.get("input_audio") {
+                    let data = audio.get("data").and_then(|v| v.as_str()).unwrap_or("");
+                    let format = audio.get("format").and_then(|v| v.as_str()).unwrap_or("wav");
+                    if !data.is_empty() {
+                        parts.push(json!({"inlineData": {
+                            "mimeType": format!("audio/{}", format.trim_start_matches("audio/")),
+                            "data": data
+                        }}));
+                        continue;
+                    }
+                }
+                let typ = block.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if typ == "image_url" || block.get("image_url").is_some() {
+                    if let Some(url) = extract_image_url(block) {
+                        parts.push(media_part_from_url(&url));
+                        continue;
+                    }
+                }
+                if let Some(text) = block
+                    .get("text")
+                    .or_else(|| block.get("input_text"))
+                    .and_then(|v| v.as_str())
+                {
+                    if !text.trim().is_empty() {
+                        parts.push(json!({"text": text}));
+                    }
+                }
+            }
+        }
+        Value::Null => {}
+        other => {
+            let s = other.to_string();
+            if !s.trim().is_empty() {
+                parts.push(json!({"text": s}));
+            }
+        }
+    }
+    parts
+}
+
+fn gemini_function_declarations(body: &Value) -> Vec<Value> {
+    let mut decls = Vec::new();
+    let Some(tools) = body.get("tools").and_then(|v| v.as_array()) else {
+        return decls;
+    };
+    for tool in tools {
+        let typ = tool.get("type").and_then(|v| v.as_str()).unwrap_or("function");
+        if typ != "function" {
+            continue;
+        }
+        let fn_obj = tool.get("function").unwrap_or(tool);
+        let Some(name) = fn_obj.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if name.trim().is_empty() {
+            continue;
+        }
+        let mut decl = Map::new();
+        decl.insert("name".into(), json!(name.trim()));
+        if let Some(desc) = fn_obj.get("description").and_then(|v| v.as_str()) {
+            if !desc.is_empty() {
+                decl.insert("description".into(), json!(desc));
+            }
+        }
+        if let Some(params) = fn_obj.get("parameters") {
+            if params.is_object() {
+                let empty_props = params
+                    .get("properties")
+                    .and_then(|v| v.as_object())
+                    .map(|m| m.is_empty())
+                    .unwrap_or(true);
+                if !empty_props {
+                    decl.insert("parameters".into(), params.clone());
+                }
+            }
+        }
+        decls.push(Value::Object(decl));
+    }
+    decls
+}
+
+pub(crate) fn build_gemini_body_from_chat(
+    body: &Value,
+    target_model: &str,
+    strip_call_ids: bool,
+    signatures: Option<&SignatureStore>,
+    provider_name: &str,
+) -> Result<Value, String> {
+    let messages = messages_from_value(body);
+    let effective_model = normalize_model_name(target_model);
+
+    let mut system_texts: Vec<String> = Vec::new();
+    let mut tool_msg_exists: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut tool_name_by_call_id: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for m in &messages {
+        let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("");
+        if role == "system" || role == "developer" {
+            let text = m.get("content").map(text_of_content).unwrap_or_default();
+            if !text.trim().is_empty() {
+                system_texts.push(text);
+            }
+        }
+        if role == "tool" {
+            if let Some(id) = m.get("tool_call_id").and_then(|v| v.as_str()) {
+                if !id.is_empty() {
+                    tool_msg_exists.insert(id.to_string());
+                }
+            }
+        }
+        if role == "assistant" {
+            if let Some(tcs) = m.get("tool_calls").and_then(|v| v.as_array()) {
+                for tc in tcs {
+                    let id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                    let name = tc
+                        .get("function")
+                        .and_then(|f| f.get("name"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if !id.is_empty() && !name.is_empty() {
+                        tool_name_by_call_id.insert(id.to_string(), name.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut kept: std::collections::HashMap<String, SignatureEntry> =
+        std::collections::HashMap::new();
+    for m in &messages {
+        if m.get("role").and_then(|v| v.as_str()) != Some("assistant") {
+            continue;
+        }
+        let Some(tcs) = m.get("tool_calls").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for tc in tcs {
+            let id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            if id.is_empty() || !tool_msg_exists.contains(id) {
+                continue;
+            }
+            let Some(store) = signatures else {
+                continue;
+            };
+            let Some(entry) = store.recall(id) else {
+                continue;
+            };
+            let provider_ok = entry.provider.is_empty()
+                || provider_name.is_empty()
+                || entry.provider.eq_ignore_ascii_case(provider_name);
+            let model_ok = entry.model.is_empty()
+                || effective_model.is_empty()
+                || normalize_model_name(&entry.model) == effective_model;
+            if provider_ok && model_ok && !entry.thought_signature.is_empty() {
+                kept.insert(id.to_string(), entry);
+            }
+        }
+    }
+
+    let mut contents: Vec<Value> = Vec::new();
+    for m in &messages {
+        let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+        match role {
+            "system" | "developer" => continue,
+            "tool" => {
+                let cid = m.get("tool_call_id").and_then(|v| v.as_str()).unwrap_or("");
+                let content = m.get("content").map(text_of_content).unwrap_or_default();
+                let fallback_name = tool_name_by_call_id
+                    .get(cid)
+                    .cloned()
+                    .unwrap_or_else(|| "tool_call".to_string());
+                if let Some(entry) = kept.get(cid) {
+                    let name = if entry.fn_name.is_empty() {
+                        fallback_name
+                    } else {
+                        entry.fn_name.clone()
+                    };
+                    let mut fr = Map::new();
+                    if !strip_call_ids && !entry.fn_id.is_empty() {
+                        fr.insert("id".into(), json!(entry.fn_id));
+                    }
+                    fr.insert("name".into(), json!(name));
+                    fr.insert("response".into(), json!({"result": content}));
+                    contents.push(json!({
+                        "role": "user",
+                        "parts": [{"functionResponse": Value::Object(fr)}]
+                    }));
+                } else {
+                    let summary = format!(
+                        "Earlier turn summary: the {fallback_name} tool returned:\n{content}"
+                    );
+                    contents.push(json!({"role": "user", "parts": [{"text": summary}]}));
+                }
+            }
+            "assistant" => {
+                let mut parts =
+                    gemini_parts_from_openai_content(m.get("content").unwrap_or(&Value::Null));
+                if let Some(tcs) = m.get("tool_calls").and_then(|v| v.as_array()) {
+                    for tc in tcs {
+                        let cid = tc.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                        let fn_obj = tc.get("function");
+                        let raw_name = fn_obj
+                            .and_then(|f| f.get("name"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("tool_call");
+                        let args_raw = fn_obj
+                            .and_then(|f| f.get("arguments"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if let Some(entry) = kept.get(cid) {
+                            let fn_name = if entry.fn_name.is_empty() {
+                                raw_name.to_string()
+                            } else {
+                                entry.fn_name.clone()
+                            };
+                            let args: Value = serde_json::from_str(args_raw)
+                                .ok()
+                                .filter(|v: &Value| v.is_object())
+                                .unwrap_or_else(|| json!({}));
+                            let mut fc = Map::new();
+                            if !strip_call_ids && !entry.fn_id.is_empty() {
+                                fc.insert("id".into(), json!(entry.fn_id));
+                            }
+                            fc.insert("name".into(), json!(fn_name));
+                            fc.insert("args".into(), args);
+                            parts.push(json!({
+                                "thoughtSignature": entry.thought_signature,
+                                "functionCall": Value::Object(fc)
+                            }));
+                        } else {
+                            parts.push(json!({
+                                "text": format!(
+                                    "Earlier turn summary: invoked the {raw_name} tool with input {args_raw}."
+                                )
+                            }));
+                        }
+                    }
+                }
+                if !parts.is_empty() {
+                    contents.push(json!({"role": "model", "parts": parts}));
+                }
+            }
+            _ => {
+                let parts =
+                    gemini_parts_from_openai_content(m.get("content").unwrap_or(&Value::Null));
+                if !parts.is_empty() {
+                    contents.push(json!({"role": "user", "parts": parts}));
+                }
+            }
+        }
+    }
+    if contents.is_empty() {
+        contents.push(json!({"role": "user", "parts": [{"text": "Hello"}]}));
+    }
+
+    let mut out = Map::new();
+    out.insert("contents".into(), Value::Array(contents));
+    if !system_texts.is_empty() {
+        let parts: Vec<Value> = system_texts.iter().map(|t| json!({"text": t})).collect();
+        out.insert("systemInstruction".into(), json!({"parts": parts}));
+    }
+    let decls = gemini_function_declarations(body);
+    if !decls.is_empty() {
+        out.insert("tools".into(), json!([{"functionDeclarations": decls}]));
+    }
+    let mut gen = Map::new();
+    for src in ["max_tokens", "max_completion_tokens", "max_output_tokens"] {
+        if let Some(v) = body.get(src).and_then(|x| x.as_i64()) {
+            if v > 0 {
+                gen.insert("maxOutputTokens".into(), json!(v));
+                break;
+            }
+        }
+    }
+    if let Some(v) = body.get("temperature") {
+        if v.is_number() {
+            gen.insert("temperature".into(), v.clone());
+        }
+    }
+    if let Some(v) = body.get("top_p") {
+        if v.is_number() {
+            gen.insert("topP".into(), v.clone());
+        }
+    }
+    if let Some(stop) = body.get("stop") {
+        let seqs: Vec<Value> = match stop {
+            Value::String(s) if !s.is_empty() => vec![json!(s)],
+            Value::Array(arr) => arr.clone(),
+            _ => Vec::new(),
+        };
+        if !seqs.is_empty() {
+            gen.insert("stopSequences".into(), Value::Array(seqs));
+        }
+    }
+    if !gen.is_empty() {
+        out.insert("generationConfig".into(), Value::Object(gen));
+    }
+    Ok(Value::Object(out))
+}
+
+fn gemini_contents_to_chat_messages(body: &Value) -> Vec<Value> {
+    let mut msgs = Vec::new();
+    if let Some(sys) = body.get("systemInstruction").or_else(|| body.get("system_instruction")) {
+        let mut text = String::new();
+        if let Some(parts) = sys.get("parts").and_then(|v| v.as_array()) {
+            for p in parts {
+                if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
+                    text.push_str(t);
+                }
+            }
+        }
+        if !text.trim().is_empty() {
+            msgs.push(json!({"role": "system", "content": text}));
+        }
+    }
+    if let Some(contents) = body.get("contents").and_then(|v| v.as_array()) {
+        for c in contents {
+            let role = match c.get("role").and_then(|v| v.as_str()).unwrap_or("user") {
+                "model" | "assistant" => "assistant",
+                _ => "user",
+            };
+            let mut text = String::new();
+            if let Some(parts) = c.get("parts").and_then(|v| v.as_array()) {
+                for p in parts {
+                    if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
+                        if !text.is_empty() {
+                            text.push('\n');
+                        }
+                        text.push_str(t);
+                    }
+                }
+            }
+            if !text.trim().is_empty() {
+                msgs.push(json!({"role": role, "content": text}));
+            }
+        }
+    }
+    msgs
+}
+
+fn build_gemini_body_from_responses(
+    body: &Value,
+    target_model: &str,
+    strip_call_ids: bool,
+    signatures: Option<&SignatureStore>,
+    provider_name: &str,
+) -> Result<Value, String> {
+    let mut msgs: Vec<Value> = Vec::new();
+    if let Some(sys) = extract_system_prompt(body) {
+        msgs.push(json!({"role": "system", "content": sys}));
+    }
+    msgs.push(json!({"role": "user", "content": responses_input_text(body)}));
+    let synth = json!({"messages": msgs});
+    build_gemini_body_from_chat(&synth, target_model, strip_call_ids, signatures, provider_name)
+}
+
+fn build_gemini_body_from_messages(
+    body: &Value,
+    target_model: &str,
+    strip_call_ids: bool,
+    signatures: Option<&SignatureStore>,
+    provider_name: &str,
+) -> Result<Value, String> {
+    let mut msgs: Vec<Value> = Vec::new();
+    if let Some(sys) = extract_system_prompt(body) {
+        msgs.push(json!({"role": "system", "content": sys}));
+    }
+    for (role, content) in simple_messages(body) {
+        msgs.push(json!({"role": role, "content": content}));
+    }
+    let synth = json!({"messages": msgs});
+    build_gemini_body_from_chat(&synth, target_model, strip_call_ids, signatures, provider_name)
+}
+
 fn convert_inbound_to_upstream(
     inbound: Protocol,
     kind: UpstreamKind,
@@ -394,6 +949,7 @@ fn convert_inbound_to_upstream(
     snap: &CatalogSnapshot,
     target_model: &str,
     inbound_body: &Value,
+    signatures: Option<&SignatureStore>,
 ) -> Result<(Value, bool), String> {
     let mut obj = ensure_object(inbound_body)?;
     let stream = inbound_body
@@ -401,7 +957,7 @@ fn convert_inbound_to_upstream(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     obj.insert("model".to_string(), Value::String(target_model.to_string()));
-
+    let provider_name = snap.provider_name(provider);
     let mut out = match (inbound, kind) {
         (Protocol::Chat, UpstreamKind::OpenAiChat)
         | (Protocol::Responses, UpstreamKind::OpenAiResponses)
@@ -508,10 +1064,106 @@ fn convert_inbound_to_upstream(
             }
             Value::Object(m)
         }
+        (Protocol::Gemini, UpstreamKind::GeminiStudio)
+        | (Protocol::Gemini, UpstreamKind::GeminiVertex) => {
+            let mut m = obj;
+            m.remove("model");
+            m.remove("stream");
+            let mut v = Value::Object(m);
+            replace_private_media_urls(&mut v);
+            v
+        }
+        (Protocol::Chat, UpstreamKind::GeminiStudio)
+        | (Protocol::Chat, UpstreamKind::GeminiVertex) => {
+            build_gemini_body_from_chat(
+                inbound_body,
+                target_model,
+                kind == UpstreamKind::GeminiVertex,
+                signatures,
+                provider_name,
+            )?
+        }
+        (Protocol::Responses, UpstreamKind::GeminiStudio)
+        | (Protocol::Responses, UpstreamKind::GeminiVertex) => {
+            build_gemini_body_from_responses(
+                inbound_body,
+                target_model,
+                kind == UpstreamKind::GeminiVertex,
+                signatures,
+                provider_name,
+            )?
+        }
+        (Protocol::Messages, UpstreamKind::GeminiStudio)
+        | (Protocol::Messages, UpstreamKind::GeminiVertex) => {
+            build_gemini_body_from_messages(
+                inbound_body,
+                target_model,
+                kind == UpstreamKind::GeminiVertex,
+                signatures,
+                provider_name,
+            )?
+        }
+        (Protocol::Gemini, UpstreamKind::OpenAiChat) => {
+            let mut m = Map::new();
+            m.insert("model".into(), json!(target_model));
+            m.insert(
+                "messages".into(),
+                Value::Array(gemini_contents_to_chat_messages(inbound_body)),
+            );
+            if stream {
+                m.insert("stream".into(), json!(true));
+            }
+            Value::Object(m)
+        }
+        (Protocol::Gemini, UpstreamKind::OpenAiResponses) => {
+            let text = gemini_contents_to_chat_messages(inbound_body)
+                .iter()
+                .map(|m| {
+                    let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+                    let content = m.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                    if role == "assistant" {
+                        format!("assistant: {content}")
+                    } else {
+                        content.to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut m = Map::new();
+            m.insert("model".into(), json!(target_model));
+            m.insert("input".into(), json!(text));
+            if stream {
+                m.insert("stream".into(), json!(true));
+            }
+            Value::Object(m)
+        }
+        (Protocol::Gemini, UpstreamKind::Anthropic) => {
+            let mut m = Map::new();
+            m.insert("model".into(), json!(target_model));
+            m.insert("max_tokens".into(), json!(4096));
+            let msgs = gemini_contents_to_chat_messages(inbound_body);
+            let sys: Vec<&str> = msgs
+                .iter()
+                .filter(|x| x.get("role").and_then(|v| v.as_str()) == Some("system"))
+                .filter_map(|x| x.get("content").and_then(|v| v.as_str()))
+                .collect();
+            if !sys.is_empty() {
+                m.insert("system".into(), json!(sys.join("\n")));
+            }
+            let chat_msgs: Vec<Value> = msgs
+                .into_iter()
+                .filter(|x| x.get("role").and_then(|v| v.as_str()) != Some("system"))
+                .collect();
+            m.insert("messages".into(), Value::Array(chat_msgs));
+            if stream {
+                m.insert("stream".into(), json!(true));
+            }
+            Value::Object(m)
+        }
         (_, UpstreamKind::Unsupported) => {
             let typ = snap.arena_str(provider.provider_type);
             return Err(format!(
-                "provider type [{typ}] is not implemented in M3 (Gemini/Vertex land in M4)"
+                "provider type [{typ}] is not supported by the adapter"
             ));
         }
     };
@@ -567,17 +1219,43 @@ pub fn prepare_request(
     inbound: Protocol,
     inbound_body: &Value,
     client_headers: &HeaderMap,
+    signatures: Option<&SignatureStore>,
 ) -> Result<PreparedRequest, String> {
     let provider_type = snap.arena_str(provider.provider_type);
     let kind = upstream_kind(provider_type);
     let base_url = snap.arena_str(provider.base_url);
+    let api_key = snap.arena_str(provider.api_key).trim();
+    let stream_hint = inbound_body
+        .get("stream")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let url = match kind {
         UpstreamKind::OpenAiChat => resolve_chat_url(base_url),
         UpstreamKind::OpenAiResponses => resolve_responses_url(base_url),
         UpstreamKind::Anthropic => resolve_messages_url(base_url),
+        UpstreamKind::GeminiStudio => {
+            resolve_gemini_studio_url(base_url, target_model, stream_hint, api_key)
+        }
+        UpstreamKind::GeminiVertex => {
+            let creds = snap.arena_str(provider.credentials_json).trim();
+            if api_key.is_empty() && !creds.is_empty() {
+                return Err(
+                    "Vertex credentials_json OAuth is not implemented in M4; configure an API key"
+                        .to_string(),
+                );
+            }
+            resolve_gemini_vertex_url(
+                base_url,
+                snap.arena_str(provider.project_id),
+                snap.arena_str(provider.location),
+                target_model,
+                stream_hint,
+                api_key,
+            )
+        }
         UpstreamKind::Unsupported => {
             return Err(format!(
-                "provider type [{provider_type}] is not implemented in M3 (Gemini/Vertex land in M4)"
+                "provider type [{provider_type}] is not supported by the adapter"
             ))
         }
     };
@@ -590,6 +1268,7 @@ pub fn prepare_request(
         snap,
         target_model,
         inbound_body,
+        signatures,
     )?;
 
     let mut headers: Vec<(String, String)> = Vec::new();
@@ -600,12 +1279,20 @@ pub fn prepare_request(
     if stream {
         headers.push(("Accept".into(), "text/event-stream".into()));
     }
-    let api_key = snap.arena_str(provider.api_key).trim();
     match kind {
         UpstreamKind::Anthropic => {
             if !api_key.is_empty() {
                 headers.push(("x-api-key".into(), api_key.to_string()));
             }
+        }
+        UpstreamKind::GeminiStudio => {
+            // API key travels in the query string; no Authorization header.
+        }
+        UpstreamKind::GeminiVertex => {
+            headers.push((
+                "x-goog-api-client".into(),
+                "vertex-agent-studio-getcode/1".into(),
+            ));
         }
         _ => {
             if !api_key.is_empty() {
@@ -696,6 +1383,18 @@ pub fn extract_usage(kind: UpstreamKind, json: &Value) -> Usage {
             cached_tokens: i64_field(json, &["usage", "cache_read_input_tokens"]),
             reasoning_tokens: 0,
         },
+        UpstreamKind::GeminiStudio | UpstreamKind::GeminiVertex => {
+            let prompt = i64_field(json, &["usageMetadata", "promptTokenCount"]);
+            let candidates = i64_field(json, &["usageMetadata", "candidatesTokenCount"]);
+            let thoughts = i64_field(json, &["usageMetadata", "thoughtsTokenCount"]);
+            let cached = i64_field(json, &["usageMetadata", "cachedContentTokenCount"]);
+            Usage {
+                prompt_tokens: prompt,
+                completion_tokens: candidates + thoughts,
+                cached_tokens: cached,
+                reasoning_tokens: thoughts,
+            }
+        }
         UpstreamKind::Unsupported => Usage::default(),
     }
 }
@@ -735,7 +1434,10 @@ pub fn usage_prompt_tokens(body: &Value) -> i64 {
             }
             Value::Object(m) => {
                 for (k, x) in m {
-                    if matches!(k.as_str(), "messages" | "input" | "system" | "content" | "text" | "tools") {
+                    if matches!(
+                        k.as_str(),
+                        "messages" | "input" | "system" | "content" | "text" | "tools" | "contents"
+                    ) {
                         walk(x, n);
                     }
                 }
@@ -786,13 +1488,151 @@ fn anthropic_text_from_upstream(json: &Value) -> String {
     text
 }
 
+fn gemini_text_from_upstream(json: &Value) -> String {
+    let mut text = String::new();
+    if let Some(parts) = json
+        .get("candidates")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("content"))
+        .and_then(|c| c.get("parts"))
+        .and_then(|p| p.as_array())
+    {
+        for p in parts {
+            if p.get("thought").and_then(|v| v.as_bool()).unwrap_or(false) {
+                continue;
+            }
+            if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
+                text.push_str(t);
+            }
+        }
+    }
+    text
+}
+
 fn upstream_text(kind: UpstreamKind, json: &Value) -> String {
     match kind {
         UpstreamKind::OpenAiChat => chat_text_from_upstream(json),
         UpstreamKind::OpenAiResponses => responses_text_from_upstream(json),
         UpstreamKind::Anthropic => anthropic_text_from_upstream(json),
+        UpstreamKind::GeminiStudio | UpstreamKind::GeminiVertex => {
+            gemini_text_from_upstream(json)
+        }
         UpstreamKind::Unsupported => String::new(),
     }
+}
+
+pub fn same_protocol(inbound: Protocol, upstream: UpstreamKind) -> bool {
+    matches!(
+        (inbound, upstream),
+        (Protocol::Chat, UpstreamKind::OpenAiChat)
+            | (Protocol::Responses, UpstreamKind::OpenAiResponses)
+            | (Protocol::Messages, UpstreamKind::Anthropic)
+    ) || (inbound == Protocol::Gemini && upstream.is_gemini())
+}
+
+#[derive(Clone, Copy)]
+pub struct ResponseContext<'a> {
+    pub signatures: Option<&'a SignatureStore>,
+    pub provider: &'a str,
+    pub model: &'a str,
+}
+
+fn gemini_finish_reason(raw: &str) -> String {
+    match raw.trim().to_uppercase().as_str() {
+        "" | "STOP" | "FINISH_REASON_UNSPECIFIED" => "stop".to_string(),
+        "MAX_TOKENS" | "CONTINUATION" => "max_tokens".to_string(),
+        "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII"
+        | "IMAGE_SAFETY" => "content_filter".to_string(),
+        other => other.to_lowercase(),
+    }
+}
+
+fn parse_gemini_parts(
+    json: &Value,
+    ctx: Option<&ResponseContext<'_>>,
+) -> (String, String, Vec<Value>, String) {
+    let mut text = String::new();
+    let mut reasoning = String::new();
+    let mut tool_calls: Vec<Value> = Vec::new();
+    let mut finish_reason = "stop".to_string();
+    let Some(cand) = json
+        .get("candidates")
+        .and_then(|c| c.as_array())
+        .and_then(|c| c.get(0))
+    else {
+        return (text, reasoning, tool_calls, finish_reason);
+    };
+    if let Some(fr) = cand.get("finishReason").and_then(|v| v.as_str()) {
+        finish_reason = gemini_finish_reason(fr);
+    }
+    if let Some(parts) = cand
+        .get("content")
+        .and_then(|c| c.get("parts"))
+        .and_then(|p| p.as_array())
+    {
+        for p in parts {
+            let thought = p.get("thought").and_then(|v| v.as_bool()).unwrap_or(false);
+            if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
+                if thought {
+                    reasoning.push_str(t);
+                } else {
+                    text.push_str(t);
+                }
+            }
+            if let Some(fc) = p.get("functionCall").and_then(|v| v.as_object()) {
+                let name = fc
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("tool_call")
+                    .to_string();
+                let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
+                let args_str = serde_json::to_string(&args).unwrap_or_else(|_| "{}".to_string());
+                let call_id = next_call_id();
+                let sig = p
+                    .get("thoughtSignature")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| p.get("thought_signature").and_then(|v| v.as_str()))
+                    .unwrap_or("");
+                let fn_id = fc.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                if let Some(ctx) = ctx {
+                    if let Some(store) = ctx.signatures {
+                        store.remember(&call_id, sig, &name, fn_id, ctx.provider, ctx.model);
+                    }
+                }
+                tool_calls.push(json!({
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": name, "arguments": args_str}
+                }));
+            }
+        }
+    }
+    if !tool_calls.is_empty() && finish_reason == "stop" {
+        finish_reason = "tool_calls".to_string();
+    }
+    (text, reasoning, tool_calls, finish_reason)
+}
+
+fn gemini_converted_response(text: &str, usage: Usage, model: &str) -> Value {
+    let candidates = usage
+        .completion_tokens
+        .saturating_sub(usage.reasoning_tokens)
+        .max(0);
+    json!({
+        "candidates": [{
+            "content": {"role": "model", "parts": [{"text": text}]},
+            "finishReason": "STOP",
+            "index": 0
+        }],
+        "usageMetadata": {
+            "promptTokenCount": usage.prompt_tokens,
+            "candidatesTokenCount": candidates,
+            "totalTokenCount": usage.prompt_tokens + usage.completion_tokens,
+            "cachedContentTokenCount": usage.cached_tokens,
+            "thoughtsTokenCount": usage.reasoning_tokens
+        },
+        "modelVersion": model
+    })
 }
 
 /// Convert an upstream JSON response into the inbound protocol's shape.
@@ -802,21 +1642,96 @@ pub fn convert_response(
     inbound: Protocol,
     upstream_json: &Value,
 ) -> Value {
-    let same = matches!(
-        (inbound, upstream),
-        (Protocol::Chat, UpstreamKind::OpenAiChat)
-            | (Protocol::Responses, UpstreamKind::OpenAiResponses)
-            | (Protocol::Messages, UpstreamKind::Anthropic)
-    );
-    if same || upstream == UpstreamKind::Unsupported {
+    convert_response_with_ctx(upstream, inbound, upstream_json, None)
+}
+
+pub fn convert_response_with_ctx(
+    upstream: UpstreamKind,
+    inbound: Protocol,
+    upstream_json: &Value,
+    ctx: Option<&ResponseContext<'_>>,
+) -> Value {
+    if same_protocol(inbound, upstream) || upstream == UpstreamKind::Unsupported {
         return upstream_json.clone();
     }
-    let text = upstream_text(upstream, upstream_json);
     let usage = extract_usage(upstream, upstream_json);
     let model = upstream_json
         .get("model")
         .and_then(|v| v.as_str())
+        .or_else(|| ctx.map(|c| c.model))
         .unwrap_or("");
+
+    if upstream.is_gemini() {
+        let (text, _reasoning, tool_calls, finish_reason) =
+            parse_gemini_parts(upstream_json, ctx);
+        return match inbound {
+            Protocol::Chat => {
+                let mut message = Map::new();
+                message.insert("role".into(), json!("assistant"));
+                message.insert("content".into(), json!(text));
+                if !tool_calls.is_empty() {
+                    message.insert("tool_calls".into(), Value::Array(tool_calls));
+                }
+                json!({
+                    "id": upstream_json.get("id").cloned().unwrap_or_else(|| json!("chatcmpl-converted")),
+                    "object": "chat.completion",
+                    "model": model,
+                    "choices": [{
+                        "index": 0,
+                        "message": Value::Object(message),
+                        "finish_reason": finish_reason
+                    }],
+                    "usage": {
+                        "prompt_tokens": usage.prompt_tokens,
+                        "completion_tokens": usage.completion_tokens,
+                        "total_tokens": usage.prompt_tokens + usage.completion_tokens,
+                        "prompt_tokens_details": {"cached_tokens": usage.cached_tokens},
+                        "completion_tokens_details": {"reasoning_tokens": usage.reasoning_tokens}
+                    }
+                })
+            }
+            Protocol::Responses => json!({
+                "id": "resp-converted",
+                "object": "response",
+                "status": "completed",
+                "model": model,
+                "output": [{
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": text, "annotations": []}]
+                }],
+                "usage": {
+                    "input_tokens": usage.prompt_tokens,
+                    "output_tokens": usage.completion_tokens,
+                    "total_tokens": usage.prompt_tokens + usage.completion_tokens,
+                    "input_tokens_details": {"cached_tokens": usage.cached_tokens},
+                    "output_tokens_details": {"reasoning_tokens": usage.reasoning_tokens}
+                }
+            }),
+            Protocol::Messages => json!({
+                "id": "msg-converted",
+                "type": "message",
+                "role": "assistant",
+                "model": model,
+                "content": [{"type": "text", "text": text}],
+                "stop_reason": "end_turn",
+                "stop_sequence": null,
+                "usage": {
+                    "input_tokens": usage.prompt_tokens,
+                    "output_tokens": usage.completion_tokens,
+                    "cache_read_input_tokens": usage.cached_tokens,
+                    "cache_creation_input_tokens": 0
+                }
+            }),
+            Protocol::Gemini => upstream_json.clone(),
+        };
+    }
+
+    let text = upstream_text(upstream, upstream_json);
+    if inbound == Protocol::Gemini {
+        return gemini_converted_response(&text, usage, model);
+    }
     match inbound {
         Protocol::Chat => json!({
             "id": upstream_json.get("id").cloned().unwrap_or_else(|| json!("chatcmpl-converted")),
@@ -869,6 +1784,7 @@ pub fn convert_response(
                 "cache_creation_input_tokens": 0
             }
         }),
+        Protocol::Gemini => unreachable!(),
     }
 }
 
@@ -883,8 +1799,9 @@ pub struct AdapterError {
 
 pub fn classify_upstream_status(status: u16, body: &str) -> AdapterError {
     let snippet: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
-    let truncated = if snippet.len() > 240 {
-        format!("{}...", &snippet[..237])
+    let truncated = if snippet.chars().count() > 240 {
+        let head: String = snippet.chars().take(237).collect();
+        format!("{head}...")
     } else {
         snippet
     };
@@ -1007,7 +1924,7 @@ mod tests {
         let snap = snap_with(row);
         let p = snap.provider_by_name("p1").unwrap();
         let body = json!({"model":"m1","messages":[{"role":"user","content":"hi"}]});
-        let prepared = prepare_request(&snap, p, "m1", Protocol::Chat, &body, &h).unwrap();
+        let prepared = prepare_request(&snap, p, "m1", Protocol::Chat, &body, &h, None).unwrap();
         assert_eq!(prepared.kind, UpstreamKind::OpenAiChat);
         assert_eq!(prepared.url, "http://127.0.0.1:18500/v1/chat/completions");
         assert!(prepared
@@ -1033,7 +1950,7 @@ mod tests {
         let snap = snap_with(row);
         let p = snap.provider_by_name("p1").unwrap();
         let body = json!({"messages":[{"role":"user","content":"hi"}]});
-        let prepared = prepare_request(&snap, p, "m1", Protocol::Chat, &body, &HeaderMap::new()).unwrap();
+        let prepared = prepare_request(&snap, p, "m1", Protocol::Chat, &body, &HeaderMap::new(), None).unwrap();
         assert!(!prepared.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")));
     }
 
@@ -1052,6 +1969,29 @@ mod tests {
             v["messages"][0]["content"][1]["image_url"]["url"],
             json!("[Remote Media: http://169.254.169.254/x.png]")
         );
+    }
+
+    #[test]
+    fn redacts_query_secret_and_truncates_utf8() {
+        let secret = "sk-test+/=key";
+        let encoded = percent_encode_query(secret);
+        let msg = format!(
+            "error sending request for url (http://127.0.0.1:18500/v1beta/models/m:generateContent?key={encoded})"
+        );
+        let redacted = redact_query_secret(&msg, secret);
+        assert!(!redacted.contains("sk-test"), "{redacted}");
+        assert!(!redacted.contains(&encoded), "{redacted}");
+        assert!(redacted.contains("[REDACTED]"), "{redacted}");
+        let raw = format!("failed with {secret}");
+        let redacted_raw = redact_query_secret(&raw, secret);
+        assert!(!redacted_raw.contains(secret));
+        assert!(redacted_raw.contains("[REDACTED]"));
+
+        // Multibyte provider text must never panic at a byte boundary.
+        let long = "é".repeat(300);
+        let err = classify_upstream_status(500, &long);
+        assert!(err.message.starts_with("upstream HTTP 500: "));
+        assert!(err.message.ends_with("..."));
     }
 
     #[test]
@@ -1079,7 +2019,7 @@ mod tests {
         let snap = snap_with(row);
         let p = snap.provider_by_name("p1").unwrap();
         let body = json!({"model":"m1","messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hi"}],"max_tokens":64});
-        let prepared = prepare_request(&snap, p, "m1", Protocol::Chat, &body, &HeaderMap::new()).unwrap();
+        let prepared = prepare_request(&snap, p, "m1", Protocol::Chat, &body, &HeaderMap::new(), None).unwrap();
         assert_eq!(prepared.url, "http://127.0.0.1:18500/v1/messages");
         assert_eq!(prepared.body["system"], json!("be brief"));
         assert_eq!(prepared.body["messages"][0]["content"], json!("hi"));

@@ -71,10 +71,10 @@ SwiftPM work in M5/M6 (no Xcode, no SwiftUI macros, per spec §5).
   batch writer, SSRF/header guards, OpenAI Chat/Responses, Anthropic Messages.
   **Gate: contract oracle passes 100% of OpenAI, Anthropic, router, and
   failover vectors. — PASS (see M3 record below).**
-- [ ] **M4 — Gemini/Vertex & thoughtSignature P0 Parity.** Gemini/Vertex
+- [x] **M4 — Gemini/Vertex & thoughtSignature P0 Parity.** Gemini/Vertex
   adapters + 256-entry SQLite-backed signature LRU (0 boot preload).
   **Gate: 300-turn eviction+restart replay passes AND
-  `scripts/verify_contracts.sh --target rust` = 100% pass.**
+  `scripts/verify_contracts.sh --target rust` = 100% pass. — PASS (see M4 record below).**
 - [ ] **M5 — SwiftPM Pure-AppKit Tray + LapwingClient.** `macos/Package.swift`,
   `LapwingClient`, `OpenLapwingTray`.
   **Gate: `swift build -c release` succeeds via CLT alone; `otool -L` proves
@@ -587,3 +587,62 @@ PASS route-cycle-config-400 / route-cycle-self-400 / route-unknown-ref-400 / rou
 
 Commits: M3 Rust + this record only; pre-existing uncommitted Go/web free-scope
 work was left untouched. Not pushed.
+
+## M4 — Gemini/Vertex & thoughtSignature P0 Parity
+
+Status: complete (gate PASS).
+
+- Gemini Studio + Vertex AI URL builders (Studio `:generateContent?key=`,
+  Vertex `/v1/projects/{project}/locations/{location}/publishers/google/models/{model}:generateContent?key=`),
+  native Gemini pass-through stripping gateway-only `model`/`stream`,
+  cross-protocol OpenAI Chat/Responses/Anthropic Messages -> Gemini and
+  Gemini -> OpenAI/Responses/Anthropic non-stream converters, Gemini usage
+  extraction, local `countTokens` estimate.
+- `thoughtSignature`: 256-entry L1 LRU + lazy SQLite `thought_signatures`
+  (zero boot preload); remember persists synchronously; recall promotes
+  L1 -> SQLite; `call-<unixnano>_<n>` tool IDs; functionCall/functionResponse
+  pairing; signature replay on inbound and generated tool calls.
+- Router hardening from M3 review: persisted `provider_freezes` table, Go 429
+  ladder (2nd hit 5m, 3rd 30m, 4th 2h, 5th+ 24h within rolling 24h), success
+  resets ladder/cooldown and persisted row, unfreeze clears all; provider API
+  keys redacted from transport errors and metrics (raw + percent-encoded);
+  UTF-8-safe upstream error truncation; MetricsWriter explicit shutdown flush
+  barrier wired into graceful shutdown.
+- **Gate:** `cargo test` **66/66** (48 lib + 18 integration).
+  `signatures::tests::lru_capacity_eviction_and_restart_replay` covers 300
+  remembers, restart, evicted `call-000` replay into a Gemini body containing
+  `sig-000` + functionCall/functionResponse.
+  `router::tests::rate_limit_freeze_persists_across_restart` covers persisted
+  ladder, success reset, and unfreeze clearing.
+  `metrics::tests::writer_shutdown_flushes_every_enqueued_row` covers shutdown
+  flush. `scripts/verify_contracts.sh --target rust` = **52/52 PASS**; Go
+  target remains **52/52 PASS**.
+- Oracle highlights: Gemini generate, Vertex generate, SSRF media placeholders,
+  and thoughtSignature seeded recall/generate/replay/inbound all PASS.
+  `api-models-smoke` is pagination-aware (`entries=2 total=3678 has_more=true`
+  for Rust; full list for Go's legacy ignore-limit behavior).
+- **Release build:** `rust/target/release/lapwingd` = **5,883,104 bytes**.
+
+### M4 deviations / deferred items
+
+1. Streaming responses relay upstream SSE bytes unchanged (usage is extracted
+   for metrics); cross-protocol SSE event translation (for example Gemini
+   `streamGenerateContent` against an OpenAI upstream) is not implemented.
+   Same-protocol streaming works.
+2. Remote media URLs are not fetched: private/loopback/link-local URLs become
+   `[Remote Media: <url>]` placeholders; public remote media URLs in
+   OpenAI -> Gemini conversion also become placeholder text (inline `data:`
+   base64 images pass through).
+3. Vertex service-account `credentials_json` OAuth is not implemented; the
+   Vertex API-key path is supported and service-account credentials return an
+   explicit configuration error.
+4. `/api/stats` still omits `quota_usage`, and the nine M2 admin/health 501
+   stubs remain (manual provider/model test, fetch-models, models status,
+   unfreeze, gateway protocol-check, check-health, proxy test, model scores);
+   `tests/admin_stats_backup.rs` pins their 501 JSON. Deferred to M5/M6 or
+   later.
+5. `scripts/contract_oracle/oracle/main.go` `api-models-smoke` now accepts both
+   Go's legacy full list and Rust pagination; no golden fixture changed.
+
+Commits: M4 Rust + oracle script + this record only; pre-existing uncommitted
+Go/web free-scope work was left untouched. Not pushed.

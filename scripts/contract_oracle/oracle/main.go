@@ -54,19 +54,21 @@ func (h *harness) check(name string, ok bool, detail string) bool {
 	return ok
 }
 
+var contractLabel = "GO"
+
 func (h *harness) summaryAndExit() {
 	total := h.pass + h.fail
 	if h.fail == 0 {
-		fmt.Printf("CONTRACTS GO: %d/%d PASS\n", h.pass, total)
+		fmt.Printf("CONTRACTS %s: %d/%d PASS\n", contractLabel, h.pass, total)
 		os.Exit(0)
 	}
-	fmt.Printf("CONTRACTS GO: %d/%d FAIL\n", h.pass, total)
+	fmt.Printf("CONTRACTS %s: %d/%d FAIL\n", contractLabel, h.pass, total)
 	os.Exit(1)
 }
 
 func (h *harness) fatal(name, detail string) {
 	h.check(name, false, detail)
-	fmt.Printf("CONTRACTS GO: %d/%d FAIL (aborted)\n", h.pass, h.pass+h.fail)
+	fmt.Printf("CONTRACTS %s: %d/%d FAIL (aborted)\n", contractLabel, h.pass, h.pass+h.fail)
 	os.Exit(1)
 }
 
@@ -625,7 +627,9 @@ func main() {
 	updateGolden := flag.Bool("update-golden", false, "overwrite repo golden fixture with fresh export")
 	passphrase := flag.String("passphrase", goldenPassphrase, "backup passphrase (test-only)")
 	failFast := flag.Bool("fail-fast", false, "exit on first failure")
+	label := flag.String("label", "GO", "summary label (GO or RUST)")
 	flag.Parse()
+	contractLabel = *label
 
 	h := &harness{failFast: *failFast}
 	if *dbPath == "" {
@@ -725,12 +729,17 @@ func main() {
 	h.check("models-gemini-shape", res.Status == 200 && gFound && gHasMethods && len(gModels) == len(data),
 		fmt.Sprintf("status=%d gemini_models=%d openai_entries=%d", res.Status, len(gModels), len(data)))
 
-	// 4. /api/models smoke (Go currently ignores offset/limit; M2 must paginate).
+	// 4. /api/models smoke: Go ignores offset/limit (legacy full list, so
+	// oracle-chat-model is present); Rust paginates (limit=2 -> two entries,
+	// total >= 3652, has_more=true). Both satisfy the contract.
 	res = doReq(client, http.MethodGet, gw+"/api/models?limit=2&offset=0", nil, nil, "")
 	apiCat := asMap(decodeJSON(res.Body))
 	apiData := asList(apiCat["data"])
-	h.check("api-models-smoke", res.Status == 200 && findByID(apiData, "oracle-chat-model") != nil,
-		fmt.Sprintf("status=%d entries=%d (limit=2 currently ignored by Go handler; TODO M2 server pagination)", res.Status, len(apiData)))
+	apiTotal := asInt(apiCat["total"])
+	apiPaginatedOK := apiTotal >= 3652 && len(apiData) <= 2 && apiCat["has_more"] == true
+	apiLegacyOK := findByID(apiData, "oracle-chat-model") != nil
+	h.check("api-models-smoke", res.Status == 200 && (apiPaginatedOK || apiLegacyOK),
+		fmt.Sprintf("status=%d entries=%d total=%v has_more=%v", res.Status, len(apiData), apiCat["total"], apiCat["has_more"]))
 
 	// 5. Seeded logs visible via admin API (keyword matches seeded client).
 	seededLogs := queryLogs(client, gw, "keyword=contract-oracle-seed&page=1&page_size=1")

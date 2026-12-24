@@ -56,6 +56,7 @@ pub struct ApiState {
     pub write_lock: Arc<Mutex<()>>,
     pub upstream_client: reqwest::Client,
     pub router: Arc<crate::router::RouterState>,
+    pub signatures: Arc<crate::signatures::SignatureStore>,
     pub metrics: Arc<crate::metrics::MetricsWriter>,
     pub shutdown_tx: watch::Sender<bool>,
 }
@@ -1528,15 +1529,38 @@ fn gemini_action(id: &str) -> Option<(String, String)> {
     Some((model_part, action.to_string()))
 }
 
-fn gemini_action_stub(method: &Method, action: &str) -> Response {
-    if *method != Method::POST {
+async fn handle_gemini_action(
+    state: ApiState,
+    method: Method,
+    headers: HeaderMap,
+    model: String,
+    action: String,
+    body: Bytes,
+) -> Response {
+    if method != Method::POST {
         return gemini_error(405, "INVALID_ARGUMENT", "Method not allowed");
     }
-    gemini_error(
-        501,
-        "UNIMPLEMENTED",
-        &format!("Gemini inference ({action}) lands in M4 (adapters); not implemented in M2"),
-    )
+    let parsed = serde_json::from_slice::<serde_json::Value>(&body);
+    if action == "countTokens" {
+        let n = match &parsed {
+            Ok(v) => adapter::usage_prompt_tokens(v),
+            Err(_) => ((body.len() / 4).max(1)) as i64,
+        };
+        return (StatusCode::OK, Json(serde_json::json!({"totalTokens": n}))).into_response();
+    }
+    let Ok(mut val) = parsed else {
+        return gemini_error(400, "INVALID_ARGUMENT", "Invalid JSON request body");
+    };
+    let Some(obj) = val.as_object_mut() else {
+        return gemini_error(400, "INVALID_ARGUMENT", "Request body must be a JSON object");
+    };
+    obj.insert("model".into(), serde_json::json!(model));
+    obj.insert(
+        "stream".into(),
+        serde_json::json!(action == "streamGenerateContent"),
+    );
+    let out_body = serde_json::to_vec(&val).unwrap_or_default();
+    handle_inference(state, headers, Protocol::Gemini, Bytes::from(out_body)).await
 }
 
 fn clean_single_id(single: &str) -> String {
@@ -1564,11 +1588,13 @@ fn find_entry<'a>(entries: &'a [CatalogEntryInternal], single: &str) -> Option<&
 async fn single_openai(
     State(state): State<ApiState>,
     method: Method,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Query(q): Query<HashMap<String, String>>,
+    body: Bytes,
 ) -> Response {
-    if let Some((_, action)) = gemini_action(&id) {
-        return gemini_action_stub(&method, &action);
+    if let Some((model, action)) = gemini_action(&id) {
+        return handle_gemini_action(state, method, headers, model, action, body).await;
     }
     let show_all = q.get("all").map(|v| v == "true").unwrap_or(false);
     let snap = state.snapshot();
@@ -1615,11 +1641,13 @@ async fn single_openai(
 async fn single_gemini(
     State(state): State<ApiState>,
     method: Method,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Query(q): Query<HashMap<String, String>>,
+    body: Bytes,
 ) -> Response {
-    if let Some((_, action)) = gemini_action(&id) {
-        return gemini_action_stub(&method, &action);
+    if let Some((model, action)) = gemini_action(&id) {
+        return handle_gemini_action(state, method, headers, model, action, body).await;
     }
     let show_all = q.get("all").map(|v| v == "true").unwrap_or(false);
     let snap = state.snapshot();
@@ -2623,7 +2651,7 @@ async fn api_models_single(
     Path(id): Path<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    single_openai(State(state), method, Path(id), Query(q)).await
+    single_openai(State(state), method, HeaderMap::new(), Path(id), Query(q), Bytes::new()).await
 }
 
 // ---------------------------------------------------------------------------
@@ -2806,6 +2834,7 @@ async fn handle_inference(
             last_error = Some((502, format!("provider {} disappeared", cand.provider), "upstream_error".into()));
             continue;
         };
+        let provider_secret = snap.arena_str(provider.api_key).trim().to_string();
         let prepared = match adapter::prepare_request(
             &snap,
             provider,
@@ -2813,6 +2842,7 @@ async fn handle_inference(
             inbound,
             &json_body,
             &headers,
+            Some(&state.signatures),
         ) {
             Ok(p) => p,
             Err(msg) => {
@@ -2861,7 +2891,10 @@ async fn handle_inference(
             Ok(r) => r,
             Err(e) => {
                 let dur = attempt_start.elapsed().as_millis() as i64;
-                let msg = format!("upstream request failed: {e}");
+                let msg = adapter::redact_query_secret(
+                    &format!("upstream request failed: {e}"),
+                    &provider_secret,
+                );
                 attempts.push(AttemptRecord {
                     ordinal,
                     provider: cand.provider.clone(),
@@ -2882,6 +2915,7 @@ async fn handle_inference(
         if !(200..300).contains(&status) {
             let text = resp.text().await.unwrap_or_default();
             let err = adapter::classify_upstream_status(status, &text);
+            let err_message = adapter::redact_query_secret(&err.message, &provider_secret);
             if status == 429 {
                 state.router.record_rate_limit(&cand.provider, &cand.model);
             }
@@ -2893,11 +2927,11 @@ async fn handle_inference(
                 outcome: err.outcome.clone(),
                 status_code: status as i64,
                 duration_ms: dur,
-                error_summary: err.message.chars().take(200).collect(),
+                error_summary: err_message.chars().take(200).collect(),
             });
             last_error = Some((
                 adapter::adapter_error_status(&err),
-                err.message.clone(),
+                err_message,
                 err.outcome.clone(),
             ));
             let can_failover = err.retryable
@@ -2971,6 +3005,7 @@ async fn handle_inference(
                 let usage = adapter::extract_stream_usage(kind, &acc);
                 let duration_total = start_task.elapsed().as_millis() as i64;
                 router.record_affinity(&affinity_task, &provider_task, &model_task);
+                router.record_success(&provider_task, &model_task);
                 metrics.record(NewRequestRecord {
                     timestamp_epoch: crate::metrics::now_epoch(),
                     client: client_task,
@@ -3021,19 +3056,21 @@ async fn handle_inference(
         let upstream_json: serde_json::Value =
             serde_json::from_slice(&raw).unwrap_or(serde_json::Value::Null);
         let usage = adapter::extract_usage(prepared.kind, &upstream_json);
-        let same_protocol = matches!(
-            (inbound, prepared.kind),
-            (Protocol::Chat, adapter::UpstreamKind::OpenAiChat)
-                | (Protocol::Responses, adapter::UpstreamKind::OpenAiResponses)
-                | (Protocol::Messages, adapter::UpstreamKind::Anthropic)
-        );
+        state.router.record_success(&provider_name, &model_name);
+        let same_protocol = adapter::same_protocol(inbound, prepared.kind);
         let out_bytes: Vec<u8> = if same_protocol {
             raw.to_vec()
         } else {
-            serde_json::to_vec(&adapter::convert_response(
+            let ctx = adapter::ResponseContext {
+                signatures: Some(&state.signatures),
+                provider: &provider_name,
+                model: &model_name,
+            };
+            serde_json::to_vec(&adapter::convert_response_with_ctx(
                 prepared.kind,
                 inbound,
                 &upstream_json,
+                Some(&ctx),
             ))
             .unwrap_or_else(|_| raw.to_vec())
         };

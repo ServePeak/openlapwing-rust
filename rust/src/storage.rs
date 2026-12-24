@@ -131,6 +131,14 @@ fn ensure_go_schema(conn: &Connection) -> Result<(), SqliteError> {
             provider TEXT NOT NULL DEFAULT '',\
             model TEXT NOT NULL DEFAULT '',\
             created_at DATETIME DEFAULT CURRENT_TIMESTAMP\
+        );\
+        CREATE TABLE IF NOT EXISTS provider_freezes (\
+            provider_key TEXT PRIMARY KEY,\
+            until_unix_ms INTEGER NOT NULL DEFAULT 0,\
+            reason TEXT NOT NULL DEFAULT 'rate_limit',\
+            level INTEGER NOT NULL DEFAULT 0,\
+            hit_times_json TEXT NOT NULL DEFAULT '[]',\
+            updated_at_unix_ms INTEGER NOT NULL DEFAULT 0\
         );",
     )?;
     add_missing_columns(
@@ -295,7 +303,7 @@ impl StoragePool {
     /// How many rows in a whitelisted table (0 if the table is absent).
     pub fn table_count(&self, table: &str) -> StorageResult<i64> {
         match table {
-            "providers" | "gateway_secrets" | "requests" | "thought_signatures" | "tool_call_reasoning" => {}
+            "providers" | "gateway_secrets" | "requests" | "thought_signatures" | "tool_call_reasoning" | "provider_freezes" => {}
             other => return Err(format!("table_count: disallowed table {other:?}").into()),
         }
         let exists = self.with_reader(|c| {

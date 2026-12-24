@@ -2,7 +2,7 @@
 # Golden contract oracle runner (M0).
 #
 #   scripts/verify_contracts.sh --target go    # build Go server + stub + oracle, run all checks
-#   scripts/verify_contracts.sh --target rust  # not implemented until M4 (exits non-zero)
+#   scripts/verify_contracts.sh --target rust  # build release Rust daemon + stub + oracle, run all checks
 #
 # The Go run is fully isolated: it builds into a mktemp dir, seeds only that
 # dir (GATEWAY_DATA_DIR/HOME/XDG_CONFIG_HOME under mktemp, PORT=18499, stub on
@@ -28,15 +28,17 @@ while [ $# -gt 0 ]; do
 done
 
 case "$TARGET" in
-  rust)
-    echo "CONTRACTS RUST: NOT IMPLEMENTED (Rust daemon lands in M1-M4; gate is M4)" >&2
-    echo "verify_contracts: --target rust is a stub until M4; run --target go for the golden oracle" >&2
-    exit 1 ;;
-  go) ;;
+  rust|go) ;;
   *)
     echo "verify_contracts: unknown target '$TARGET' (expected go|rust)" >&2
     exit 2 ;;
 esac
+if [ "$TARGET" = "rust" ] && ! command -v cargo >/dev/null 2>&1; then
+  echo "verify_contracts: cargo not found on PATH" >&2
+  exit 1
+fi
+LABEL="GO"
+[ "$TARGET" = "rust" ] && LABEL="RUST"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -120,15 +122,22 @@ wait_url() {
   return 1
 }
 
-log "building gateway, stubupstream, oracle into $TMP/bin"
-if ! go build -o "$TMP/bin/lapwing" ./cmd/server; then
-  echo "CONTRACTS GO: 0/0 FAIL (gateway build)"; ORACLE_RC=1; exit 1
+log "building $TARGET gateway, stubupstream, oracle into $TMP/bin"
+if [ "$TARGET" = "rust" ]; then
+  if ! cargo build --release --manifest-path rust/Cargo.toml; then
+    echo "CONTRACTS $LABEL: 0/0 FAIL (gateway build)"; ORACLE_RC=1; exit 1
+  fi
+  cp rust/target/release/lapwingd "$TMP/bin/gateway"
+else
+  if ! go build -o "$TMP/bin/gateway" ./cmd/server; then
+    echo "CONTRACTS $LABEL: 0/0 FAIL (gateway build)"; ORACLE_RC=1; exit 1
+  fi
 fi
 if ! go build -o "$TMP/bin/stubupstream" ./scripts/contract_oracle/stubupstream; then
-  echo "CONTRACTS GO: 0/0 FAIL (stubupstream build)"; ORACLE_RC=1; exit 1
+  echo "CONTRACTS $LABEL: 0/0 FAIL (stubupstream build)"; ORACLE_RC=1; exit 1
 fi
 if ! go build -o "$TMP/bin/oracle" ./scripts/contract_oracle/oracle; then
-  echo "CONTRACTS GO: 0/0 FAIL (oracle build)"; ORACLE_RC=1; exit 1
+  echo "CONTRACTS $LABEL: 0/0 FAIL (oracle build)"; ORACLE_RC=1; exit 1
 fi
 
 # Isolated runtime environment for gateway + oracle. Builds above used the
@@ -147,14 +156,14 @@ log "starting stubupstream on 127.0.0.1:$STUB_PORT"
 "$TMP/bin/stubupstream" -addr "127.0.0.1:$STUB_PORT" >"$TMP/stub.log" 2>&1 &
 STUB_PID=$!
 if ! wait_url "$STUB_URL/__oracle__/health" 15 "$STUB_PID" "$TMP/stub.log"; then
-  echo "CONTRACTS GO: 0/0 FAIL (stub start)"; ORACLE_RC=1; exit 1
+  echo "CONTRACTS $LABEL: 0/0 FAIL (stub start)"; ORACLE_RC=1; exit 1
 fi
 
 log "starting gateway on 127.0.0.1:$GW_PORT (data=$TMP/data)"
-(cd "$TMP" && exec "$TMP/bin/lapwing" -c "$TMP/data/config.toml" >"$TMP/server.log" 2>&1) &
+(cd "$TMP" && exec "$TMP/bin/gateway" -c "$TMP/data/config.toml" >"$TMP/server.log" 2>&1) &
 SERVER_PID=$!
 if ! wait_url "$GW_URL/api/health" 30 "$SERVER_PID" "$TMP/server.log"; then
-  echo "CONTRACTS GO: 0/0 FAIL (gateway start)"; ORACLE_RC=1; exit 1
+  echo "CONTRACTS $LABEL: 0/0 FAIL (gateway start)"; ORACLE_RC=1; exit 1
 fi
 
 UPDATE_ARGS=""
@@ -171,6 +180,7 @@ log "running contract oracle"
   -config "$TMP/data/config.toml" \
   -fixture-dir "$TMP/fixtures" \
   -golden-fixture "$REPO_ROOT/scripts/contract_oracle/fixtures/golden-backup.lapwing-backup" \
+  -label "$LABEL" \
   $UPDATE_ARGS
 ORACLE_RC=$?
 

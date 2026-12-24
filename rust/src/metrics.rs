@@ -2027,26 +2027,46 @@ fn insert_request_batch(pool: &StoragePool, batch: &[NewRequestRecord]) -> Resul
     .map_err(|e| e.to_string())
 }
 
+/// Messages handled by the metrics writer task: a request row or an explicit
+/// shutdown barrier that flushes every previously enqueued row.
+enum MetricsMsg {
+    Record(NewRequestRecord),
+    Flush(tokio::sync::oneshot::Sender<()>),
+}
+
 /// Batched request writer: channel capacity 512 (DESIGN §3), flushed
 /// immediately as batches become available on the existing writer thread.
 pub struct MetricsWriter {
-    tx: tokio::sync::mpsc::Sender<NewRequestRecord>,
+    tx: tokio::sync::mpsc::Sender<MetricsMsg>,
     pool: std::sync::Arc<StoragePool>,
+    task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 pub const METRICS_CHANNEL_CAP: usize = 512;
 
 impl MetricsWriter {
     pub fn spawn(pool: std::sync::Arc<StoragePool>) -> Self {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<NewRequestRecord>(METRICS_CHANNEL_CAP);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<MetricsMsg>(METRICS_CHANNEL_CAP);
         let pool_task = std::sync::Arc::clone(&pool);
-        tokio::spawn(async move {
-            while let Some(first) = rx.recv().await {
+        let task = tokio::spawn(async move {
+            'outer: while let Some(msg) = rx.recv().await {
+                let first = match msg {
+                    MetricsMsg::Record(rec) => rec,
+                    MetricsMsg::Flush(ack) => {
+                        let _ = ack.send(());
+                        break;
+                    }
+                };
                 let mut batch = Vec::with_capacity(32);
                 batch.push(first);
+                let mut flush_ack = None;
                 while batch.len() < 64 {
                     match rx.try_recv() {
-                        Ok(rec) => batch.push(rec),
+                        Ok(MetricsMsg::Record(rec)) => batch.push(rec),
+                        Ok(MetricsMsg::Flush(ack)) => {
+                            flush_ack = Some(ack);
+                            break;
+                        }
                         Err(_) => break,
                     }
                 }
@@ -2057,18 +2077,29 @@ impl MetricsWriter {
                     }
                 })
                 .await;
+                if let Some(ack) = flush_ack {
+                    let _ = ack.send(());
+                    break 'outer;
+                }
             }
         });
-        Self { tx, pool }
+        Self {
+            tx,
+            pool,
+            task: std::sync::Mutex::new(Some(task)),
+        }
     }
 
     /// Non-blocking enqueue; if the channel is full, fall back to a
     /// blocking insert on the tokio blocking pool so no request row is lost.
     pub fn record(&self, rec: NewRequestRecord) {
         let pool = std::sync::Arc::clone(&self.pool);
-        match self.tx.try_send(rec) {
+        match self.tx.try_send(MetricsMsg::Record(rec)) {
             Ok(()) => {}
-            Err(tokio::sync::mpsc::error::TrySendError::Full(rec)) => {
+            Err(tokio::sync::mpsc::error::TrySendError::Full(msg)) => {
+                let MetricsMsg::Record(rec) = msg else {
+                    return;
+                };
                 tokio::spawn(async move {
                     let _ = tokio::task::spawn_blocking(move || {
                         let _ = insert_request_sync(&pool, &rec);
@@ -2077,6 +2108,23 @@ impl MetricsWriter {
                 });
             }
             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
+        }
+    }
+
+    /// Flush all enqueued rows and stop the writer task. Called during
+    /// graceful shutdown after the HTTP server has drained in-flight work.
+    pub async fn shutdown(&self) {
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        if self.tx.send(MetricsMsg::Flush(ack_tx)).await.is_ok() {
+            let _ = ack_rx.await;
+        }
+        let handle = self
+            .task
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(handle) = handle {
+            let _ = handle.await;
         }
     }
 }
@@ -2129,6 +2177,50 @@ mod tests {
         // Garbage -> zero time (Go behavior).
         assert_eq!(sqlite_ts_to_rfc3339("nonsense"), "0001-01-01T00:00:00Z");
         assert_eq!(sqlite_ts_to_rfc3339(""), "0001-01-01T00:00:00Z");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn writer_shutdown_flushes_every_enqueued_row() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "lapwingd-metrics-writer-{}-{nanos}",
+            std::process::id()
+        ));
+        let pool = StoragePool::open(&dir).expect("open pool");
+        let writer = MetricsWriter::spawn(std::sync::Arc::clone(&pool));
+        for i in 0..150 {
+            writer.record(NewRequestRecord {
+                timestamp_epoch: 1_700_000_000 + i,
+                client: "c".into(),
+                requested_model: "m".into(),
+                provider: "p".into(),
+                model: "m".into(),
+                prompt_tokens: 1,
+                completion_tokens: 1,
+                cached_tokens: 0,
+                reasoning_tokens: 0,
+                duration_ms: 1,
+                ttft_ms: 0,
+                status_code: 200,
+                success: true,
+                error_msg: String::new(),
+                attempts: Vec::new(),
+                modality: "chat".into(),
+                media_count: 0,
+                task_id: String::new(),
+            });
+        }
+        writer.shutdown().await;
+        let count: i64 = pool
+            .with_reader(|c| Ok(c.query_row("SELECT COUNT(*) FROM requests", [], |r| r.get(0))?))
+            .expect("count rows");
+        assert_eq!(count, 150, "shutdown must flush every queued record");
+        drop(writer);
+        drop(pool);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

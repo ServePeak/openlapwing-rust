@@ -6,19 +6,26 @@
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lru::LruCache;
 
 use crate::catalog::{CatalogSnapshot, ProviderEntry, RouteData};
 use crate::device_config::DeviceConfig;
 use crate::modality::{is_chat_capable_model_name, is_media_only_provider_type};
+use crate::storage::StoragePool;
 
 pub const MAX_ROUTE_NESTING_DEPTH: usize = 10;
 pub const AFFINITY_LRU_CAP: usize = 512;
 pub const COOLDOWN_AFTER_429: Duration = Duration::from_secs(60);
 pub const FREEZE_AFTER_429: Duration = Duration::from_secs(24 * 60 * 60);
+const RATE_LIMIT_FREEZE_LADDER: [Duration; 4] = [
+    Duration::from_secs(5 * 60),
+    Duration::from_secs(30 * 60),
+    Duration::from_secs(2 * 60 * 60),
+    Duration::from_secs(24 * 60 * 60),
+];
 
 #[derive(Debug, Clone)]
 pub struct Candidate {
@@ -37,7 +44,14 @@ pub struct AffinityEntry {
 #[derive(Debug, Clone)]
 struct FrozenEntry {
     until: Instant,
-    hits: Vec<Instant>,
+    hits_ms: Vec<i64>,
+}
+
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 pub struct RouterState {
@@ -46,6 +60,7 @@ pub struct RouterState {
     route_rr: Mutex<HashMap<String, u64>>,
     cooldowns: Mutex<HashMap<String, Instant>>,
     freezes: Mutex<HashMap<String, FrozenEntry>>,
+    store: Option<Arc<StoragePool>>,
 }
 
 impl Default for RouterState {
@@ -64,7 +79,142 @@ impl RouterState {
             route_rr: Mutex::new(HashMap::new()),
             cooldowns: Mutex::new(HashMap::new()),
             freezes: Mutex::new(HashMap::new()),
+            store: None,
         }
+    }
+
+    /// Router backed by the shared SQLite pool: restores persisted 429
+    /// freeze rows (and their 24h hit history) on boot, zero network I/O.
+    pub fn with_storage(pool: Arc<StoragePool>) -> Self {
+        let mut state = Self::new();
+        state.store = Some(pool);
+        state.load_persisted_freezes();
+        state
+    }
+
+    fn load_persisted_freezes(&self) {
+        let Some(pool) = self.store.as_ref() else {
+            return;
+        };
+        let rows: Vec<(String, i64, String)> = match pool.with_reader(|c| {
+            let mut stmt = c.prepare(
+                "SELECT provider_key, until_unix_ms, hit_times_json FROM provider_freezes",
+            )?;
+            let mapped = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in mapped.flatten() {
+                out.push(row);
+            }
+            Ok(out)
+        }) {
+            Ok(rows) => rows,
+            Err(e) => {
+                eprintln!("[router] load provider_freezes failed: {e}");
+                return;
+            }
+        };
+        let now_ms = now_unix_ms();
+        let cutoff = now_ms - FREEZE_AFTER_429.as_millis() as i64;
+        let mut loaded = HashMap::new();
+        let mut stale = Vec::new();
+        for (key_raw, until_ms, hits_json) in rows {
+            let key = key_raw.trim().to_lowercase();
+            if key.is_empty() {
+                continue;
+            }
+            let hits: Vec<i64> = serde_json::from_str::<Vec<i64>>(&hits_json)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|t| *t >= cutoff)
+                .collect();
+            let active_until = until_ms > now_ms;
+            if !active_until && hits.is_empty() {
+                stale.push(key);
+                continue;
+            }
+            let until = if active_until {
+                Instant::now() + Duration::from_millis((until_ms - now_ms) as u64)
+            } else {
+                Instant::now()
+            };
+            loaded.insert(
+                key,
+                FrozenEntry { until, hits_ms: hits },
+            );
+        }
+        if !loaded.is_empty() {
+            self.freezes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(loaded);
+        }
+        if !stale.is_empty() {
+            let _ = pool.with_writer(|c| {
+                for key in &stale {
+                    c.execute(
+                        "DELETE FROM provider_freezes WHERE provider_key = ?1",
+                        rusqlite::params![key],
+                    )?;
+                }
+                Ok(())
+            });
+        }
+    }
+
+    fn persist_freeze_row(&self, key: &str, until_unix_ms: i64, level: i64, hits_ms: &[i64]) {
+        let Some(pool) = self.store.as_ref() else {
+            return;
+        };
+        let now_ms = now_unix_ms();
+        let until_active = if until_unix_ms > now_ms { until_unix_ms } else { 0 };
+        let hits_json = serde_json::to_string(hits_ms).unwrap_or_else(|_| "[]".to_string());
+        let res = pool.with_writer(|c| {
+            c.execute(
+                "INSERT INTO provider_freezes \
+                 (provider_key, until_unix_ms, reason, level, hit_times_json, updated_at_unix_ms) \
+                 VALUES (?1, ?2, 'rate_limit', ?3, ?4, ?5) \
+                 ON CONFLICT(provider_key) DO UPDATE SET \
+                   until_unix_ms = excluded.until_unix_ms, \
+                   reason = excluded.reason, \
+                   level = excluded.level, \
+                   hit_times_json = excluded.hit_times_json, \
+                   updated_at_unix_ms = excluded.updated_at_unix_ms",
+                rusqlite::params![key, until_active, level, hits_json, now_ms],
+            )?;
+            Ok(())
+        });
+        if let Err(e) = res {
+            eprintln!("[router] save provider_freeze({key}) failed: {e}");
+        }
+    }
+
+    fn delete_persisted_freeze(&self, key: &str) {
+        let Some(pool) = self.store.as_ref() else {
+            return;
+        };
+        let _ = pool.with_writer(|c| {
+            c.execute(
+                "DELETE FROM provider_freezes WHERE provider_key = ?1",
+                rusqlite::params![key],
+            )?;
+            Ok(())
+        });
+    }
+
+    fn delete_all_persisted_freezes(&self) {
+        let Some(pool) = self.store.as_ref() else {
+            return;
+        };
+        let _ = pool.with_writer(|c| {
+            c.execute("DELETE FROM provider_freezes", [])?;
+            Ok(())
+        });
     }
 
     fn next_route_rr(&self, route_id: &str) -> u64 {
@@ -133,8 +283,9 @@ impl RouterState {
         }
     }
 
-    /// Record an upstream 429: model cooldown immediately; provider freeze
-    /// after repeated 429s (3 hits within the freeze window, 24h duration).
+    /// Record an upstream 429: model cooldown immediately; provider-level
+    /// escalating freeze after 2+ hits in the rolling 24h window
+    /// (5m -> 30m -> 2h -> 24h), persisted in SQLite across restarts.
     pub fn record_rate_limit(&self, provider: &str, model: &str) -> Duration {
         let now = Instant::now();
         let cooldown_until = now + COOLDOWN_AFTER_429;
@@ -143,57 +294,104 @@ impl RouterState {
             guard.insert(Self::cooldown_key(provider, model), cooldown_until);
         }
         let key = provider.trim().to_lowercase();
-        let mut guard = self.freezes.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.entry(key).or_insert_with(|| FrozenEntry {
-            until: now,
-            hits: Vec::new(),
-        });
-        entry.hits.retain(|t| now.duration_since(*t) <= FREEZE_AFTER_429);
-        entry.hits.push(now);
-        if entry.hits.len() >= 3 {
-            entry.until = now + FREEZE_AFTER_429;
+        if key.is_empty() {
+            return Duration::ZERO;
         }
-        if entry.until > now {
-            entry.until - now
-        } else {
-            Duration::ZERO
+        let now_ms = now_unix_ms();
+        let cutoff = now_ms - FREEZE_AFTER_429.as_millis() as i64;
+        let (duration, until_unix_ms, level, hits_snapshot) = {
+            let mut guard = self.freezes.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = guard.entry(key.clone()).or_insert_with(|| FrozenEntry {
+                until: now,
+                hits_ms: Vec::new(),
+            });
+            if entry.until > now {
+                // Concurrent burst while already frozen must not jump ladder
+                // steps; keep the existing freeze untouched.
+                return entry.until - now;
+            }
+            entry.hits_ms.retain(|t| *t >= cutoff);
+            entry.hits_ms.push(now_ms);
+            let (dur, level) = if entry.hits_ms.len() >= 2 {
+                let idx = (entry.hits_ms.len() - 2).min(RATE_LIMIT_FREEZE_LADDER.len() - 1);
+                (RATE_LIMIT_FREEZE_LADDER[idx], (idx + 1) as i64)
+            } else {
+                (Duration::ZERO, 0)
+            };
+            if dur > Duration::ZERO {
+                entry.until = now + dur;
+            }
+            let until_unix = if dur > Duration::ZERO {
+                now_ms + dur.as_millis() as i64
+            } else {
+                0
+            };
+            (dur, until_unix, level, entry.hits_ms.clone())
+        };
+        self.persist_freeze_row(&key, until_unix_ms, level, &hits_snapshot);
+        duration
+    }
+
+    /// Any successful upstream reply proves the provider is healthy: clear
+    /// its model cooldown and reset the 24h 429 escalation ladder (persisted
+    /// row included), matching Go `markSuccessAt`.
+    pub fn record_success(&self, provider: &str, model: &str) {
+        {
+            let mut c = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
+            c.remove(&Self::cooldown_key(provider, model));
+        }
+        let key = provider.trim().to_lowercase();
+        if key.is_empty() {
+            return;
+        }
+        let had_entry = {
+            let mut f = self.freezes.lock().unwrap_or_else(|e| e.into_inner());
+            f.remove(&key).is_some()
+        };
+        if had_entry {
+            self.delete_persisted_freeze(&key);
         }
     }
 
     pub fn is_frozen(&self, provider: &str) -> bool {
         let key = provider.trim().to_lowercase();
-        let mut guard = self.freezes.lock().unwrap_or_else(|e| e.into_inner());
-        match guard.get(&key) {
-            Some(e) if e.until > Instant::now() => true,
-            Some(_) => {
-                guard.remove(&key);
-                false
-            }
-            None => false,
-        }
+        let guard = self.freezes.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(&key)
+            .map(|e| e.until > Instant::now())
+            .unwrap_or(false)
     }
 
     pub fn frozen_providers(&self) -> Vec<String> {
         let now = Instant::now();
+        let cutoff = now_unix_ms() - FREEZE_AFTER_429.as_millis() as i64;
         let mut guard = self.freezes.lock().unwrap_or_else(|e| e.into_inner());
         let mut out: Vec<String> = guard
             .iter()
             .filter(|(_, e)| e.until > now)
             .map(|(k, _)| k.clone())
             .collect();
-        guard.retain(|_, e| e.until > now || !e.hits.is_empty());
+        guard.retain(|_, e| e.until > now || e.hits_ms.iter().any(|t| *t >= cutoff));
         out.sort();
         out
     }
 
-    /// `POST /api/providers/unfreeze`: lift all cooldowns/freezes.
+    /// `POST /api/providers/unfreeze`: lift all cooldowns/freezes and clear
+    /// the persisted 24h escalation counters.
     pub fn unfreeze_all(&self) -> usize {
-        let mut c = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
-        let n = c.len();
-        c.clear();
-        let mut f = self.freezes.lock().unwrap_or_else(|e| e.into_inner());
-        let m = f.len();
-        f.clear();
+        let n = {
+            let mut c = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
+            let n = c.len();
+            c.clear();
+            n
+        };
+        let m = {
+            let mut f = self.freezes.lock().unwrap_or_else(|e| e.into_inner());
+            let m = f.len();
+            f.clear();
+            m
+        };
+        self.delete_all_persisted_freezes();
         n + m
     }
 }
@@ -1062,6 +1260,80 @@ mod tests {
         st.unfreeze_all();
         assert!(!st.is_frozen("p2"));
         assert_eq!(st.cooldown_remaining("p2", "m2"), Duration::ZERO);
+    }
+
+    #[test]
+    fn rate_limit_freeze_persists_across_restart() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "lapwingd-router-freeze-{}-{nanos}",
+            std::process::id()
+        ));
+        let pool = StoragePool::open(&dir).expect("open pool");
+        let st = RouterState::with_storage(Arc::clone(&pool));
+        assert_eq!(st.record_rate_limit("p2", "m2"), Duration::ZERO);
+        drop(st);
+
+        // Restart: the first 429 hit survives, so the second hit escalates to
+        // ladder level 1 (5m provider freeze) and persists that freeze.
+        let st2 = RouterState::with_storage(Arc::clone(&pool));
+        let dur = st2.record_rate_limit("p2", "m2");
+        assert!(
+            dur >= Duration::from_secs(4 * 60) && dur <= Duration::from_secs(5 * 60),
+            "level 1 ladder duration: {dur:?}"
+        );
+        assert!(st2.is_frozen("p2"));
+        let row: (i64, String, i64) = pool
+            .with_reader(|c| {
+                Ok(c.query_row(
+                    "SELECT until_unix_ms, hit_times_json, level FROM provider_freezes WHERE provider_key = 'p2'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?)
+            })
+            .expect("persisted freeze row");
+        assert!(row.0 > now_unix_ms(), "until must be in the future");
+        assert_eq!(row.2, 1, "level 1 persisted");
+        assert!(row.1.contains(','), "both 429 hits persisted: {}", row.1);
+        drop(st2);
+
+        let st3 = RouterState::with_storage(Arc::clone(&pool));
+        assert!(st3.is_frozen("p2"), "active freeze survives restart");
+        assert_eq!(st3.frozen_providers(), vec!["p2"]);
+        // Any success on the provider resets the 24h ladder and cooldown.
+        st3.record_success("p2", "m2");
+        assert!(!st3.is_frozen("p2"), "success lifts active freeze");
+        assert_eq!(st3.cooldown_remaining("p2", "m2"), Duration::ZERO);
+        drop(st3);
+
+        let st4 = RouterState::with_storage(Arc::clone(&pool));
+        assert!(!st4.is_frozen("p2"), "success reset persists across restart");
+        let count: i64 = pool
+            .with_reader(|c| Ok(c.query_row("SELECT COUNT(*) FROM provider_freezes", [], |r| r.get(0))?))
+            .expect("count freezes");
+        assert_eq!(count, 0);
+
+        // Manual unfreeze_all also clears persisted freeze rows.
+        let st5 = RouterState::with_storage(Arc::clone(&pool));
+        st5.record_rate_limit("p3", "m3");
+        st5.record_rate_limit("p3", "m3");
+        assert!(st5.is_frozen("p3"));
+        st5.unfreeze_all();
+        assert!(!st5.is_frozen("p3"));
+        drop(st5);
+        let st6 = RouterState::with_storage(Arc::clone(&pool));
+        assert!(!st6.is_frozen("p3"), "manual unfreeze clears persisted row");
+        let count: i64 = pool
+            .with_reader(|c| Ok(c.query_row("SELECT COUNT(*) FROM provider_freezes", [], |r| r.get(0))?))
+            .expect("count freezes");
+        assert_eq!(count, 0);
+        drop(st6);
+        drop(st4);
+        drop(pool);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -215,7 +215,8 @@ fn main() {
         });
 
         // 5) HTTP API (M2 admin + M3 inference/router/metrics).
-        let router_state = Arc::new(lapwingd::router::RouterState::new());
+        let router_state = Arc::new(lapwingd::router::RouterState::with_storage(Arc::clone(&pool)));
+        let signatures = Arc::new(lapwingd::signatures::SignatureStore::new(Arc::clone(&pool)));
         let metrics_writer = Arc::new(lapwingd::metrics::MetricsWriter::spawn(Arc::clone(&pool)));
         let state = lapwingd::api::ApiState {
             version: version.clone(),
@@ -230,7 +231,8 @@ fn main() {
             write_lock: Arc::new(std::sync::Mutex::new(())),
             upstream_client: client.clone(),
             router: router_state,
-            metrics: metrics_writer,
+            signatures,
+            metrics: Arc::clone(&metrics_writer),
             shutdown_tx,
         };
         let app = lapwingd::api::build_router(state, Arc::clone(&tracker));
@@ -265,6 +267,11 @@ fn main() {
         .with_graceful_shutdown(graceful)
         .await;
         control_handle.abort();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            metrics_writer.shutdown(),
+        )
+        .await;
         match serve_result {
             Ok(()) => 0,
             Err(e) => {

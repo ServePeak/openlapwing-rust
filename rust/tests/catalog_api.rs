@@ -127,7 +127,10 @@ fn golden_catalog_parity_openai_and_gemini() {
         assert_eq!(status, 404);
         assert_eq!(v["error"]["status"], "NOT_FOUND");
 
-        // Gemini inference action under the catalog wildcard: M4 stub.
+        // Gemini inference action under the catalog wildcard now routes through
+        // inference (M4). No upstream stub is running on port 18500 here, so the
+        // request fails at dial time; the seeded Gemini key must stay redacted in
+        // both the HTTP response and the persisted metrics row.
         let (status, body, _) = http_raw(
             PORT,
             "POST",
@@ -136,9 +139,31 @@ fn golden_catalog_parity_openai_and_gemini() {
             Some("{}"),
         )
         .expect("response");
-        assert_eq!(status, 501, "gemini action stub: {body}");
-        assert!(body.contains("UNIMPLEMENTED"), "{body}");
-        assert!(body.contains("M4"), "{body}");
+        assert_eq!(status, 502, "gemini action dial failure: {body}");
+        assert!(!body.contains("sk-test-gemini"), "key leaked in response: {body}");
+        assert!(!body.contains("UNIMPLEMENTED"), "{body}");
+
+        let conn = rusqlite::Connection::open(area.db_path()).expect("open metrics db");
+        let mut metrics_row: Option<(String, String)> = None;
+        for _ in 0..60 {
+            let row = conn
+                .query_row(
+                    "SELECT COALESCE(error_msg,''), COALESCE(attempts_json,'') FROM requests ORDER BY id DESC LIMIT 1",
+                    [],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .ok();
+            if let Some((err, opts)) = row {
+                if err.contains("upstream request failed") {
+                    metrics_row = Some((err, opts));
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let (err_msg, attempts_json) = metrics_row.expect("failed-dial metrics row not recorded");
+        assert!(!err_msg.contains("sk-test-gemini"), "key leaked in metric error_msg: {err_msg}");
+        assert!(!attempts_json.contains("sk-test-gemini"), "key leaked in attempts_json: {attempts_json}");
     }));
     cleanup(&mut child, &area);
     if let Err(e) = result {
