@@ -712,3 +712,39 @@ otool -L .build/release/OpenLapwingTray | grep -E 'SwiftUI|WebKit'   # must be e
 ```
 
 Deviations: none added; SwiftPM gate rerun is pending, not waived.
+
+## M6 — Ephemeral SwiftUI Dashboard + `.app` Bundle
+
+Status: complete for packaging gate. Built `dist/OpenLapwing.app` locally.
+
+- Added `OpenLapwingUI` SwiftPM executable target (`LapwingUIApp.swift`,
+  `DashboardModel.swift`, `ContentView.swift`, `OverviewProvidersViews.swift`,
+  `SettingsView.swift`):
+  - SwiftUI `NavigationSplitView` with six tabs: Overview, Providers, Models,
+    Routes, Logs, Settings.
+  - Models uses native `Table` backed by `/api/models?offset=&limit=100` with
+    pagination; Logs table shows pagination, TTFT, TPS, attempts.
+  - Routes shows nested target rows and availability; Settings shows device
+    fields, locale picker, and encrypted backup export/import via
+    `NSOpenPanel`/`NSSavePanel`.
+  - `applicationShouldTerminateAfterLastWindowClosed` returns `true`.
+  - CLT-compatible SwiftUI only: no macros, no `#Preview`, no `@Observable`.
+- Added `scripts/bundle_rust_swift_app.sh`: builds Rust release daemon +
+  Swift targets (SwiftPM first, direct `swiftc` static-library fallback),
+  stages `.new`, merges 13 locale JSONs (web + desktop tray keys), writes
+  `Info.plist` with `LSUIElement=true`, ad-hoc signs with
+  `codesign --force --sign - --deep`, atomically swaps, and verifies.
+- **Bundle gate output:**
+  - `codesign --verify --deep --strict dist/OpenLapwing.app` -> exit 0
+    (`VERIFY_OK`).
+  - `plutil -extract LSUIElement raw .../Info.plist` -> `true`.
+  - Bundle files: `Contents/MacOS/OpenLapwing` (667,712 bytes),
+    `Contents/Helpers/lapwingd` (5,948,096 bytes),
+    `Contents/Helpers/OpenLapwingUI` (1,039,936 bytes), 13 locale JSONs.
+  - `otool -L` tray: no SwiftUI, no WebKit, no external LapwingClient dylib.
+  - Isolated temp launch: tray alive for 2s (`TRAY_ALIVE`), UI alive for 2s
+    (`UI_ALIVE`). In-sandbox daemon port bind remains blocked by the local
+    harness (`listen: Operation not permitted`), so the full live UI-daemon
+    walkthrough is still worth a normal-machine smoke test.
+
+M7 (RAM benchmark + final proof) remains.

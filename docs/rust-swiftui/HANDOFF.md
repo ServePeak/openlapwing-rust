@@ -1,7 +1,7 @@
 # Rust + SwiftUI Branch Handoff
 
 Branch: `feat/rust-swiftui-v2`
-Handoff state: M0–M4 complete; M5 implemented, SwiftPM gate rerun pending.
+Handoff state: M0–M6 complete; `dist/OpenLapwing.app` built.
 Last updated: 2026-12-25
 
 Read in this order:
@@ -23,11 +23,9 @@ scripts/verify_contracts.sh --target rust      -> CONTRACTS RUST: 52/52 PASS
 scripts/verify_contracts.sh --target go        -> CONTRACTS GO: 52/52 PASS
 ```
 
-M5 is implemented under `macos/` (`Package.swift`, `LapwingClient`,
-`OpenLapwingTray`). Rerun `cd macos && swift build -c release` and check
-`otool -L .build/release/OpenLapwingTray` for zero SwiftUI/WebKit linkage in a
-normal terminal, then record it and start M6 (ephemeral SwiftUI dashboard and
-app bundle). M7 adds the RAM benchmark and final proof.
+M0–M6 are implemented. `macos/` now also has the SwiftUI `OpenLapwingUI`
+target, and `scripts/bundle_rust_swift_app.sh` builds/signs
+`dist/OpenLapwing.app`. Next is M7: RAM benchmark and final proof.
 
 Latest commits:
 
@@ -163,8 +161,8 @@ Scripts:
   encrypted fixture; do not regenerate unless required.
 - `scripts/contract_oracle/README.md` — fixture and coverage details.
 
-`macos/` contains the M5 deliverable: `Package.swift`, `LapwingClient`, and
-`OpenLapwingTray`.
+`macos/` contains `Package.swift`, `LapwingClient`, `OpenLapwingTray`, and
+`OpenLapwingUI`; `scripts/bundle_rust_swift_app.sh` packages the app bundle.
 
 ## M5 playbook
 

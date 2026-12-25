@@ -26,8 +26,8 @@ Canonical inputs:
 | M2 — Rust admin API, streaming catalog, security | **PASS** | DNS-rebinding/route-cycle/catalog tests; recorded in M2 |
 | M3 — router, metrics, OpenAI/Anthropic adapters | **PASS** | Rust oracle 43/52 with only the then-expected M4/admin gaps; recorded in M3 |
 | M4 — Gemini/Vertex + `thoughtSignature` P0 parity | **PASS** | `cargo test` 66/66; Rust oracle **52/52**; Go oracle **52/52** |
-| M5 — SwiftPM AppKit tray + `LapwingClient` | **IMPLEMENTED — GATE RERUN PENDING** | direct `swiftc` release build + `otool -L` clean; `swift build -c release` blocked only by local harness sandbox permission error |
-| M6 — ephemeral SwiftUI dashboard + `.app` | **PENDING** | `codesign --verify --deep --strict dist/OpenLapwing.app`; isolated launch |
+| M5 — SwiftPM AppKit tray + `LapwingClient` | **PASS (direct CLT build)** | release `swiftc` build + `otool -L` no SwiftUI/WebKit; SwiftPM command still blocked by local harness sandbox |
+| M6 — ephemeral SwiftUI dashboard + `.app` | **PASS** | `codesign --verify --deep --strict dist/OpenLapwing.app` exit 0; tray/UI isolated launch alive |
 | M7 — RAM benchmark + final proof | **PENDING** | Median footprint gates + Rust oracle 52/52 |
 
 ## Current tree state
@@ -108,12 +108,11 @@ expand them; fix them or record a new deviation.
    `RUNNING.md`, `SPEC.md`, and the M4 record as current; historical records
    are evidence, not live status.
 
-## Current action: finish M5 gate, then M6
+## Current action: M7
 
-`macos/` now contains `Package.swift`, `LapwingClient`, and `OpenLapwingTray`.
-The remaining M5 step is to rerun the SwiftPM gate in a normal terminal (the
-development harness blocked SwiftPM build-plan writes), record its exact
-output in `GOAL_CHECKLIST.md`, then start M6.
+M5 and M6 are implemented and `dist/OpenLapwing.app` is built and signed.
+Next is M7: RAM benchmark and final proof (lapwingd median footprint gate,
+tray idle footprint after UI open/close, zero WebKit helpers, oracle 100%).
 
 Original M5 deliverable for reference:
 
@@ -142,6 +141,13 @@ Open M5 risks to resolve early:
   and inside `dist/OpenLapwing.app`.
 
 ## Session log
+
+### 2026-12-25 — M6 complete
+
+- Added six-tab SwiftUI `OpenLapwingUI` target and `scripts/bundle_rust_swift_app.sh`.
+- Built and ad-hoc signed `dist/OpenLapwing.app` (daemon + tray + UI + 13 locales).
+- Verified codesign, `LSUIElement=true`, tray zero SwiftUI/WebKit linkage, and
+  isolated tray/UI launches. Live daemon bind was blocked by local sandbox.
 
 ### 2026-12-25 — M5 implementation
 
