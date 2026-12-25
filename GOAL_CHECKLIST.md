@@ -649,3 +649,66 @@ Status: complete (gate PASS).
 
 Commits: M4 Rust + oracle script + this record only; pre-existing uncommitted
 Go/web free-scope work was left untouched. Not pushed.
+
+## M5 — SwiftPM `LapwingClient` + `OpenLapwingTray`
+
+Status: implementation complete; direct `swiftc` release build + `otool`
+verified. **`swift build -c release` gate still needs a rerun in a normal
+terminal** — this session's local harness sandbox denies SwiftPM's build-plan
+writes (`output-file-map.json: permissionDenied`) and process bind, so the
+SwiftPM invocation could not be executed here.
+
+- Added `macos/Package.swift` (`swift-tools-version: 5.10`, `.macOS(.v14)`,
+  targets `LapwingClient` library + `OpenLapwingTray` executable, no Xcode
+  project, no Swift macros).
+- `LapwingClient`: data-dir/env resolution matching `rust/src/paths.rs`;
+  synchronous Unix-socket control client (`ping|health|reload|shutdown`);
+  admin HTTP client reading the per-boot `admin.token` and sending
+  `X-Lapwing-Token` without ever logging the token; Codable models for
+  health/config/models/routes/stats/chart/logs/backup metadata; `L10n` that
+  loads only the active locale JSON from `locales/<lang>.json` (flat or
+  desktop nested bundle shape, 13 supported locales).
+- `OpenLapwingTray`: pure AppKit `NSStatusItem` + `NSMenuDelegate`
+  (`menuWillOpen` lazy refresh, no timers), ensures `lapwingd` is running,
+  shows status, copies `http://127.0.0.1:<port>`, spawns
+  `Contents/Helpers/OpenLapwingUI`, reloads gateway, exposes language and
+  `SMAppService` launch-at-login toggles, clean shutdown on quit, and includes
+  the `statusItem.button?.window?.frame.origin.y >= 0` visibility probe.
+  Zero `import SwiftUI`, zero `import WebKit`.
+
+Commands run from `macos/` in this environment (module cache redirected to
+`/tmp` because the harness blocks `~/Library/Caches`):
+
+```
+swiftc -emit-module -module-name LapwingClient ... Sources/LapwingClient/*.swift
+swiftc -typecheck -I <module-dir> ... Sources/OpenLapwingTray/main.swift
+  -> exit 0 (no diagnostics)
+swiftc -O -target x86_64-apple-macosx14.0 -emit-library ... Sources/LapwingClient/*.swift
+swiftc -O -target x86_64-apple-macosx14.0 ... Sources/OpenLapwingTray/main.swift
+  -> exit 0; OpenLapwingTray = 72,472 bytes
+otool -L OpenLapwingTray:
+  /usr/lib/libSystem.B.dylib
+  /System/Library/Frameworks/AppKit.framework/Versions/C/AppKit
+  /System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation
+  /System/Library/Frameworks/Foundation.framework/Versions/C/Foundation
+  /System/Library/Frameworks/ServiceManagement.framework/Versions/A/ServiceManagement
+  /usr/lib/libobjc.A.dylib
+  Swift runtime dylibs
+  -> zero SwiftUI, zero WebKit
+```
+
+Client smoke (isolated temp files only):
+
+```
+L10N locale=zh-TW nav=總覽
+CONTROL_ERROR_OK cannot connect to /tmp/claude-swift/missing.sock: No such file or directory
+```
+
+Gate to rerun on a normal machine before M6:
+
+```
+cd macos && swift build -c release
+otool -L .build/release/OpenLapwingTray | grep -E 'SwiftUI|WebKit'   # must be empty
+```
+
+Deviations: none added; SwiftPM gate rerun is pending, not waived.

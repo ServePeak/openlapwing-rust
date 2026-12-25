@@ -1,9 +1,9 @@
 # Rust + SwiftUI Rewrite — Running Status
 
-Last updated: 2026-12-24
+Last updated: 2026-12-25
 Branch: `feat/rust-swiftui-v2`
-Latest implementation commit: `fb46eb92610240366b54ead6596743c19b4c0af2`
-(this docs commit: `f6f363432c0a155941fb4c67437b553353345997`)
+Latest implementation commit: `01744a2` (M5 macOS package and tray)
+(previous M4 implementation: `fb46eb92610240366b54ead6596743c19b4c0af2`)
 
 This is the living operational log for the branch: what is done, what is being
 worked on next, recent decisions, and currently accepted deviations. Keep it
@@ -26,7 +26,7 @@ Canonical inputs:
 | M2 — Rust admin API, streaming catalog, security | **PASS** | DNS-rebinding/route-cycle/catalog tests; recorded in M2 |
 | M3 — router, metrics, OpenAI/Anthropic adapters | **PASS** | Rust oracle 43/52 with only the then-expected M4/admin gaps; recorded in M3 |
 | M4 — Gemini/Vertex + `thoughtSignature` P0 parity | **PASS** | `cargo test` 66/66; Rust oracle **52/52**; Go oracle **52/52** |
-| M5 — SwiftPM AppKit tray + `LapwingClient` | **NOT STARTED** | `swift build -c release` via CLT; zero SwiftUI/WebKit linkage in tray |
+| M5 — SwiftPM AppKit tray + `LapwingClient` | **IMPLEMENTED — GATE RERUN PENDING** | direct `swiftc` release build + `otool -L` clean; `swift build -c release` blocked only by local harness sandbox permission error |
 | M6 — ephemeral SwiftUI dashboard + `.app` | **PENDING** | `codesign --verify --deep --strict dist/OpenLapwing.app`; isolated launch |
 | M7 — RAM benchmark + final proof | **PENDING** | Median footprint gates + Rust oracle 52/52 |
 
@@ -108,10 +108,14 @@ expand them; fix them or record a new deviation.
    `RUNNING.md`, `SPEC.md`, and the M4 record as current; historical records
    are evidence, not live status.
 
-## Next action: M5
+## Current action: finish M5 gate, then M6
 
-Scaffold `macos/Package.swift` with `swift-tools-version: 5.10`, platform
-`.macOS(.v14)`, and:
+`macos/` now contains `Package.swift`, `LapwingClient`, and `OpenLapwingTray`.
+The remaining M5 step is to rerun the SwiftPM gate in a normal terminal (the
+development harness blocked SwiftPM build-plan writes), record its exact
+output in `GOAL_CHECKLIST.md`, then start M6.
+
+Original M5 deliverable for reference:
 
 1. `LapwingClient` library: Unix-socket control client, HTTP admin client
    reading `admin.token`, shared Codable models, and `L10n` that loads only the
@@ -138,6 +142,16 @@ Open M5 risks to resolve early:
   and inside `dist/OpenLapwing.app`.
 
 ## Session log
+
+### 2026-12-25 — M5 implementation
+
+- Added `macos/Package.swift` and the `LapwingClient` / `OpenLapwingTray`
+  targets; tray is pure AppKit with zero SwiftUI/WebKit linkage (verified via
+  `otool -L` on a direct swiftc release build).
+- Client smoke verified env/path resolution, active-locale-only L10n loading,
+  and control-socket error handling.
+- `swift build -c release` itself could not complete under this session's
+  sandbox (`output-file-map.json: permissionDenied`); rerun needed before M6.
 
 ### 2026-12-24 — M4 complete
 
