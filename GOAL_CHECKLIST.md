@@ -748,3 +748,27 @@ Status: complete for packaging gate. Built `dist/OpenLapwing.app` locally.
     walkthrough is still worth a normal-machine smoke test.
 
 M7 (RAM benchmark + final proof) remains.
+
+## M7 — RAM Benchmark Harness & Final Proof
+
+Status: harness implemented; live benchmark execution blocked by local sandbox.
+
+- Added executable `scripts/bench_ram.sh` implementing the specified M7 flow:
+  - isolated `mktemp` runtime with `GATEWAY_DATA_DIR`, `HOME`,
+    `XDG_CONFIG_HOME`, `PORT=18499`, stub upstream on `:18500`;
+  - seeds the 17-provider / 3,652-model fixture via the 52-check contract
+    oracle (fails unless `CONTRACTS RUST: 52/52 PASS`);
+  - N=5 default runs measuring external `footprint -p <pid> -f bytes` at cold
+    0/10/60s, a 60s chat load window (peak sampled), and +60s decay;
+  - median comparison against arch limits (x86_64 10 MB / arm64 12 MB) and
+    decay <= +3 MB;
+  - packaged tray idle before/after spawning and closing `OpenLapwingUI`,
+    daemon+tray total limit (x86_64 25 MB / arm64 28 MB), and
+    `pgrep -fl com.apple.WebKit` OpenLapwing-helper check.
+- `bash -n scripts/bench_ram.sh` passes.
+- **Execution blocker:** this development sandbox denies local port binding
+  (`bind 127.0.0.1:18499 -> Operation not permitted`) and SwiftPM build-plan
+  writes, so the live benchmark and the final `swift build -c release` gate
+  need one run in a normal terminal:
+  `cd macos && swift build -c release`
+  `scripts/bench_ram.sh`

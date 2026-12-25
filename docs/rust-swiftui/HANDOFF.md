@@ -1,7 +1,7 @@
 # Rust + SwiftUI Branch Handoff
 
 Branch: `feat/rust-swiftui-v2`
-Handoff state: M0–M6 complete; `dist/OpenLapwing.app` built.
+Handoff state: M0–M6 complete; M7 harness implemented (live run pending normal terminal); `dist/OpenLapwing.app` built.
 Last updated: 2026-12-25
 
 Read in this order:

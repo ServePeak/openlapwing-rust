@@ -28,7 +28,7 @@ Canonical inputs:
 | M4 — Gemini/Vertex + `thoughtSignature` P0 parity | **PASS** | `cargo test` 66/66; Rust oracle **52/52**; Go oracle **52/52** |
 | M5 — SwiftPM AppKit tray + `LapwingClient` | **PASS (direct CLT build)** | release `swiftc` build + `otool -L` no SwiftUI/WebKit; SwiftPM command still blocked by local harness sandbox |
 | M6 — ephemeral SwiftUI dashboard + `.app` | **PASS** | `codesign --verify --deep --strict dist/OpenLapwing.app` exit 0; tray/UI isolated launch alive |
-| M7 — RAM benchmark + final proof | **PENDING** | Median footprint gates + Rust oracle 52/52 |
+| M7 — RAM benchmark + final proof | **HARNESS READY — RUN BLOCKED LOCALLY** | `scripts/bench_ram.sh` implemented + syntax-checked; live run needs normal terminal (sandbox denies bind) |
 
 ## Current tree state
 
@@ -111,8 +111,10 @@ expand them; fix them or record a new deviation.
 ## Current action: M7
 
 M5 and M6 are implemented and `dist/OpenLapwing.app` is built and signed.
-Next is M7: RAM benchmark and final proof (lapwingd median footprint gate,
-tray idle footprint after UI open/close, zero WebKit helpers, oracle 100%).
+M7 harness `scripts/bench_ram.sh` is implemented; run it in a normal terminal
+to record the final live footprint proof. The local sandbox denies localhost
+binding, so the live benchmark and SwiftPM `swift build` gate cannot execute
+inside this session.
 
 Original M5 deliverable for reference:
 
@@ -141,6 +143,13 @@ Open M5 risks to resolve early:
   and inside `dist/OpenLapwing.app`.
 
 ## Session log
+
+### 2026-12-25 — M7 harness
+
+- Added `scripts/bench_ram.sh` with N=5 isolated fixture runs, external
+  `footprint` sampling, tray/UI idle checks, and WebKit-helper check.
+- `bash -n` passes; live execution is blocked only by the session sandbox
+  localhost bind denial.
 
 ### 2026-12-25 — M6 complete
 
