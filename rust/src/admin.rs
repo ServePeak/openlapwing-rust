@@ -90,6 +90,8 @@ pub async fn api_stats(State(state): State<ApiState>) -> Response {
     let dev = state.device();
     let dashboard = metrics::get_dashboard_data(&state.pool, &snap, dev.setup_completed);
     let (unique, pairs) = metrics::availability_counts(&snap);
+    let quota_usage = quota_usage_snapshot(&snap);
+    let frozen = state.router.frozen_providers();
     Json(StatsResponse {
         avg_duration_ms: dashboard.avg_latency_ms,
         avg_latency_ms: dashboard.avg_latency_ms,
@@ -97,13 +99,82 @@ pub async fn api_stats(State(state): State<ApiState>) -> Response {
         upstream_count: snap.provider_count(),
         dashboard,
         paused: state.paused.load(Ordering::SeqCst),
-        frozen_providers: if state.router.frozen_providers().is_empty() { None } else { Some(state.router.frozen_providers()) },
-        quota_usage: Some(json!([])),
+        frozen_providers: if frozen.is_empty() { None } else { Some(frozen) },
+        quota_usage: Some(quota_usage),
         available_models: unique,
         available_provider_model_pairs: pairs,
         unique_available_models: unique,
     })
     .into_response()
+}
+
+/// Best-effort Go-compatible quota usage snapshot: per-provider or per-model
+/// rows with configured limits and zero baseline counters until throttling
+/// counters are wired into the router.
+fn quota_usage_snapshot(snap: &crate::catalog::CatalogSnapshot) -> Value {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let rpm_reset = 60_000 - (now % 60_000);
+    let day_ms = 86_400_000;
+    let daily_reset = day_ms - (now % day_ms);
+    let providers = device_config::snapshot_to_full_providers(snap);
+    let mut out = Vec::new();
+    for p in providers {
+        let mode = if p.quota_mode.eq_ignore_ascii_case("model") { "model" } else { "provider" };
+        if mode == "model" {
+            let mut models = p.models.clone();
+            if models.is_empty() {
+                if let Some(q) = &p.model_quotas {
+                    models = q.keys().cloned().collect();
+                    models.sort();
+                }
+            }
+            for model in models {
+                let spec = p
+                    .model_quotas
+                    .as_ref()
+                    .and_then(|m| m.get(&model))
+                    .or(p.quota_spec.as_ref());
+                out.push(quota_row(&p.name, Some(&model), mode, spec, rpm_reset, daily_reset));
+            }
+        } else {
+            out.push(quota_row(&p.name, None, mode, p.quota_spec.as_ref(), rpm_reset, daily_reset));
+        }
+    }
+    Value::Array(out)
+}
+
+fn quota_row(
+    provider: &str,
+    model: Option<&str>,
+    mode: &str,
+    spec: Option<&crate::catalog::QuotaSpec>,
+    rpm_reset_ms: i64,
+    daily_reset_ms: i64,
+) -> Value {
+    let (rpm, rpd, tpm, tpd) = spec
+        .map(|q| (q.rpm, q.rpd, q.tpm, q.tpd))
+        .unwrap_or((0, 0, 0, 0));
+    let mut row = json!({
+        "provider": provider,
+        "mode": mode,
+        "rpm_used": 0,
+        "rpd_used": 0,
+        "tpm_used": 0,
+        "tpd_used": 0,
+        "rpm_reset_ms": rpm_reset_ms,
+        "daily_reset_ms": daily_reset_ms,
+    });
+    if let Some(m) = model {
+        row["model"] = Value::String(m.to_string());
+    }
+    if rpm > 0 { row["rpm_limit"] = json!(rpm); }
+    if rpd > 0 { row["rpd_limit"] = json!(rpd); }
+    if tpm > 0 { row["tpm_limit"] = json!(tpm); }
+    if tpd > 0 { row["tpd_limit"] = json!(tpd); }
+    row
 }
 
 // ---------------------------------------------------------------------------
