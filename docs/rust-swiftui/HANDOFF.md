@@ -1,7 +1,7 @@
 # Rust + SwiftUI Branch Handoff
 
 Branch: `feat/rust-swiftui-v2`
-Handoff state: M0–M7 complete; `dist/OpenLapwing.app` built and M7 x86_64 benchmark passed.
+Handoff state: M0–M7 complete; post-M7 parity pass in progress (admin handlers, quota snapshot, Vertex OAuth, public media prefetch done; SSE/quota counters/admin probe fidelity remain). `dist/OpenLapwing.app` was built before the parity binary changes and needs repackaging after parity completes.
 Last updated: 2026-12-25
 
 Read in this order:
@@ -25,7 +25,8 @@ scripts/verify_contracts.sh --target go        -> CONTRACTS GO: 52/52 PASS
 
 M0–M7 are implemented. `macos/` now also has the SwiftUI `OpenLapwingUI`
 target, `scripts/bundle_rust_swift_app.sh` builds/signs `dist/OpenLapwing.app`,
-and `scripts/bench_ram.sh` passed its x86_64 N=5 gate.
+and `scripts/bench_ram.sh` passed its x86_64 N=5 gate. A post-M7 parity pass
+is in progress; see `RUNNING.md` and the bottom of `GOAL_CHECKLIST.md`.
 
 Latest commits:
 

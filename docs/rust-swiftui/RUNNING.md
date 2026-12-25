@@ -2,8 +2,8 @@
 
 Last updated: 2026-12-25
 Branch: `feat/rust-swiftui-v2`
-Latest implementation commit: `01744a2` (M5 macOS package and tray)
-(previous M4 implementation: `fb46eb92610240366b54ead6596743c19b4c0af2`)
+Latest implementation commit: `cbc4616` (post-M7 parity: Vertex OAuth + public media prefetch)
+(parity commits: `a8bc1f0` admin handlers, `3cc2f39` quota snapshot; M5 `01744a2`)
 
 This is the living operational log for the branch: what is done, what is being
 worked on next, recent decisions, and currently accepted deviations. Keep it
@@ -149,6 +149,18 @@ Open M5 risks to resolve early:
   and inside `dist/OpenLapwing.app`.
 
 ## Session log
+
+### 2026-12-25 — post-M7 parity pass
+
+- `a8bc1f0`: replaced the nine admin/health 501 stubs; wired frozen providers
+  and quota_usage into stats/routes; router provider unfreeze.
+- `3cc2f39`: Go-shaped quota_usage snapshot rows (limits/reset timers, zero
+  baseline counters).
+- `cbc4616`: Vertex service-account RS256 JWT OAuth via `ring`; public remote
+  media prefetch to inline base64 on cross-protocol conversion; private media
+  remains placeholder-only.
+- Still remaining: real quota counters, cross-protocol SSE translation, exact
+  admin probe fidelity, repackaging `dist/OpenLapwing.app`.
 
 ### 2026-12-25 — M7 PASS
 

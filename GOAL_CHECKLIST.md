@@ -802,6 +802,15 @@ BENCH_RAM: PASS
 - `cargo check` and `cargo build --release` pass; `cargo test --lib` 48/48
   passes. Rust integration tests remain blocked by the sandbox's Go module
   cache permissions (`go/pkg/mod` denied).
-- Still outstanding for true Go parity: full probe behavior for admin
-  endpoints, quota counters, Vertex service-account OAuth, cross-protocol SSE
-  translation, and public remote-media fetching.
+- `3cc2f39`: `/api/stats` now emits Go-shaped `quota_usage` rows
+  (provider/model modes, configured limits, reset timers, zero baseline
+  counters).
+- `cbc4616`: Vertex service-account OAuth (RS256 JWT via `ring`, token
+  exchange, Authorization bearer) and public remote-media prefetch to inline
+  base64 during cross-protocol conversion. Private media remains placeholder.
+- Verified after parity changes: `cargo test --lib` 48/48, `cargo build
+  --release` pass.
+- Still outstanding for true Go parity: real router RPM/RPD/TPM/TPD counters,
+  cross-protocol SSE event translation, exact live-upstream behavior for the
+  admin probe endpoints, and rebuilding `dist/OpenLapwing.app` with the parity
+  binary.
