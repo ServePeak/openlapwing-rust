@@ -524,7 +524,7 @@ Commands run (same machine, isolated temp dirs, stub upstream `:18500`,
 Rust daemon `:18499`):
 
 ```
-export HOME=/Users/jia
+export HOME="${HOME:?set HOME to your normal user home}"
 cargo test --manifest-path rust/Cargo.toml
 cargo build --release --manifest-path rust/Cargo.toml
 stat -f '%z bytes' rust/target/release/lapwingd
