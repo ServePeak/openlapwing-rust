@@ -5,6 +5,9 @@ milestones M0–M7 and their gates (§6 of the spec). Record exact command outpu
 after each milestone. Existing Go code stays intact on `feat/rust-swiftui-v2`
 until M7 passes; the Go binary is the golden contract oracle.
 
+Current branch state and handoff: `docs/rust-swiftui/RUNNING.md`,
+`docs/rust-swiftui/HANDOFF.md`, and `docs/rust-swiftui/SPEC.md`.
+
 Hard invariants (spec §2): never read/open `~/.lapwing/` or real API keys; all
 runs isolated via `mktemp -d` + `GATEWAY_DATA_DIR`/`HOME`/`XDG_CONFIG_HOME` +
 `PORT=18499`; zero plaintext secrets in `config.toml`/Git (fake `sk-test-…`

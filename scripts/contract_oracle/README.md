@@ -1,17 +1,19 @@
 # Contract Oracle (M0 Golden Fixture)
 
-`scripts/verify_contracts.sh --target go` builds the Go gateway, a fake
-upstream (`stubupstream`), and the oracle driver (`oracle`), then runs every
-check against an isolated gateway (`mktemp` data dir, `PORT=18499`, stub on
-`127.0.0.1:18500`). It never reads the real `~/.lapwing/` and uses only fake
-`sk-test-*` keys. `--target rust` is a stub that exits non-zero until M4.
+`scripts/verify_contracts.sh --target go|rust` builds the selected gateway,
+a fake upstream (`stubupstream`), and the oracle driver (`oracle`), then runs
+every check against an isolated gateway (`mktemp` data dir, `PORT=18499`,
+stub on `127.0.0.1:18500`). It never reads the real `~/.lapwing/` and uses
+only fake `sk-test-*` keys. As of M4, both targets pass the full 52-check
+oracle (`CONTRACTS GO: 52/52 PASS`, `CONTRACTS RUST: 52/52 PASS`).
 
 Run:
 
 ```bash
 export PATH="/tmp/gosdk/go/bin:$PATH"
-scripts/verify_contracts.sh --target go            # expect: CONTRACTS GO: N/N PASS, exit 0
-KEEP_TMP=1 scripts/verify_contracts.sh --target go # preserve temp dir + logs for debugging
+scripts/verify_contracts.sh --target go             # Go gateway, expect 52/52 PASS
+scripts/verify_contracts.sh --target rust           # Rust lapwingd release build, expect 52/52 PASS
+KEEP_TMP=1 scripts/verify_contracts.sh --target rust # preserve temp dir + logs
 ORACLE_UPDATE_GOLDEN=1 scripts/verify_contracts.sh --target go  # refresh golden fixture below
 ```
 
