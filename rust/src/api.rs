@@ -2764,6 +2764,44 @@ fn client_name_from(headers: &HeaderMap) -> String {
     "Unknown".to_string()
 }
 
+async fn prefetch_public_media(client: &reqwest::Client, value: &mut serde_json::Value) {
+    use base64::Engine as _;
+    match value {
+        serde_json::Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                Box::pin(prefetch_public_media(client, item)).await;
+            }
+        }
+        serde_json::Value::Object(map) => {
+            if let Some(url_val) = map.get("url").and_then(|v| v.as_str()).map(|s| s.to_string()) {
+                if (url_val.starts_with("http://") || url_val.starts_with("https://"))
+                    && !adapter::is_private_media_url(&url_val)
+                    && adapter::validate_upstream_url(&url_val).is_ok()
+                {
+                    if let Ok(resp) = client.get(&url_val).timeout(std::time::Duration::from_secs(8)).send().await {
+                        if resp.status().is_success() {
+                            let mime = resp.headers().get("content-type")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("application/octet-stream")
+                                .split(';').next().unwrap_or("application/octet-stream").trim().to_string();
+                            if let Ok(bytes) = resp.bytes().await {
+                                if bytes.len() <= 5 * 1024 * 1024 {
+                                    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                                    map.insert("url".to_string(), serde_json::Value::String(format!("data:{mime};base64,{encoded}")));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for (_, child) in map.iter_mut() {
+                Box::pin(prefetch_public_media(client, child)).await;
+            }
+        }
+        _ => {}
+    }
+}
+
 async fn handle_inference(
     state: ApiState,
     headers: HeaderMap,
@@ -2835,14 +2873,35 @@ async fn handle_inference(
             continue;
         };
         let provider_secret = snap.arena_str(provider.api_key).trim().to_string();
-        let prepared = match adapter::prepare_request(
+        let vertex_oauth = if adapter::upstream_kind(snap.arena_str(provider.provider_type))
+            == adapter::UpstreamKind::GeminiVertex
+            && snap.arena_str(provider.api_key).trim().is_empty()
+            && !snap.arena_str(provider.credentials_json).trim().is_empty()
+        {
+            match adapter::vertex_service_account_token(snap.arena_str(provider.credentials_json)).await {
+                Ok(tok) => Some(tok),
+                Err(e) => {
+                    last_error = Some((502, e, "upstream_error".into()));
+                    break;
+                }
+            }
+        } else {
+            None
+        };
+        let kind_for_media = adapter::upstream_kind(snap.arena_str(provider.provider_type));
+        let mut attempt_body = json_body.clone();
+        if !adapter::same_protocol(inbound, kind_for_media) {
+            prefetch_public_media(&state.upstream_client, &mut attempt_body).await;
+        }
+        let prepared = match adapter::prepare_request_with_token(
             &snap,
             provider,
             &cand.model,
             inbound,
-            &json_body,
+            &attempt_body,
             &headers,
             Some(&state.signatures),
+            vertex_oauth.as_deref(),
         ) {
             Ok(p) => p,
             Err(msg) => {

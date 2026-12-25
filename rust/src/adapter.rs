@@ -1221,6 +1221,21 @@ pub fn prepare_request(
     client_headers: &HeaderMap,
     signatures: Option<&SignatureStore>,
 ) -> Result<PreparedRequest, String> {
+    prepare_request_with_token(
+        snap, provider, target_model, inbound, inbound_body, client_headers, signatures, None,
+    )
+}
+
+pub fn prepare_request_with_token(
+    snap: &CatalogSnapshot,
+    provider: &ProviderEntry,
+    target_model: &str,
+    inbound: Protocol,
+    inbound_body: &Value,
+    client_headers: &HeaderMap,
+    signatures: Option<&SignatureStore>,
+    oauth_token: Option<&str>,
+) -> Result<PreparedRequest, String> {
     let provider_type = snap.arena_str(provider.provider_type);
     let kind = upstream_kind(provider_type);
     let base_url = snap.arena_str(provider.base_url);
@@ -1238,19 +1253,17 @@ pub fn prepare_request(
         }
         UpstreamKind::GeminiVertex => {
             let creds = snap.arena_str(provider.credentials_json).trim();
-            if api_key.is_empty() && !creds.is_empty() {
-                return Err(
-                    "Vertex credentials_json OAuth is not implemented in M4; configure an API key"
-                        .to_string(),
-                );
+            if api_key.is_empty() && !creds.is_empty() && oauth_token.is_none() {
+                return Err("Vertex credentials_json OAuth token was not provided".to_string());
             }
+            let key_for_url = if api_key.is_empty() { "" } else { api_key };
             resolve_gemini_vertex_url(
                 base_url,
                 snap.arena_str(provider.project_id),
                 snap.arena_str(provider.location),
                 target_model,
                 stream_hint,
-                api_key,
+                key_for_url,
             )
         }
         UpstreamKind::Unsupported => {
@@ -1293,6 +1306,13 @@ pub fn prepare_request(
                 "x-goog-api-client".into(),
                 "vertex-agent-studio-getcode/1".into(),
             ));
+            if api_key.is_empty() {
+                if let Some(tok) = oauth_token {
+                    if !tok.is_empty() {
+                        headers.push(("Authorization".into(), format!("Bearer {tok}")));
+                    }
+                }
+            }
         }
         _ => {
             if !api_key.is_empty() {
@@ -2026,4 +2046,79 @@ mod tests {
         assert_eq!(prepared.body["max_tokens"], json!(64));
         assert!(prepared.headers.iter().any(|(k, v)| k == "x-api-key" && v == "sk-test-key"));
     }
+}
+
+/// Build and exchange a Google service-account JWT for a Vertex OAuth token.
+/// Uses ring RSA-PKCS1-SHA256 so no external OpenSSL process is needed.
+pub async fn vertex_service_account_token(credentials_json: &str) -> Result<String, String> {
+    use base64::Engine as _;
+    use ring::rand::SystemRandom;
+    use ring::signature::{RsaKeyPair, RSA_PKCS1_SHA256};
+
+    let creds: Value = serde_json::from_str(credentials_json)
+        .map_err(|e| format!("invalid Vertex credentials_json: {e}"))?;
+    let client_email = creds.get("client_email").and_then(|v| v.as_str())
+        .ok_or_else(|| "Vertex credentials_json missing client_email".to_string())?;
+    let private_key = creds.get("private_key").and_then(|v| v.as_str())
+        .ok_or_else(|| "Vertex credentials_json missing private_key".to_string())?;
+    let token_uri = creds.get("token_uri").and_then(|v| v.as_str())
+        .unwrap_or("https://oauth2.googleapis.com/token");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let header = serde_json::json!({"alg":"RS256","typ":"JWT"});
+    let claims = serde_json::json!({
+        "iss": client_email,
+        "scope": "https://www.googleapis.com/auth/cloud-platform",
+        "aud": token_uri,
+        "iat": now,
+        "exp": now + 3600,
+    });
+    let enc = |v: &Value| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string());
+    let signing_input = format!("{}.{}", enc(&header), enc(&claims));
+
+    let pem_body: String = private_key
+        .lines()
+        .filter(|l| !l.starts_with("-----"))
+        .collect::<Vec<_>>()
+        .join("");
+    let der = base64::engine::general_purpose::STANDARD
+        .decode(pem_body.trim())
+        .map_err(|e| format!("invalid Vertex private_key PEM: {e}"))?;
+    let key_pair = RsaKeyPair::from_pkcs8(&der)
+        .map_err(|e| format!("invalid Vertex private_key: {e}"))?;
+    let mut sig = vec![0u8; key_pair.public().modulus_len()];
+    key_pair
+        .sign(&RSA_PKCS1_SHA256, &SystemRandom::new(), signing_input.as_bytes(), &mut sig)
+        .map_err(|e| format!("Vertex JWT signing failed: {e}"))?;
+    let jwt = format!(
+        "{signing_input}.{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&sig)
+    );
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let form_body = format!(
+        "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion={jwt}"
+    );
+    let resp = client
+        .post(token_uri)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(form_body)
+        .send()
+        .await
+        .map_err(|e| format!("Vertex OAuth token request failed: {e}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status().as_u16();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!("Vertex OAuth failed (HTTP {status}): {}", text.chars().take(200).collect::<String>()));
+    }
+    let val: Value = resp.json().await.map_err(|e| format!("Vertex OAuth response invalid: {e}"))?;
+    val.get("access_token")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .ok_or_else(|| "Vertex OAuth response missing access_token".to_string())
 }

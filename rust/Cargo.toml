@@ -37,6 +37,7 @@ base64 = "0.22"
 semver = "1"
 libc = "0.2"
 tracing = "0.1"
+ring = "0.17"
 rusqlite = { version = "0.41", default-features = false, features = ["limits", "backup"] }
 
 [profile.release]

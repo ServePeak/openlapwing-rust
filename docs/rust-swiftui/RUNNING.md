@@ -90,13 +90,14 @@ expand them; fix them or record a new deviation.
    and usage is extracted for metrics, but cross-protocol SSE event
    translation is not implemented (for example Gemini `streamGenerateContent`
    against an OpenAI upstream).
-2. **Remote media is never fetched.** Private/loopback/link-local URLs become
-   `[Remote Media: <url>]` placeholders. Public remote media in
-   OpenAI → Gemini conversion also becomes placeholder text; inline `data:`
-   base64 images pass through.
-3. **Vertex service-account OAuth is not implemented.** Vertex API-key routing
-   is supported; `credentials_json` service-account config returns an explicit
-   configuration error.
+2. **Remote media is fetched only for public URLs during cross-protocol
+   conversion (2026-12-25):** private/loopback/link-local URLs remain
+   `[Remote Media: <url>]` placeholders and are never fetched. Public URLs are
+   prefetched into inline base64 (`data:`), while same-protocol passthrough
+   remains untouched.
+3. **Vertex service-account OAuth implemented (2026-12-25):** service-account
+   `credentials_json` builds an RS256 JWT with ring and exchanges it for an
+   access token; API-key Vertex routing remains supported.
 4. **`/api/stats` omits `quota_usage`.** Router RPM/RPD/TPM/TPD counters are
    not ported. Empty `frozen_providers` serializes as `null`, matching Go.
 5. **Admin/health parity is partially ported (2026-12-25):** the nine
