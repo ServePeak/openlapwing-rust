@@ -99,10 +99,14 @@ expand them; fix them or record a new deviation.
    configuration error.
 4. **`/api/stats` omits `quota_usage`.** Router RPM/RPD/TPM/TPD counters are
    not ported. Empty `frozen_providers` serializes as `null`, matching Go.
-5. **Nine M2 admin/health endpoints remain 501 stubs:** manual
-   provider/model test, fetch-models, models status, unfreeze, gateway
-   protocol-check, check-health, proxy test, model scores. The exact set is
-   pinned by `rust/tests/admin_stats_backup.rs`.
+5. **Admin/health parity is partially ported (2026-12-25):** the nine
+   501 stubs were replaced with Rust handlers (unfreeze, proxy test,
+   check-health, model scores, provider/model test, fetch-models, models
+   status, protocol check). Full Go behavior parity for these probes still
+   needs live-upstream validation. `quota_usage` now serializes as an array
+   and `frozen_providers` is live in stats/routes, but quota counters are
+   not yet ported. Vertex service-account OAuth, cross-protocol SSE
+   translation, and public remote-media fetching remain unimplemented.
 6. M0/M1/M2/M3 historical records still describe the state at those
    milestones (for example M0 called the Rust target a stub). Treat
    `RUNNING.md`, `SPEC.md`, and the M4 record as current; historical records

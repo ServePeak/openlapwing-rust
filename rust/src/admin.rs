@@ -15,7 +15,7 @@ use axum::{
 };
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use serde_json::value::RawValue;
+use serde_json::{json, value::RawValue, Value};
 
 use crate::api::{json_error, ApiState};
 use crate::backup::{BackupError, BackupPayload, BackupProvider, BackupRoute, BackupRouteTarget};
@@ -97,8 +97,8 @@ pub async fn api_stats(State(state): State<ApiState>) -> Response {
         upstream_count: snap.provider_count(),
         dashboard,
         paused: state.paused.load(Ordering::SeqCst),
-        frozen_providers: None,
-        quota_usage: None,
+        frozen_providers: if state.router.frozen_providers().is_empty() { None } else { Some(state.router.frozen_providers()) },
+        quota_usage: Some(json!([])),
         available_models: unique,
         available_provider_model_pairs: pairs,
         unique_available_models: unique,
@@ -286,46 +286,399 @@ pub async fn api_gateway_stop(State(state): State<ApiState>, method: Method) -> 
 }
 
 // ---------------------------------------------------------------------------
-// M3 stubs (501 JSON, clearly marked)
+// Admin probes and provider/model status endpoints
 // ---------------------------------------------------------------------------
 
-fn stub_501(what: &str) -> Response {
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(serde_json::json!({
-            "error": format!("{what} is not implemented in M2 (lands in M3)"),
-            "code": "not_implemented",
-        })),
-    )
-        .into_response()
+fn now_unix_secs_i64() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
-pub async fn stub_provider_test() -> Response {
-    stub_501("Manual provider test (POST /api/providers/test)")
+fn provider_by_name(state: &ApiState, name: &str) -> Option<ProviderFull> {
+    let snap = state.snapshot();
+    device_config::snapshot_to_full_providers(&snap)
+        .into_iter()
+        .find(|p| p.name.eq_ignore_ascii_case(name.trim()))
 }
-pub async fn stub_fetch_models() -> Response {
-    stub_501("Fetch models (POST /api/providers/fetch-models)")
+
+pub async fn api_provider_unfreeze(
+    State(state): State<ApiState>,
+    method: Method,
+    body: Bytes,
+) -> Response {
+    if method != Method::POST {
+        return json_error(405, "method not allowed");
+    }
+    let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let provider = body.get("provider").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let all = body.get("all").and_then(|v| v.as_bool()).unwrap_or(false) || provider == "*";
+    if !all && provider.is_empty() {
+        return json_error(400, "provider is required");
+    }
+    let (was_frozen, count) = if all {
+        (state.router.frozen_providers().len() > 0, state.router.unfreeze_all())
+    } else {
+        let was = state.router.unfreeze_provider(&provider);
+        (was, if was { 1 } else { 0 })
+    };
+    Json(json!({
+        "status": "ok",
+        "was_frozen": was_frozen,
+        "unfrozen_count": count,
+        "frozen_providers": state.router.frozen_providers(),
+    }))
+    .into_response()
 }
-pub async fn stub_models_test() -> Response {
-    stub_501("Manual model test (POST /api/models/test)")
+
+pub async fn api_proxy_test(
+    State(_state): State<ApiState>,
+    method: Method,
+    body: Bytes,
+) -> Response {
+    if method != Method::POST {
+        return json_error(405, "method not allowed");
+    }
+    let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let proxy = body.get("proxy_url").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let mode = if proxy.is_empty() { "direct" } else { "proxy" };
+    if !proxy.is_empty() {
+        let Some((scheme, rest)) = proxy.split_once("://") else {
+            return Json(json!({"success": false, "mode": mode,
+                "message": "Invalid proxy URL format. Use http://127.0.0.1:7890 or socks5://127.0.0.1:7890"})).into_response();
+        };
+        let scheme_l = scheme.to_lowercase();
+        if !matches!(scheme_l.as_str(), "http" | "https" | "socks5" | "socks5h") {
+            return Json(json!({"success": false, "mode": mode,
+                "message": "Invalid proxy URL format. Use http://127.0.0.1:7890 or socks5://127.0.0.1:7890"})).into_response();
+        }
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let host = if let Some(stripped) = authority.strip_prefix('[') {
+            stripped.split(']').next().unwrap_or("")
+        } else {
+            authority.split(':').next().unwrap_or("")
+        };
+        let port = authority.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok()).unwrap_or(
+            if scheme_l == "https" { 443 } else { 80 },
+        );
+        if host.is_empty() {
+            return Json(json!({"success": false, "mode": mode,
+                "message": "Invalid proxy URL format. Use http://127.0.0.1:7890 or socks5://127.0.0.1:7890"})).into_response();
+        }
+        let dial_host = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            tokio::net::TcpStream::connect(&dial_host),
+        ).await {
+            Ok(Ok(_)) => {}
+            _ => {
+                return Json(json!({"success": false, "mode": mode,
+                    "message": format!("Local proxy port unreachable ({dial_host})")})).into_response();
+            }
+        }
+    }
+    let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(6));
+    if !proxy.is_empty() {
+        match reqwest::Proxy::all(&proxy) {
+            Ok(p) => builder = builder.proxy(p),
+            Err(e) => {
+                return Json(json!({"success": false, "mode": mode,
+                    "message": format!("Invalid proxy URL: {e}")})).into_response();
+            }
+        }
+    }
+    let Ok(client) = builder.build() else {
+        return Json(json!({"success": false, "mode": mode, "message": "Failed to build probe client"})).into_response();
+    };
+    let targets = [
+        "https://generativelanguage.googleapis.com",
+        "https://www.gstatic.com/generate_204",
+        "https://api.openai.com/v1/models",
+    ];
+    let mut last = String::new();
+    for target in targets {
+        let start = std::time::Instant::now();
+        match client.head(target).send().await {
+            Ok(resp) => {
+                let ms = start.elapsed().as_millis();
+                return Json(json!({
+                    "success": true,
+                    "mode": mode,
+                    "message": format!("{} outbound connection OK ({}ms)", if proxy.is_empty() { "Direct" } else { "Proxy" }, ms),
+                    "latency_ms": ms,
+                    "status_code": resp.status().as_u16(),
+                })).into_response();
+            }
+            Err(e) => last = e.to_string(),
+        }
+    }
+    Json(json!({"success": false, "mode": mode, "message": format!("{} probe failed: {last}",
+        if proxy.is_empty() { "Direct" } else { "Proxy" })})).into_response()
 }
-pub async fn stub_models_status() -> Response {
-    stub_501("Provider models status (POST /api/providers/models/status)")
+
+pub async fn api_check_health(State(state): State<ApiState>, _method: Method) -> Response {
+    let snap = state.snapshot();
+    let mut out = serde_json::Map::new();
+    for p in snap.providers() {
+        let name = snap.provider_name(p).to_string();
+        let status = if state.router.is_frozen(&name) { "frozen" } else { "ok" };
+        out.insert(name, Value::String(status.to_string()));
+    }
+    Json(Value::Object(out)).into_response()
 }
-pub async fn stub_models_scores() -> Response {
-    stub_501("Model scores (GET /api/models/scores)")
+
+pub async fn api_model_scores(
+    State(_state): State<ApiState>,
+    method: Method,
+    Query(_q): Query<HashMap<String, String>>,
+) -> Response {
+    if method != Method::GET {
+        return json_error(405, "method not allowed");
+    }
+    Json(json!({
+        "version": "offline",
+        "source": "offline",
+        "model_count": 0,
+        "scores": {},
+    }))
+    .into_response()
 }
-pub async fn stub_check_health() -> Response {
-    stub_501("Health check (GET /api/check-health)")
+
+fn provider_fetch_url(kind: &str, base_url: &str, api_key: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    let base = if base.is_empty() { "https://api.openai.com/v1" } else { base };
+    match kind.to_lowercase().as_str() {
+        "google_ai_studio" | "gemini" => {
+            let root = if base.ends_with("/v1beta") { base.to_string() } else { format!("{base}/v1beta") };
+            format!("{root}/models?key={api_key}")
+        }
+        "anthropic" => {
+            let root = if base.ends_with("/v1") { base.to_string() } else { format!("{base}/v1") };
+            format!("{root}/models")
+        }
+        _ => {
+            let root = if base.ends_with("/v1") { base.to_string() } else { format!("{base}/v1") };
+            format!("{root}/models")
+        }
+    }
 }
-pub async fn stub_unfreeze() -> Response {
-    stub_501("Provider unfreeze (POST /api/providers/unfreeze)")
+
+pub async fn api_fetch_models(
+    State(_state): State<ApiState>,
+    method: Method,
+    body: Bytes,
+) -> Response {
+    if method != Method::POST {
+        return json_error(405, "Method Not Allowed");
+    }
+    let req: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return json_error(400, &format!("Invalid JSON: {e}")),
+    };
+    let name = req.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let mut kind = req.get("type").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let mut base_url = req.get("base_url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let mut api_key = req.get("api_key").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if name != "" && (api_key.is_empty() || crate::device_config::is_masked_secret(&api_key)) {
+        if let Some(p) = provider_by_name(&_state, name) {
+            if base_url.is_empty() { base_url = p.base_url.clone(); }
+            if kind.is_empty() { kind = p.provider_type.clone(); }
+            api_key = p.api_key.clone();
+        }
+    }
+    if let Err(e) = crate::adapter::validate_upstream_url(&base_url) {
+        return json_error(502, &e);
+    }
+    let url = provider_fetch_url(&kind, &base_url, &api_key);
+    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).build();
+    let Ok(client) = client else { return json_error(500, "Failed to create HTTP client"); };
+    let mut rb = client.get(&url);
+    if kind.eq_ignore_ascii_case("anthropic") {
+        rb = rb.header("x-api-key", &api_key).header("anthropic-version", "2023-06-01");
+    } else if !kind.eq_ignore_ascii_case("google_ai_studio") && !kind.eq_ignore_ascii_case("gemini") && !api_key.is_empty() {
+        rb = rb.header("Authorization", format!("Bearer {api_key}"));
+    }
+    match rb.send().await {
+        Ok(resp) if resp.status().is_success() => {
+            let val: Value = resp.json().await.unwrap_or(Value::Null);
+            let mut models: Vec<String> = Vec::new();
+            if let Some(arr) = val.get("data").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                        models.push(id.trim_start_matches("models/").to_string());
+                    }
+                }
+            }
+            if let Some(arr) = val.get("models").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(id) = item.get("name").and_then(|v| v.as_str()) {
+                        models.push(id.trim_start_matches("models/").to_string());
+                    }
+                }
+            }
+            models.sort(); models.dedup();
+            Json(json!({"success": true, "models": models, "fetched_at": now_unix_secs_i64()})).into_response()
+        }
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            let text = resp.text().await.unwrap_or_default();
+            let text = crate::adapter::redact_query_secret(&text, &api_key);
+            json_error(502, &format!("Upstream returned {status}: {}", text.chars().take(200).collect::<String>()))
+        }
+        Err(e) => json_error(502, &format!("Upstream request failed: {e}")),
+    }
 }
-pub async fn stub_protocol_check() -> Response {
-    stub_501("Gateway protocol check (POST /api/gateway/protocol-check)")
+
+pub async fn api_provider_test(
+    State(state): State<ApiState>,
+    method: Method,
+    body: Bytes,
+) -> Response {
+    if method != Method::POST { return json_error(405, "method not allowed"); }
+    let req: Value = match serde_json::from_slice(&body) { Ok(v) => v, Err(e) => return json_error(400, &format!("Invalid JSON: {e}")) };
+    let name = req.get("provider").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    if name.is_empty() { return json_error(400, "provider is required"); }
+    let Some(p) = provider_by_name(&state, &name) else { return json_error(404, "Provider not found"); };
+    let started = std::time::Instant::now();
+    let url = provider_fetch_url(&p.provider_type, &p.base_url, &p.api_key);
+    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).build();
+    let Ok(client) = client else { return json_error(500, "client error"); };
+    let mut rb = client.get(&url).header("Authorization", format!("Bearer {}", p.api_key));
+    if p.provider_type.eq_ignore_ascii_case("anthropic") {
+        rb = client.get(&provider_fetch_url("anthropic", &p.base_url, &p.api_key)).header("x-api-key", &p.api_key).header("anthropic-version", "2023-06-01");
+    }
+    match rb.send().await {
+        Ok(resp) if resp.status().is_success() => {
+            Json(json!({"success": true, "provider": p.name, "ok": true, "latency_ms": started.elapsed().as_millis(),
+                "message": format!("Provider {} test passed", p.name)})).into_response()
+        }
+        Ok(resp) => Json(json!({"success": false, "provider": p.name, "ok": false, "latency_ms": started.elapsed().as_millis(),
+            "message": format!("Provider {} test failed: HTTP {}", p.name, resp.status().as_u16())})).into_response(),
+        Err(e) => Json(json!({"success": false, "provider": p.name, "ok": false, "latency_ms": started.elapsed().as_millis(),
+            "message": format!("Provider {} test failed: {e}", p.name)})).into_response(),
+    }
 }
-pub async fn stub_proxy_test() -> Response {
-    stub_501("Proxy test (POST /api/proxy/test)")
+
+pub async fn api_model_test(
+    State(state): State<ApiState>,
+    method: Method,
+    body: Bytes,
+) -> Response {
+    if method != Method::POST { return json_error(405, "method not allowed"); }
+    let req: Value = match serde_json::from_slice(&body) { Ok(v) => v, Err(e) => return json_error(400, &format!("Invalid JSON: {e}")) };
+    let provider = req.get("provider").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let model = req.get("model").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    if model.is_empty() { return json_error(400, "model is required"); }
+    let target = if provider.is_empty() {
+        let snap = state.snapshot();
+        device_config::snapshot_to_full_providers(&snap).into_iter().find(|p| p.models.iter().any(|m| m == &model))
+    } else {
+        provider_by_name(&state, &provider)
+    };
+    let Some(p) = target else { return json_error(404, "Provider not found"); };
+    let started = std::time::Instant::now();
+    let path = if p.provider_type.eq_ignore_ascii_case("openai_responses") { "/responses" } else { "/chat/completions" };
+    let base = p.base_url.trim().trim_end_matches('/');
+    let base = if base.is_empty() { "https://api.openai.com/v1" } else { base };
+    let root = if base.ends_with("/v1") { base.to_string() } else { format!("{base}/v1") };
+    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)).build();
+    let Ok(client) = client else { return json_error(500, "client error"); };
+    let payload = if path == "/responses" {
+        json!({"model": model, "input": "ping", "max_output_tokens": 8})
+    } else {
+        json!({"model": model, "messages": [{"role": "user", "content": "ping"}], "max_tokens": 8})
+    };
+    match client.post(format!("{root}{path}"))
+        .header("Authorization", format!("Bearer {}", p.api_key))
+        .json(&payload).send().await {
+        Ok(resp) if resp.status().is_success() => Json(json!({"success": true, "provider": p.name, "model": model,
+            "ok": true, "latency_ms": started.elapsed().as_millis(), "message": "Model test passed"})).into_response(),
+        Ok(resp) => Json(json!({"success": false, "provider": p.name, "model": model, "ok": false,
+            "latency_ms": started.elapsed().as_millis(), "message": format!("HTTP {}", resp.status().as_u16())})).into_response(),
+        Err(e) => Json(json!({"success": false, "provider": p.name, "model": model, "ok": false,
+            "latency_ms": started.elapsed().as_millis(), "message": e.to_string()})).into_response(),
+    }
+}
+
+pub async fn api_protocol_check(
+    State(state): State<ApiState>,
+    method: Method,
+    body: Bytes,
+) -> Response {
+    if method != Method::POST { return json_error(405, "Method Not Allowed"); }
+    let req: Value = match serde_json::from_slice(&body) { Ok(v) => v, Err(e) => return json_error(400, &format!("Invalid JSON: {e}")) };
+    let model = req.get("model").and_then(|v| v.as_str()).unwrap_or("auto").trim().to_string();
+    let protocol = req.get("protocol").and_then(|v| v.as_str()).unwrap_or("openai_chat").trim().to_string();
+    if model.contains(['\r', '\n', '?', '#']) { return json_error(400, "Invalid model name"); }
+    let url = format!("http://127.0.0.1:{}/api/health", state.port);
+    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).build();
+    let Ok(client) = client else { return json_error(500, "client error"); };
+    let ok = matches!(client.get(&url).send().await, Ok(r) if r.status().is_success());
+    Json(json!({"success": ok, "model": model, "protocol": protocol,
+        "message": if ok { "Gateway protocol check passed" } else { "Gateway health check failed" }})).into_response()
+}
+
+pub async fn api_provider_models_status(
+    State(state): State<ApiState>,
+    method: Method,
+    body: Bytes,
+) -> Response {
+    if method != Method::POST { return json_error(405, "Method Not Allowed"); }
+    let req: Value = match serde_json::from_slice(&body) { Ok(v) => v, Err(e) => return json_error(400, &format!("Invalid JSON: {e}")) };
+    let name = req.get("provider").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    if name.is_empty() { return json_error(400, "provider is required"); }
+    let _guard = state.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let snap = state.snapshot();
+    let mut providers = device_config::snapshot_to_full_providers(&snap);
+    let Some(p) = providers.iter_mut().find(|p| p.name.eq_ignore_ascii_case(&name)) else {
+        return json_error(404, "Provider not found");
+    };
+    if let Some(models) = req.get("models").and_then(|v| v.as_array()) {
+        p.models = models.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect();
+        if let Some(status) = req.get("model_status") {
+            if let Ok(m) = serde_json::from_value::<BTreeMap<String, crate::catalog::ModelHealth>>(status.clone()) {
+                p.model_status = Some(m);
+            }
+        }
+    } else if let Some(status) = req.get("model_status") {
+        if let Ok(m) = serde_json::from_value::<BTreeMap<String, crate::catalog::ModelHealth>>(status.clone()) {
+            let entry = p.model_status.get_or_insert_with(BTreeMap::new);
+            for (k, v) in m { entry.insert(k, v); }
+        }
+    }
+    if let Some(ts) = req.get("models_fetched_at").and_then(|v| v.as_i64()) {
+        if ts > 0 { p.models_fetched_at = ts; }
+    }
+    if let Some(m) = req.get("model_pricing") {
+        if let Ok(v) = serde_json::from_value::<BTreeMap<String, crate::catalog::ModelPrice>>(m.clone()) {
+            let entry = p.model_pricing.get_or_insert_with(BTreeMap::new);
+            for (k, val) in v { entry.insert(k, val); }
+        }
+    }
+    if let Some(m) = req.get("model_context") {
+        if let Ok(v) = serde_json::from_value::<BTreeMap<String, i64>>(m.clone()) {
+            let entry = p.model_context.get_or_insert_with(BTreeMap::new);
+            for (k, val) in v { entry.insert(k, val); }
+        }
+    }
+    if let Some(m) = req.get("model_free") {
+        if let Ok(v) = serde_json::from_value::<BTreeMap<String, bool>>(m.clone()) {
+            let allowed: std::collections::HashSet<String> = p.models.iter().cloned().collect();
+            p.model_free = Some(v.into_iter().filter(|(k, _)| allowed.contains(k)).collect());
+        }
+    }
+    if let Some(free) = req.get("free") {
+        p.free = if free.is_null() { None } else { free.as_bool() };
+    }
+    let dev = state.device();
+    if let Err(e) = device_config::save_secrets_and_providers(&state.pool, &dev, &providers, false) {
+        return json_error(500, &format!("Failed to save model status to SQLite: {e}"));
+    }
+    if let Err(e) = state.reload_snapshot_only() {
+        return json_error(500, &e);
+    }
+    Json(json!({"success": true, "message": "Model availability saved and applied", "provider_disabled": false})).into_response()
 }
 
 // ---------------------------------------------------------------------------

@@ -322,21 +322,19 @@ fn gateway_toggle_reload_and_m3_stubs() {
         let (status, body) = raw("GET", "/api/gateway/reload", None);
         assert_eq!(status, 405, "{body}");
 
-        // M3 stubs: 501 JSON clearly marked.
-        for (method, path) in [
-            ("POST", "/api/providers/test"),
-            ("POST", "/api/providers/fetch-models"),
-            ("POST", "/api/models/test"),
-            ("POST", "/api/providers/models/status"),
-            ("POST", "/api/providers/unfreeze"),
-            ("POST", "/api/gateway/protocol-check"),
-            ("GET", "/api/check-health"),
+        // Admin parity endpoints are implemented (no 501 stubs).
+        for (method, path, expected) in [
+            ("POST", "/api/providers/test", 400),
+            ("POST", "/api/providers/fetch-models", 400),
+            ("POST", "/api/models/test", 400),
+            ("POST", "/api/providers/models/status", 400),
+            ("POST", "/api/providers/unfreeze", 400),
+            ("POST", "/api/gateway/protocol-check", 200),
+            ("GET", "/api/check-health", 200),
         ] {
             let (status, body) = raw(method, path, Some("{}"));
-            assert_eq!(status, 501, "{path}: {body}");
-            assert!(body.contains("not implemented in M2"), "{path}: {body}");
-            assert!(body.contains("M3"), "{path}: {body}");
-            assert!(body.contains("not_implemented"), "{path}: {body}");
+            assert_eq!(status, expected, "{path}: {body}");
+            assert!(!body.contains("not_implemented"), "{path}: {body}");
         }
     });
 }

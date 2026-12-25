@@ -376,6 +376,27 @@ impl RouterState {
         out
     }
 
+    /// Lift one provider's freeze/cooldowns and clear its persisted row.
+    pub fn unfreeze_provider(&self, provider: &str) -> bool {
+        let key = provider.trim().to_lowercase();
+        if key.is_empty() {
+            return false;
+        }
+        let had = {
+            let mut f = self.freezes.lock().unwrap_or_else(|e| e.into_inner());
+            f.remove(&key).is_some()
+        };
+        let prefix = format!("{key}\u{0}");
+        {
+            let mut c = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
+            c.retain(|k, _| !k.starts_with(&prefix));
+        }
+        if had {
+            self.delete_persisted_freeze(&key);
+        }
+        had
+    }
+
     /// `POST /api/providers/unfreeze`: lift all cooldowns/freezes and clear
     /// the persisted 24h escalation counters.
     pub fn unfreeze_all(&self) -> usize {

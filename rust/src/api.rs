@@ -104,7 +104,7 @@ impl ApiState {
         self.set_master_key(master);
         Ok(())
     }
-    fn reload_snapshot_only(&self) -> Result<(), String> {
+    pub(crate) fn reload_snapshot_only(&self) -> Result<(), String> {
         let snap = crate::catalog::load_from_pool(&self.pool, &self.data_dir)
             .map_err(|e| e.to_string())?;
         self.catalog.store(snap);
@@ -402,15 +402,15 @@ pub fn build_router(state: ApiState, tracker: Arc<ActivityTracker>) -> Router {
         .route("/api/gateway/reload", any(crate::admin::api_gateway_reload))
         .route("/api/gateway/toggle", any(crate::admin::api_gateway_toggle))
         .route("/api/gateway/stop", any(crate::admin::api_gateway_stop))
-        .route("/api/gateway/protocol-check", any(crate::admin::stub_protocol_check))
-        .route("/api/check-health", any(crate::admin::stub_check_health))
-        .route("/api/proxy/test", any(crate::admin::stub_proxy_test))
-        .route("/api/providers/test", any(crate::admin::stub_provider_test))
-        .route("/api/providers/unfreeze", any(crate::admin::stub_unfreeze))
-        .route("/api/providers/fetch-models", any(crate::admin::stub_fetch_models))
-        .route("/api/providers/models/status", any(crate::admin::stub_models_status))
-        .route("/api/models/test", any(crate::admin::stub_models_test))
-        .route("/api/models/scores", any(crate::admin::stub_models_scores))
+        .route("/api/gateway/protocol-check", any(crate::admin::api_protocol_check))
+        .route("/api/check-health", any(crate::admin::api_check_health))
+        .route("/api/proxy/test", any(crate::admin::api_proxy_test))
+        .route("/api/providers/test", any(crate::admin::api_provider_test))
+        .route("/api/providers/unfreeze", any(crate::admin::api_provider_unfreeze))
+        .route("/api/providers/fetch-models", any(crate::admin::api_fetch_models))
+        .route("/api/providers/models/status", any(crate::admin::api_provider_models_status))
+        .route("/api/models/test", any(crate::admin::api_model_test))
+        .route("/api/models/scores", any(crate::admin::api_model_scores))
         .route("/v1/chat/completions", any(chat_completions))
         .route("/chat/completions", any(chat_completions))
         .route("/v1/responses", any(responses_inference))
@@ -1926,7 +1926,7 @@ async fn api_routes(
             Json(RoutesListBody {
                 routes: routes_status_json(&snap),
                 media_pools: media_pools_json(),
-                frozen_providers: Vec::new(),
+                frozen_providers: state.router.frozen_providers(),
             })
             .into_response()
         }

@@ -791,3 +791,17 @@ BENCH_RAM: PASS
   oracle. The Rust oracle remains 52/52 from M4. `swift build -c release` also
   remains blocked by the sandbox's SwiftPM permission issue; the bundle was
   built by the script's direct `swiftc` fallback and signed/verified.
+
+
+## Post-M7 parity pass (partial)
+
+- Replaced nine Rust admin/health 501 stubs with handlers (unfreeze, proxy
+  test, check-health, model scores, provider/model test, fetch-models, models
+  status, protocol check); wired `frozen_providers` and `quota_usage` into
+  `/api/stats` and live `frozen_providers` into `/api/routes`.
+- `cargo check` and `cargo build --release` pass; `cargo test --lib` 48/48
+  passes. Rust integration tests remain blocked by the sandbox's Go module
+  cache permissions (`go/pkg/mod` denied).
+- Still outstanding for true Go parity: full probe behavior for admin
+  endpoints, quota counters, Vertex service-account OAuth, cross-protocol SSE
+  translation, and public remote-media fetching.
