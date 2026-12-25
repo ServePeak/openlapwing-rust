@@ -98,12 +98,12 @@ wait_url() {
 footprint_bytes() {
   local pid="$1" raw
   raw="$(footprint -p "$pid" -f bytes 2>/dev/null || true)"
-  printf '%s\n' "$raw" | sed -nE 's/.*phys_footprint:[[:space:]]*([0-9]+)[[:space:]]*B.*/\1/p' | head -n 1
+  printf '%s\n' "$raw" | sed -nE 's/.*phys_footprint:[[:space:]]*([0-9]+)[[:space:]]*B.*/\1/p' | awk 'NF {print; exit}'
 }
 
 measure() {
   local pid="$1" bytes
-  bytes="$(footprint_bytes "$pid")"
+  bytes="$(footprint_bytes "$pid" || true)"
   if [ -z "$bytes" ]; then
     echo "[bench] cannot read footprint for pid $pid" >&2
     return 1
@@ -150,28 +150,125 @@ stop_gateway() {
 }
 
 log "building release daemon, stubupstream, oracle"
-cargo build --release --manifest-path rust/Cargo.toml >/dev/null
+if command -v cargo >/dev/null 2>&1; then
+  cargo build --release --manifest-path rust/Cargo.toml >/dev/null
+elif [ -x rust/target/release/lapwingd ]; then
+  echo "[bench] cargo unavailable; using prebuilt rust/target/release/lapwingd" >&2
+else
+  echo "bench_ram: cargo not found and no prebuilt rust/target/release/lapwingd" >&2
+  exit 1
+fi
 cp rust/target/release/lapwingd "$TMP/bin/gateway"
 chmod 755 "$TMP/bin/gateway"
-go build -o "$TMP/bin/stubupstream" ./scripts/contract_oracle/stubupstream
-go build -o "$TMP/bin/oracle" ./scripts/contract_oracle/oracle
+go build -buildvcs=false -o "$TMP/bin/stubupstream" ./scripts/contract_oracle/stubupstream
+ORACLE_AVAILABLE=0
+if go build -buildvcs=false -o "$TMP/bin/oracle" ./scripts/contract_oracle/oracle 2>/dev/null; then
+  ORACLE_AVAILABLE=1
+else
+  echo "[bench] oracle build unavailable (missing Go module cache/network); using embedded fixture seeder" >&2
+fi
 
 log "starting stub on 127.0.0.1:$STUB_PORT"
 start_stub
 
-log "seeding golden fixture via contract oracle"
+log "seeding golden fixture"
 start_gateway "$TMP/seed-data" "$TMP/seed-server.log"
-"$TMP/bin/oracle" \
-  -gateway "$GW_URL" \
-  -stub "$STUB_URL" \
-  -db "$TMP/seed-data/gateway.db" \
-  -config "$TMP/seed-data/config.toml" \
-  -fixture-dir "$TMP/fixtures" \
-  -golden-fixture "$GOLDEN" \
-  -label RUST | tee "$TMP/oracle.log"
-if ! grep -q 'CONTRACTS RUST: 52/52 PASS' "$TMP/oracle.log"; then
-  echo "bench_ram: golden fixture seed/oracle did not pass" >&2
-  exit 1
+if [ "$ORACLE_AVAILABLE" = "1" ]; then
+  "$TMP/bin/oracle" \
+    -gateway "$GW_URL" \
+    -stub "$STUB_URL" \
+    -db "$TMP/seed-data/gateway.db" \
+    -config "$TMP/seed-data/config.toml" \
+    -fixture-dir "$TMP/fixtures" \
+    -golden-fixture "$GOLDEN" \
+    -label RUST | tee "$TMP/oracle.log"
+  if ! grep -q 'CONTRACTS RUST: 52/52 PASS' "$TMP/oracle.log"; then
+    echo "bench_ram: golden fixture seed/oracle did not pass" >&2
+    exit 1
+  fi
+else
+  python3 - "$STUB_URL" "$TMP/fixture.json" <<'PY'
+import json, sys
+stub = sys.argv[1]
+v1 = stub + "/v1"
+specials = [
+    ("oracle-openai", "Oracle OpenAI", "openai_compatible", v1, "sk-test-oracle-openai", ["oracle-chat-model"]),
+    ("oracle-openai-429", "Oracle 429", "openai_compatible", v1, "sk-test-oracle-429", ["oracle-429-model"]),
+    ("oracle-openai-backup", "Oracle Backup", "openai_compatible", v1, "sk-test-oracle-backup", ["oracle-backup-model"]),
+    ("oracle-responses", "Oracle Responses", "openai_responses", v1, "sk-test-oracle-responses", ["oracle-responses-model"]),
+    ("oracle-anthropic", "Oracle Anthropic", "anthropic", stub, "sk-test-oracle-anthropic", ["oracle-anthropic-model"]),
+    ("oracle-gemini", "Oracle Gemini", "google_ai_studio", stub, "sk-test-oracle-gemini", ["gemini-oracle-flash"]),
+    ("oracle-vertex", "Oracle Vertex", "gcp_vertex_ai", stub, "sk-test-oracle-vertex", ["gemini-oracle-vertex"]),
+    ("oracle-metadata", "Oracle Metadata Probe", "openai_compatible", "http://169.254.169.254/v1", "sk-test-oracle-metadata", ["oracle-metadata-model"]),
+]
+providers = []
+provider_names = []
+models_per_provider = {}
+first_by_provider = {}
+all_models = []
+fill_names = [f"oracle-fill-{i:02d}" for i in range(1, 10)]
+bulk_providers = ["oracle-openai"] + fill_names
+for i in range(1, 10):
+    specials.append((f"oracle-fill-{i:02d}", f"Oracle Fill {i:02d}", "openai_compatible", v1, f"sk-test-fill-{i:02d}", []))
+bulk_total = 3652 - sum(len(sp[5]) for sp in specials)
+bulk_by = {p: [] for p in bulk_providers}
+for i in range(bulk_total):
+    name = f"oracle-bulk-model-{i:06d}"
+    p = bulk_providers[i % len(bulk_providers)]
+    bulk_by[p].append(name)
+    all_models.append(name)
+for name, label, typ, base, key, special in specials:
+    models = list(special) + bulk_by.get(name, [])
+    provider_names.append(name)
+    models_per_provider[name] = len(models)
+    if models:
+        first_by_provider[name] = models[0]
+    all_models.extend([])
+    status = {m: {"available": True, "latency_ms": 10, "updated_at": 1700000000} for m in models}
+    pm = {"name": name, "label": label, "type": typ, "base_url": base, "api_key": key,
+          "models": models, "model_status": status}
+    if name == "oracle-openai":
+        pm["custom_headers"] = {"X-Oracle-Custom": "oracle-custom-value-123"}
+        pm["custom_body"] = {"oracle_custom_body_field": "oracle-body-marker"}
+        pm["model_context"] = {"oracle-chat-model": 128000}
+        pm["model_pricing"] = {"oracle-chat-model": {"input_per_1m": 1.5, "output_per_1m": 3.0}}
+    if name == "oracle-gemini":
+        pm["model_context"] = {"gemini-oracle-flash": 1048576}
+    if name == "oracle-vertex":
+        pm["project_id"] = "oracle-test-project"
+        pm["location"] = "global"
+    providers.append(pm)
+
+routes = []
+def add_route(rid, strategy, targets):
+    routes.append({"id": rid, "strategy": strategy, "enabled": True, "targets": targets})
+add_route("oracle-failover", "priority", [
+    {"provider": "oracle-openai-429", "model": "oracle-429-model", "enabled": True},
+    {"provider": "oracle-openai-backup", "model": "oracle-backup-model", "enabled": True}])
+add_route("oracle-nest-leaf", "priority", [{"provider": "oracle-openai", "model": "oracle-chat-model", "enabled": True}])
+add_route("oracle-nest-mid", "priority", [{"route": "oracle-nest-leaf", "enabled": True}])
+add_route("oracle-nest-top", "priority", [{"route": "oracle-nest-mid", "enabled": True}])
+add_route("oracle-chat-route", "priority", [{"provider": "oracle-openai", "model": "oracle-chat-model", "enabled": True}])
+for i in range(1, 21):
+    p = fill_names[(i - 1) % len(fill_names)]
+    add_route(f"route-{i:02d}", "priority", [{"provider": p, "model": first_by_provider[p], "enabled": True}])
+
+config = {
+    "host": "127.0.0.1", "port": "18499", "default_model": "auto",
+    "active_providers": provider_names, "affinity_policy": "sticky",
+    "allow_lan": False, "auto_fallback": True, "log_retention_days": 365,
+    "verbose_logging": False, "launch_at_login": True, "minimize_to_tray": True,
+    "setup_completed": True, "providers": providers, "routes": routes,
+}
+open(sys.argv[2], "w", encoding="utf-8").write(json.dumps(config))
+PY
+  code="$(curl -sS -o "$TMP/seed-response.json" -w '%{http_code}' --max-time 30     -X POST -H 'Content-Type: application/json'     --data-binary "@$TMP/fixture.json" "$GW_URL/api/config")"
+  if [ "$code" != "200" ]; then
+    echo "bench_ram: fixture seed POST /api/config returned $code" >&2
+    head -c 500 "$TMP/seed-response.json" >&2 || true
+    exit 1
+  fi
+  log "fixture seeded via admin API (17 providers, 3652 models, 25 routes)"
 fi
 stop_gateway
 
@@ -286,13 +383,14 @@ else
   TRAY_AFTER_CLOSE="$(measure "$TRAY_PID")"
   DAEMON_NOW="$(measure "$GW_PID")"
   TRAY_TOTAL=$((DAEMON_NOW + TRAY_AFTER_CLOSE))
-  WEBKIT_HELPERS="$(pgrep -fl 'com.apple.WebKit' 2>/dev/null | grep -i openlapwing | wc -l | tr -d ' ')"
+  WEBKIT_HELPERS="$(pgrep -fl 'com.apple.WebKit' 2>/dev/null | grep -i openlapwing | wc -l | tr -d ' ' || true)"
   echo "tray idle ($ARCH):"
   echo "  tray before UI:       $TRAY_BEFORE bytes"
   echo "  tray after UI open:   $TRAY_AFTER_OPEN bytes"
   echo "  tray after UI close:  $TRAY_AFTER_CLOSE bytes"
   echo "  daemon+tray total:    $TRAY_TOTAL bytes (limit $TRAY_LIMIT)"
   echo "  OpenLapwing WebKit helpers: $WEBKIT_HELPERS"
+  [ -n "$WEBKIT_HELPERS" ] || WEBKIT_HELPERS=0
   if [ "$TRAY_TOTAL" -gt "$TRAY_LIMIT" ] || [ "$WEBKIT_HELPERS" -ne 0 ]; then
     TRAY_OK=0
   fi

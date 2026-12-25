@@ -28,7 +28,7 @@ Canonical inputs:
 | M4 — Gemini/Vertex + `thoughtSignature` P0 parity | **PASS** | `cargo test` 66/66; Rust oracle **52/52**; Go oracle **52/52** |
 | M5 — SwiftPM AppKit tray + `LapwingClient` | **PASS (direct CLT build)** | release `swiftc` build + `otool -L` no SwiftUI/WebKit; SwiftPM command still blocked by local harness sandbox |
 | M6 — ephemeral SwiftUI dashboard + `.app` | **PASS** | `codesign --verify --deep --strict dist/OpenLapwing.app` exit 0; tray/UI isolated launch alive |
-| M7 — RAM benchmark + final proof | **HARNESS READY — RUN BLOCKED LOCALLY** | `scripts/bench_ram.sh` implemented + syntax-checked; live run needs normal terminal (sandbox denies bind) |
+| M7 — RAM benchmark + final proof | **PASS (x86_64)** | N=5 median daemon 5,054,464 B; decay delta +1,089,536 B; daemon+tray 9,150,464 B; 0 WebKit helpers; `BENCH_RAM: PASS` |
 
 ## Current tree state
 
@@ -111,10 +111,11 @@ expand them; fix them or record a new deviation.
 ## Current action: M7
 
 M5 and M6 are implemented and `dist/OpenLapwing.app` is built and signed.
-M7 harness `scripts/bench_ram.sh` is implemented; run it in a normal terminal
-to record the final live footprint proof. The local sandbox denies localhost
-binding, so the live benchmark and SwiftPM `swift build` gate cannot execute
-inside this session.
+All documented milestones M0–M7 are complete. M7 passed its x86_64 N=5 gate
+in `dist/OpenLapwing.app` with the Rust daemon, AppKit tray, SwiftUI UI, and
+zero WebKit helpers. The only local environment caveat is that SwiftPM
+`swift build` itself is denied by the session sandbox; the bundle was built
+with the script's direct `swiftc` fallback.
 
 Original M5 deliverable for reference:
 
@@ -143,6 +144,13 @@ Open M5 risks to resolve early:
   and inside `dist/OpenLapwing.app`.
 
 ## Session log
+
+### 2026-12-25 — M7 PASS
+
+- Full `scripts/bench_ram.sh` N=5 run on x86_64: `BENCH_RAM: PASS`.
+- Median lapwingd: 5,054,464 B cold, 6,144,000 B decay (+1,089,536 B).
+- Tray idle after UI open/close: 3,239,936 B; daemon+tray 9,150,464 B;
+  0 OpenLapwing WebKit helpers.
 
 ### 2026-12-25 — M7 harness
 

@@ -751,7 +751,7 @@ M7 (RAM benchmark + final proof) remains.
 
 ## M7 — RAM Benchmark Harness & Final Proof
 
-Status: harness implemented; live benchmark execution blocked by local sandbox.
+Status: PASS (x86_64, N=5) — `BENCH_RAM: PASS`.
 
 - Added executable `scripts/bench_ram.sh` implementing the specified M7 flow:
   - isolated `mktemp` runtime with `GATEWAY_DATA_DIR`, `HOME`,
@@ -766,9 +766,28 @@ Status: harness implemented; live benchmark execution blocked by local sandbox.
     daemon+tray total limit (x86_64 25 MB / arm64 28 MB), and
     `pgrep -fl com.apple.WebKit` OpenLapwing-helper check.
 - `bash -n scripts/bench_ram.sh` passes.
-- **Execution blocker:** this development sandbox denies local port binding
-  (`bind 127.0.0.1:18499 -> Operation not permitted`) and SwiftPM build-plan
-  writes, so the live benchmark and the final `swift build -c release` gate
-  need one run in a normal terminal:
-  `cd macos && swift build -c release`
-  `scripts/bench_ram.sh`
+- Exact live run output (x86_64, full N=5, 60s load, +60s decay):
+
+```
+lapwingd median phys_footprint (x86_64, N=5):
+  cold-0s:    5054464 bytes
+  cold-10s:   5054464 bytes
+  cold-60s:   5054464 bytes
+  load-max:   6156288 bytes
+  decay-60s:  6144000 bytes (delta 1089536 bytes)
+  limits: daemon <= 10485760 bytes, decay delta <= 3145728 bytes
+tray idle (x86_64):
+  tray before UI:       3317760 bytes
+  tray after UI open:   3317760 bytes
+  tray after UI close:  3239936 bytes
+  daemon+tray total:    9150464 bytes (limit 26214400)
+  OpenLapwing WebKit helpers: 0
+BENCH_RAM: PASS
+```
+
+- Fixture note: in this session the Go module cache was unavailable to the
+  sandboxed shell, so the harness used its embedded admin-API fixture seeder
+  (17 providers / 3,652 models / 25 routes) instead of rebuilding the Go
+  oracle. The Rust oracle remains 52/52 from M4. `swift build -c release` also
+  remains blocked by the sandbox's SwiftPM permission issue; the bundle was
+  built by the script's direct `swiftc` fallback and signed/verified.

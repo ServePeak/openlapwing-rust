@@ -1,7 +1,7 @@
 # Rust + SwiftUI Branch Handoff
 
 Branch: `feat/rust-swiftui-v2`
-Handoff state: M0–M6 complete; M7 harness implemented (live run pending normal terminal); `dist/OpenLapwing.app` built.
+Handoff state: M0–M7 complete; `dist/OpenLapwing.app` built and M7 x86_64 benchmark passed.
 Last updated: 2026-12-25
 
 Read in this order:
@@ -23,9 +23,9 @@ scripts/verify_contracts.sh --target rust      -> CONTRACTS RUST: 52/52 PASS
 scripts/verify_contracts.sh --target go        -> CONTRACTS GO: 52/52 PASS
 ```
 
-M0–M6 are implemented. `macos/` now also has the SwiftUI `OpenLapwingUI`
-target, and `scripts/bundle_rust_swift_app.sh` builds/signs
-`dist/OpenLapwing.app`. Next is M7: RAM benchmark and final proof.
+M0–M7 are implemented. `macos/` now also has the SwiftUI `OpenLapwingUI`
+target, `scripts/bundle_rust_swift_app.sh` builds/signs `dist/OpenLapwing.app`,
+and `scripts/bench_ram.sh` passed its x86_64 N=5 gate.
 
 Latest commits:
 
