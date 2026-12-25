@@ -29,7 +29,8 @@ public struct HealthResponse: Codable, Equatable, Sendable {
     }
 }
 
-public struct ProviderRecord: Codable, Equatable, Sendable {
+public struct ProviderRecord: Codable, Equatable, Sendable, Identifiable {
+    public var id: String { name }
     public let name: String
     public let label: String?
     public let type: String?
@@ -101,7 +102,7 @@ public struct ConfigResponse: Codable, Equatable, Sendable {
     }
 }
 
-public struct ModelEntry: Codable, Equatable, Sendable {
+public struct ModelEntry: Codable, Equatable, Sendable, Identifiable {
     public let id: String
     public let object: String?
     public let type: String?
@@ -222,7 +223,7 @@ public struct RouteTargetStatus: Codable, Equatable, Sendable {
     }
 }
 
-public struct RouteStatus: Codable, Equatable, Sendable {
+public struct RouteStatus: Codable, Equatable, Sendable, Identifiable {
     public let id: String
     public let description: String?
     public let strategy: String?
@@ -332,7 +333,7 @@ public struct AttemptRecord: Codable, Equatable, Sendable {
     public let durationMS: Int?
 }
 
-public struct RequestMetric: Codable, Equatable, Sendable {
+public struct RequestMetric: Codable, Equatable, Sendable, Identifiable {
     public let id: Int
     public let timestamp: String?
     public let date: String?

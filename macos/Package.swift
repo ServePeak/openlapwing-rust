@@ -8,7 +8,8 @@ let package = Package(
     ],
     products: [
         .library(name: "LapwingClient", targets: ["LapwingClient"]),
-        .executable(name: "OpenLapwingTray", targets: ["OpenLapwingTray"])
+        .executable(name: "OpenLapwingTray", targets: ["OpenLapwingTray"]),
+        .executable(name: "OpenLapwingUI", targets: ["OpenLapwingUI"])
     ],
     targets: [
         .target(
@@ -19,6 +20,11 @@ let package = Package(
             name: "OpenLapwingTray",
             dependencies: ["LapwingClient"],
             path: "Sources/OpenLapwingTray"
+        ),
+        .executableTarget(
+            name: "OpenLapwingUI",
+            dependencies: ["LapwingClient"],
+            path: "Sources/OpenLapwingUI"
         )
     ]
 )
