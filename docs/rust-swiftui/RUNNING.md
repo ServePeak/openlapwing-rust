@@ -2,7 +2,8 @@
 
 Last updated: 2026-12-24
 Branch: `feat/rust-swiftui-v2`
-HEAD at update: `fb46eb92610240366b54ead6596743c19b4c0af2`
+Latest implementation commit: `fb46eb92610240366b54ead6596743c19b4c0af2`
+(this docs commit: `f6f363432c0a155941fb4c67437b553353345997`)
 
 This is the living operational log for the branch: what is done, what is being
 worked on next, recent decisions, and currently accepted deviations. Keep it
