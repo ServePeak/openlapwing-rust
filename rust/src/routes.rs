@@ -9,6 +9,8 @@ use crate::catalog::{RouteData, RouteTargetData};
 pub const STRATEGY_PRIORITY: &str = "priority";
 pub const STRATEGY_ROUND_ROBIN: &str = "round_robin";
 pub const STRATEGY_AUTO_POOL: &str = "auto_pool";
+pub const FREE_MODE_MODEL: &str = "model";
+pub const FREE_MODE_PROVIDER: &str = "provider";
 
 pub fn is_auto_id(id: &str) -> bool {
     id.trim().eq_ignore_ascii_case("auto")
@@ -67,9 +69,15 @@ pub fn normalize_route(rc: &RouteData) -> RouteData {
         if model.is_empty() && route.is_empty() {
             continue;
         }
+        let provider = t.provider.trim().to_string();
+        let mut free_mode = t.free_mode.trim().to_lowercase();
+        if !provider.is_empty() || !route.is_empty() {
+            free_mode.clear();
+        }
         targets.push(RouteTargetData {
-            provider: t.provider.trim().to_string(),
+            provider,
             model,
+            free_mode,
             route,
             enabled: t.enabled,
         });
@@ -126,6 +134,15 @@ pub fn validate_route(rc: &RouteData) -> Result<(), String> {
         }
     }
     for t in &norm.targets {
+        match t.free_mode.as_str() {
+            "" | FREE_MODE_MODEL | FREE_MODE_PROVIDER => {}
+            other => {
+                return Err(format!(
+                    "route {:?} target has invalid free_mode {:?} (allowed: model, provider)",
+                    norm.id, other
+                ))
+            }
+        }
         let route_ref = t.route.trim();
         let model = t.model.trim();
         if !route_ref.is_empty() && !model.is_empty() {
@@ -348,10 +365,10 @@ mod tests {
         }
     }
     fn tgt_model(m: &str) -> RouteTargetData {
-        RouteTargetData { provider: "p".into(), model: m.into(), route: String::new(), enabled: true }
+        RouteTargetData { provider: "p".into(), model: m.into(), free_mode: String::new(), route: String::new(), enabled: true }
     }
     fn tgt_route(r: &str) -> RouteTargetData {
-        RouteTargetData { provider: String::new(), model: String::new(), route: r.into(), enabled: true }
+        RouteTargetData { provider: String::new(), model: String::new(), free_mode: String::new(), route: r.into(), enabled: true }
     }
 
     #[test]
@@ -397,7 +414,7 @@ mod tests {
     #[test]
     fn normalize_and_effective_routes() {
         let routes = vec![
-            route("  MyRoute ", vec![tgt_model(" m1 "), RouteTargetData { provider: String::new(), model: String::new(), route: String::new(), enabled: true }]),
+            route("  MyRoute ", vec![tgt_model(" m1 "), RouteTargetData { provider: String::new(), model: String::new(), free_mode: String::new(), route: String::new(), enabled: true }]),
             route("auto", vec![]),
         ];
         let eff = effective_routes(&routes);

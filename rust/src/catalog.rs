@@ -25,19 +25,26 @@ use crate::storage::{StoragePool, StorageResult};
 // pricing.go, routes.go, store.go providerSettingsPayload).
 // ---------------------------------------------------------------------------
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ModelHealth {
     #[serde(default)]
     pub available: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub disabled: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub latency_ms: i64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub error: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub updated_at: i64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_vision: Option<bool>,
 }
 
@@ -50,11 +57,11 @@ impl ModelHealth {
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ModelPrice {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_per_1m: Option<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_per_1m: Option<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub currency: String,
 }
 
@@ -186,6 +193,8 @@ struct RouteTargetToml {
     #[serde(default)]
     model: String,
     #[serde(default)]
+    free_mode: String,
+    #[serde(default)]
     route: String,
     #[serde(default)]
     enabled: Option<bool>,
@@ -197,6 +206,7 @@ struct RouteTargetToml {
 pub struct RouteTargetData {
     pub provider: String,
     pub model: String,
+    pub free_mode: String,
     pub route: String,
     pub enabled: bool,
 }
@@ -237,6 +247,10 @@ pub struct ProviderEntry {
     pub model_range: Range<usize>,
     pub models_fetched_at: i64,
     pub quota_spec: Option<QuotaSpec>,
+    /// Per-model quota specs (`model_quotas`), interned model id -> spec.
+    /// Kept on the provider so quota snapshots and pool-key derivation see
+    /// entries for models that are not in the listed model set.
+    pub model_quotas: Vec<(StrRef, QuotaSpec)>,
     pub quota_mode: StrRef,
     pub custom_headers: Vec<(StrRef, StrRef)>,
     /// Raw JSON text per custom-body entry, interned (not parsed trees).
@@ -482,6 +496,13 @@ impl CatalogSnapshot {
                 model_range: start..models.len(),
                 models_fetched_at: s.models_fetched_at,
                 quota_spec: s.quota_spec.clone(),
+                model_quotas: {
+                    let mut mq: Vec<(&String, &QuotaSpec)> = s.model_quotas.iter().collect();
+                    mq.sort_by(|a, b| a.0.cmp(b.0));
+                    mq.iter()
+                        .map(|(k, v)| (arena.intern(k), (*v).clone()))
+                        .collect()
+                },
                 quota_mode,
                 custom_headers,
                 custom_body,
@@ -727,6 +748,7 @@ pub fn load_routes_from_config(data_dir: &Path) -> StorageResult<Vec<RouteData>>
                 .map(|t| RouteTargetData {
                     provider: t.provider.trim().to_string(),
                     model: t.model.trim().to_string(),
+                    free_mode: t.free_mode.trim().to_lowercase(),
                     route: t.route.trim().to_string(),
                     enabled: t.enabled.unwrap_or(true),
                 })

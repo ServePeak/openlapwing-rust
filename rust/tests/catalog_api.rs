@@ -51,11 +51,11 @@ fn golden_catalog_parity_openai_and_gemini() {
         assert!(body.contains("\"models\":3652"), "health counts: {body}");
         assert!(body.contains("\"app_mode\":\"cli\""), "health app_mode: {body}");
 
-        // /v1/models: OpenAI shape only, routes first, 3652 + 26 entries.
+        // /v1/models: Go dual shape (data + models), routes first, 3652 + 26 entries.
         let (status, v) = get_json("/v1/models");
         assert_eq!(status, 200);
         assert_eq!(v["object"], "list");
-        assert!(v.get("models").is_none(), "OpenAI-only: no gemini models key");
+        assert_eq!(v["models"].as_array().expect("models").len(), 3678, "matches Go dual /v1/models shape");
         let data = v["data"].as_array().expect("data");
         assert_eq!(data.len(), 3678, "3652 models + 26 route entries");
         assert_eq!(data[0]["id"], "auto", "routes merged at top, auto first");
@@ -88,10 +88,10 @@ fn golden_catalog_parity_openai_and_gemini() {
         assert_eq!(chat_route["context_length"], 128000);
         assert_eq!(chat_route["input_price_per_1m"], 1.5);
 
-        // /v1beta/models: Gemini shape only, same count.
+        // /v1beta/models: Go dual shape (data + models), same count.
         let (status, v) = get_json("/v1beta/models");
         assert_eq!(status, 200);
-        assert!(v.get("data").is_none(), "Gemini-only: no OpenAI data key");
+        assert_eq!(v["data"].as_array().expect("data").len(), 3678, "matches Go dual /v1beta/models shape");
         let models = v["models"].as_array().expect("models");
         assert_eq!(models.len(), 3678);
         let gflash = models
@@ -121,11 +121,13 @@ fn golden_catalog_parity_openai_and_gemini() {
         let (status, v) = get_json("/v1beta/models/gemini-oracle-flash");
         assert_eq!(status, 200);
         assert_eq!(v["name"], "models/gemini-oracle-flash");
-        assert_eq!(v["inputTokenLimit"], 1048576);
+        assert_eq!(v["context_length"], 1048576);
+        assert!(v.get("inputTokenLimit").is_none(), "Go single-model merged shape omits inputTokenLimit");
 
         let (status, v) = get_json("/v1beta/models/definitely-not-a-model");
-        assert_eq!(status, 404);
-        assert_eq!(v["error"]["status"], "NOT_FOUND");
+        assert_eq!(status, 200, "Go placeholder semantics for unknown single model");
+        assert_eq!(v["owned_by"], "unknown");
+        assert_eq!(v["providers"].as_array().unwrap().len(), 0);
 
         // Gemini inference action under the catalog wildcard now routes through
         // inference (M4). No upstream stub is running on port 18500 here, so the

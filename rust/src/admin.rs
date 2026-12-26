@@ -1,8 +1,8 @@
-//! Stage-D admin handlers: /api/stats, /api/chart, /api/logs(+analytics,
+//! Admin HTTP handlers: /api/stats, /api/chart, /api/logs(+analytics,
 //! clear), /api/backup/export|preview|import, /api/gateway/reload|toggle|
-//! stop, plus clearly-marked 501 stubs for the M3 surfaces (manual Test,
-//! Fetch Models, health check, unfreeze, protocol check). Mirrors
-//! internal/server/server.go + backup.go + internal/config/backup.go.
+//! stop|protocol-check, /api/providers/test|fetch-models|models/status|
+//! unfreeze, /api/models/test, /api/proxy/test, and /api/check-health.
+//! Mirrors internal/server/server.go + backup.go + internal/config/backup.go.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::Ordering;
@@ -73,7 +73,7 @@ struct StatsResponse {
     #[serde(flatten)]
     dashboard: metrics::DashboardData,
     paused: bool,
-    frozen_providers: Option<Vec<String>>,
+    frozen_providers: Option<Vec<Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     quota_usage: Option<serde_json::Value>,
     avg_duration_ms: i64,
@@ -90,8 +90,8 @@ pub async fn api_stats(State(state): State<ApiState>) -> Response {
     let dev = state.device();
     let dashboard = metrics::get_dashboard_data(&state.pool, &snap, dev.setup_completed);
     let (unique, pairs) = metrics::availability_counts(&snap);
-    let quota_usage = quota_usage_snapshot(&snap);
-    let frozen = state.router.frozen_providers();
+    let quota_usage = state.router.quota_usage_snapshot(&snap);
+    let frozen = state.router.frozen_provider_statuses(&snap);
     Json(StatsResponse {
         avg_duration_ms: dashboard.avg_latency_ms,
         avg_latency_ms: dashboard.avg_latency_ms,
@@ -100,81 +100,12 @@ pub async fn api_stats(State(state): State<ApiState>) -> Response {
         dashboard,
         paused: state.paused.load(Ordering::SeqCst),
         frozen_providers: if frozen.is_empty() { None } else { Some(frozen) },
-        quota_usage: Some(quota_usage),
+        quota_usage: Some(Value::Array(quota_usage)),
         available_models: unique,
         available_provider_model_pairs: pairs,
         unique_available_models: unique,
     })
     .into_response()
-}
-
-/// Best-effort Go-compatible quota usage snapshot: per-provider or per-model
-/// rows with configured limits and zero baseline counters until throttling
-/// counters are wired into the router.
-fn quota_usage_snapshot(snap: &crate::catalog::CatalogSnapshot) -> Value {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-    let rpm_reset = 60_000 - (now % 60_000);
-    let day_ms = 86_400_000;
-    let daily_reset = day_ms - (now % day_ms);
-    let providers = device_config::snapshot_to_full_providers(snap);
-    let mut out = Vec::new();
-    for p in providers {
-        let mode = if p.quota_mode.eq_ignore_ascii_case("model") { "model" } else { "provider" };
-        if mode == "model" {
-            let mut models = p.models.clone();
-            if models.is_empty() {
-                if let Some(q) = &p.model_quotas {
-                    models = q.keys().cloned().collect();
-                    models.sort();
-                }
-            }
-            for model in models {
-                let spec = p
-                    .model_quotas
-                    .as_ref()
-                    .and_then(|m| m.get(&model))
-                    .or(p.quota_spec.as_ref());
-                out.push(quota_row(&p.name, Some(&model), mode, spec, rpm_reset, daily_reset));
-            }
-        } else {
-            out.push(quota_row(&p.name, None, mode, p.quota_spec.as_ref(), rpm_reset, daily_reset));
-        }
-    }
-    Value::Array(out)
-}
-
-fn quota_row(
-    provider: &str,
-    model: Option<&str>,
-    mode: &str,
-    spec: Option<&crate::catalog::QuotaSpec>,
-    rpm_reset_ms: i64,
-    daily_reset_ms: i64,
-) -> Value {
-    let (rpm, rpd, tpm, tpd) = spec
-        .map(|q| (q.rpm, q.rpd, q.tpm, q.tpd))
-        .unwrap_or((0, 0, 0, 0));
-    let mut row = json!({
-        "provider": provider,
-        "mode": mode,
-        "rpm_used": 0,
-        "rpd_used": 0,
-        "tpm_used": 0,
-        "tpd_used": 0,
-        "rpm_reset_ms": rpm_reset_ms,
-        "daily_reset_ms": daily_reset_ms,
-    });
-    if let Some(m) = model {
-        row["model"] = Value::String(m.to_string());
-    }
-    if rpm > 0 { row["rpm_limit"] = json!(rpm); }
-    if rpd > 0 { row["rpd_limit"] = json!(rpd); }
-    if tpm > 0 { row["tpm_limit"] = json!(tpm); }
-    if tpd > 0 { row["tpd_limit"] = json!(tpd); }
-    row
 }
 
 // ---------------------------------------------------------------------------
@@ -388,17 +319,22 @@ pub async fn api_provider_unfreeze(
     if !all && provider.is_empty() {
         return json_error(400, "provider is required");
     }
+    let snap = state.snapshot();
     let (was_frozen, count) = if all {
-        (state.router.frozen_providers().len() > 0, state.router.unfreeze_all())
+        (
+            !state.router.frozen_provider_statuses(&snap).is_empty(),
+            state.router.unfreeze_all(),
+        )
     } else {
         let was = state.router.unfreeze_provider(&provider);
         (was, if was { 1 } else { 0 })
     };
+    let remaining = state.router.frozen_provider_statuses(&snap);
     Json(json!({
         "status": "ok",
         "was_frozen": was_frozen,
         "unfrozen_count": count,
-        "frozen_providers": state.router.frozen_providers(),
+        "frozen_providers": if remaining.is_empty() { Value::Null } else { Value::Array(remaining) },
     }))
     .into_response()
 }
@@ -443,9 +379,13 @@ pub async fn api_proxy_test(
             tokio::net::TcpStream::connect(&dial_host),
         ).await {
             Ok(Ok(_)) => {}
-            _ => {
+            Ok(Err(e)) => {
                 return Json(json!({"success": false, "mode": mode,
-                    "message": format!("Local proxy port unreachable ({dial_host})")})).into_response();
+                    "message": format!("Local proxy port unreachable ({dial_host}): {e}")})).into_response();
+            }
+            Err(_) => {
+                return Json(json!({"success": false, "mode": mode,
+                    "message": format!("Local proxy port unreachable ({dial_host}): timed out")})).into_response();
             }
         }
     }
@@ -471,47 +411,215 @@ pub async fn api_proxy_test(
     for target in targets {
         let start = std::time::Instant::now();
         match client.head(target).send().await {
-            Ok(resp) => {
+            Ok(_resp) => {
                 let ms = start.elapsed().as_millis();
                 return Json(json!({
                     "success": true,
                     "mode": mode,
                     "message": format!("{} outbound connection OK ({}ms)", if proxy.is_empty() { "Direct" } else { "Proxy" }, ms),
                     "latency_ms": ms,
-                    "status_code": resp.status().as_u16(),
                 })).into_response();
             }
             Err(e) => last = e.to_string(),
         }
     }
-    Json(json!({"success": false, "mode": mode, "message": format!("{} probe failed: {last}",
-        if proxy.is_empty() { "Direct" } else { "Proxy" })})).into_response()
+    Json(json!({"success": false, "mode": mode,
+        "message": format!("Outbound network connection failed: {last}")})).into_response()
 }
 
+/// Go `handleAPICheckHealth` / `metrics.TriggerHealthCheck`: probe one enabled
+/// chat model per active provider and return a descriptive status string per
+/// provider (`HEALTHY (12ms, cached=0)`, `FAILED: ...`, `SKIPPED (...)`).
+/// Probes are bounded to 8s and run concurrently; health probes are not
+/// written to the request log.
 pub async fn api_check_health(State(state): State<ApiState>, _method: Method) -> Response {
     let snap = state.snapshot();
     let mut out = serde_json::Map::new();
+    let mut jobs: Vec<(String, String, ProviderFull)> = Vec::new();
     for p in snap.providers() {
         let name = snap.provider_name(p).to_string();
-        let status = if state.router.is_frozen(&name) { "frozen" } else { "ok" };
-        out.insert(name, Value::String(status.to_string()));
+        let active = snap.is_provider_active(&name);
+        let models = snap.models_for_provider(&name);
+        if !active || models.is_empty() {
+            out.insert(
+                name,
+                Value::String("SKIPPED (inactive or no available models)".to_string()),
+            );
+            continue;
+        }
+        if crate::modality::is_media_only_provider_type(snap.arena_str(p.provider_type)) {
+            out.insert(
+                name,
+                Value::String("SKIPPED (multimodal-only provider)".to_string()),
+            );
+            continue;
+        }
+        let mut chosen: Option<String> = None;
+        for m in models {
+            let id = snap.model_id(m);
+            if !crate::modality::is_chat_capable_model_name(id) {
+                continue;
+            }
+            if m.has_health && m.is_serving_disabled() {
+                continue;
+            }
+            chosen = Some(id.to_string());
+            break;
+        }
+        let Some(model) = chosen else {
+            out.insert(
+                name,
+                Value::String("SKIPPED (no enabled chat models)".to_string()),
+            );
+            continue;
+        };
+        if let Some(full) = provider_by_name(&state, &name) {
+            jobs.push((name, model, full));
+        }
+    }
+    let mut handles = Vec::new();
+    for (name, model, p) in jobs {
+        let client = state.upstream_client.clone();
+        handles.push(tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let kind = crate::adapter::upstream_kind(&p.provider_type);
+            let payload = match kind {
+                crate::adapter::UpstreamKind::OpenAiResponses => {
+                    json!({"model": model, "input": "hi", "max_output_tokens": 4})
+                }
+                crate::adapter::UpstreamKind::Anthropic => {
+                    json!({"model": model, "max_tokens": 4, "messages": [{"role": "user", "content": "hi"}]})
+                }
+                crate::adapter::UpstreamKind::GeminiStudio
+                | crate::adapter::UpstreamKind::GeminiVertex => {
+                    json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}], "generationConfig": {"maxOutputTokens": 4}})
+                }
+                _ => json!({"model": model, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 4}),
+            };
+            let url = match kind {
+                crate::adapter::UpstreamKind::OpenAiResponses => {
+                    crate::adapter::resolve_responses_url(&p.base_url)
+                }
+                crate::adapter::UpstreamKind::Anthropic => {
+                    crate::adapter::resolve_messages_url(&p.base_url)
+                }
+                crate::adapter::UpstreamKind::GeminiStudio => crate::adapter::resolve_gemini_studio_url(
+                    &p.base_url,
+                    &model,
+                    false,
+                    &p.api_key,
+                ),
+                crate::adapter::UpstreamKind::GeminiVertex => crate::adapter::resolve_gemini_vertex_url(
+                    &p.base_url,
+                    &p.project_id,
+                    &p.location,
+                    &model,
+                    false,
+                    &p.api_key,
+                ),
+                _ => crate::adapter::resolve_chat_url(&p.base_url),
+            };
+            let mut rb = client
+                .post(&url)
+                .timeout(std::time::Duration::from_secs(8))
+                .json(&payload);
+            if kind == crate::adapter::UpstreamKind::Anthropic {
+                rb = rb
+                    .header("x-api-key", &p.api_key)
+                    .header("anthropic-version", "2023-06-01");
+            } else if !kind.is_gemini() && !p.api_key.is_empty() {
+                rb = rb.header("Authorization", format!("Bearer {}", p.api_key));
+            }
+            let status = match rb.send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    let body: Value = resp.json().await.unwrap_or(Value::Null);
+                    let cached = crate::adapter::extract_usage(kind, &body).cached_tokens;
+                    format!(
+                        "HEALTHY ({}ms, cached={})",
+                        started.elapsed().as_millis(),
+                        cached
+                    )
+                }
+                Ok(resp) => {
+                    let code = resp.status().as_u16();
+                    let body_txt = resp.text().await.unwrap_or_default();
+                    let body_txt = crate::adapter::redact_query_secret(&body_txt, &p.api_key);
+                    let snippet: String = body_txt.trim().chars().take(200).collect();
+                    if snippet.is_empty() {
+                        format!("FAILED: [{name}] returned HTTP {code}")
+                    } else {
+                        format!("FAILED: [{name}] returned HTTP {code}: {snippet}")
+                    }
+                }
+                Err(e) => format!(
+                    "FAILED: {}",
+                    crate::adapter::redact_query_secret(&e.to_string(), &p.api_key)
+                ),
+            };
+            (name, status)
+        }));
+    }
+    for h in handles {
+        if let Ok((name, status)) = h.await {
+            out.insert(name, Value::String(status));
+        }
     }
     Json(Value::Object(out)).into_response()
 }
 
+/// Go `handleAPIModelScores`: resolves the embedded baseline catalog for the
+/// `models` query param (comma-separated, capped) or, when absent, for every
+/// model configured on a provider, in model_status, or in a route target.
 pub async fn api_model_scores(
-    State(_state): State<ApiState>,
+    State(state): State<ApiState>,
     method: Method,
-    Query(_q): Query<HashMap<String, String>>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     if method != Method::GET {
         return json_error(405, "method not allowed");
     }
+    const MAX_SCORE_QUERY_MODELS: usize = 500;
+    let mut requested: Vec<String> = Vec::new();
+    if let Some(raw) = q.get("models") {
+        for part in raw.split(',') {
+            let id = part.trim();
+            if !id.is_empty() {
+                requested.push(id.to_string());
+                if requested.len() >= MAX_SCORE_QUERY_MODELS {
+                    break;
+                }
+            }
+        }
+    } else {
+        let snap = state.snapshot();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut add = |id: &str| {
+            let id = id.trim();
+            if !id.is_empty() && seen.insert(id.to_string()) {
+                requested.push(id.to_string());
+            }
+        };
+        for p in snap.providers() {
+            for m in snap.models_for_provider(snap.provider_name(p)) {
+                add(snap.model_id(m));
+            }
+            for (k, _) in &p.model_quotas {
+                add(snap.arena_str(*k));
+            }
+        }
+        for rt in snap.routes() {
+            for t in &rt.targets {
+                add(&t.model);
+            }
+        }
+    }
+    let meta = crate::scores::meta();
+    let scores = crate::scores::resolve_map(&requested);
     Json(json!({
-        "version": "offline",
-        "source": "offline",
-        "model_count": 0,
-        "scores": {},
+        "version": meta.version,
+        "source": meta.source,
+        "model_count": meta.model_count,
+        "scores": scores,
     }))
     .into_response()
 }
@@ -589,7 +697,12 @@ pub async fn api_fetch_models(
                 }
             }
             models.sort(); models.dedup();
-            Json(json!({"success": true, "models": models, "fetched_at": now_unix_secs_i64()})).into_response()
+            Json(json!({
+                "models": models,
+                "count": models.len(),
+                "fetched_at": now_unix_secs_i64(),
+            }))
+            .into_response()
         }
         Ok(resp) => {
             let status = resp.status().as_u16();
@@ -601,16 +714,45 @@ pub async fn api_fetch_models(
     }
 }
 
+/// Go `handleAPIProviderTest` response shape: `provider`, `model`, `status`
+/// (`healthy` | `error` | `skipped`), `latency_ms`, `error`, `updated_at`,
+/// `provider_disabled`. The web UI reads `status`, so the older
+/// `success`/`ok`/`message` shape was wrong.
 pub async fn api_provider_test(
     State(state): State<ApiState>,
     method: Method,
     body: Bytes,
 ) -> Response {
-    if method != Method::POST { return json_error(405, "method not allowed"); }
+    if method != Method::POST { return json_error(405, "Method Not Allowed"); }
     let req: Value = match serde_json::from_slice(&body) { Ok(v) => v, Err(e) => return json_error(400, &format!("Invalid JSON: {e}")) };
     let name = req.get("provider").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-    if name.is_empty() { return json_error(400, "provider is required"); }
     let Some(p) = provider_by_name(&state, &name) else { return json_error(404, "Provider not found"); };
+    let now = now_unix_secs_i64();
+    // Media-only providers cannot be verified with a chat ping: Go returns a
+    // non-error skipped status instead of marking them degraded.
+    if crate::modality::is_media_only_provider_type(&p.provider_type) {
+        return Json(json!({
+            "provider": p.name,
+            "model": "",
+            "status": "skipped",
+            "latency_ms": 0,
+            "error": "",
+            "updated_at": now,
+            "provider_disabled": false,
+            "supported_multimodal": true,
+        })).into_response();
+    }
+    if !p.has_required_credentials() {
+        return Json(json!({
+            "provider": p.name,
+            "model": "",
+            "status": "error",
+            "latency_ms": 0,
+            "error": "Missing required API key or credentials",
+            "updated_at": now,
+            "provider_disabled": false,
+        })).into_response();
+    }
     let started = std::time::Instant::now();
     let url = provider_fetch_url(&p.provider_type, &p.base_url, &p.api_key);
     let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).build();
@@ -621,13 +763,37 @@ pub async fn api_provider_test(
     }
     match rb.send().await {
         Ok(resp) if resp.status().is_success() => {
-            Json(json!({"success": true, "provider": p.name, "ok": true, "latency_ms": started.elapsed().as_millis(),
-                "message": format!("Provider {} test passed", p.name)})).into_response()
+            // A successful probe clears the provider's freeze ladder (Go
+            // `UnfreezeProvider`).
+            state.router.unfreeze_provider(&p.name);
+            Json(json!({
+                "provider": p.name,
+                "model": "",
+                "status": "healthy",
+                "latency_ms": started.elapsed().as_millis(),
+                "error": "",
+                "updated_at": now,
+                "provider_disabled": false,
+            })).into_response()
         }
-        Ok(resp) => Json(json!({"success": false, "provider": p.name, "ok": false, "latency_ms": started.elapsed().as_millis(),
-            "message": format!("Provider {} test failed: HTTP {}", p.name, resp.status().as_u16())})).into_response(),
-        Err(e) => Json(json!({"success": false, "provider": p.name, "ok": false, "latency_ms": started.elapsed().as_millis(),
-            "message": format!("Provider {} test failed: {e}", p.name)})).into_response(),
+        Ok(resp) => Json(json!({
+            "provider": p.name,
+            "model": "",
+            "status": "error",
+            "latency_ms": started.elapsed().as_millis(),
+            "error": format!("HTTP {}", resp.status().as_u16()),
+            "updated_at": now,
+            "provider_disabled": false,
+        })).into_response(),
+        Err(e) => Json(json!({
+            "provider": p.name,
+            "model": "",
+            "status": "error",
+            "latency_ms": started.elapsed().as_millis(),
+            "error": crate::adapter::redact_query_secret(&e.to_string(), &p.api_key),
+            "updated_at": now,
+            "provider_disabled": false,
+        })).into_response(),
     }
 }
 
@@ -649,29 +815,93 @@ pub async fn api_model_test(
     };
     let Some(p) = target else { return json_error(404, "Provider not found"); };
     let started = std::time::Instant::now();
-    let path = if p.provider_type.eq_ignore_ascii_case("openai_responses") { "/responses" } else { "/chat/completions" };
-    let base = p.base_url.trim().trim_end_matches('/');
-    let base = if base.is_empty() { "https://api.openai.com/v1" } else { base };
-    let root = if base.ends_with("/v1") { base.to_string() } else { format!("{base}/v1") };
+    let kind = crate::adapter::upstream_kind(&p.provider_type);
     let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)).build();
     let Ok(client) = client else { return json_error(500, "client error"); };
-    let payload = if path == "/responses" {
-        json!({"model": model, "input": "ping", "max_output_tokens": 8})
-    } else {
-        json!({"model": model, "messages": [{"role": "user", "content": "ping"}], "max_tokens": 8})
+    let payload = match kind {
+        crate::adapter::UpstreamKind::OpenAiResponses => {
+            json!({"model": model, "input": "ping", "max_output_tokens": 8})
+        }
+        crate::adapter::UpstreamKind::Anthropic => {
+            json!({"model": model, "max_tokens": 8, "messages": [{"role": "user", "content": "ping"}]})
+        }
+        crate::adapter::UpstreamKind::GeminiStudio
+        | crate::adapter::UpstreamKind::GeminiVertex => {
+            json!({"contents": [{"role": "user", "parts": [{"text": "ping"}]}], "generationConfig": {"maxOutputTokens": 8}})
+        }
+        _ => json!({"model": model, "messages": [{"role": "user", "content": "ping"}], "max_tokens": 8}),
     };
-    match client.post(format!("{root}{path}"))
-        .header("Authorization", format!("Bearer {}", p.api_key))
-        .json(&payload).send().await {
-        Ok(resp) if resp.status().is_success() => Json(json!({"success": true, "provider": p.name, "model": model,
-            "ok": true, "latency_ms": started.elapsed().as_millis(), "message": "Model test passed"})).into_response(),
-        Ok(resp) => Json(json!({"success": false, "provider": p.name, "model": model, "ok": false,
-            "latency_ms": started.elapsed().as_millis(), "message": format!("HTTP {}", resp.status().as_u16())})).into_response(),
-        Err(e) => Json(json!({"success": false, "provider": p.name, "model": model, "ok": false,
-            "latency_ms": started.elapsed().as_millis(), "message": e.to_string()})).into_response(),
+    let url = match kind {
+        crate::adapter::UpstreamKind::OpenAiResponses => {
+            crate::adapter::resolve_responses_url(&p.base_url)
+        }
+        crate::adapter::UpstreamKind::Anthropic => {
+            crate::adapter::resolve_messages_url(&p.base_url)
+        }
+        crate::adapter::UpstreamKind::GeminiStudio => crate::adapter::resolve_gemini_studio_url(
+            &p.base_url,
+            &model,
+            false,
+            &p.api_key,
+        ),
+        crate::adapter::UpstreamKind::GeminiVertex => crate::adapter::resolve_gemini_vertex_url(
+            &p.base_url,
+            &p.project_id,
+            &p.location,
+            &model,
+            false,
+            &p.api_key,
+        ),
+        _ => crate::adapter::resolve_chat_url(&p.base_url),
+    };
+    let mut rb = client.post(&url).json(&payload);
+    if kind == crate::adapter::UpstreamKind::Anthropic {
+        rb = rb
+            .header("x-api-key", &p.api_key)
+            .header("anthropic-version", "2023-06-01");
+    } else if !kind.is_gemini() && !p.api_key.is_empty() {
+        rb = rb.header("Authorization", format!("Bearer {}", p.api_key));
+    }
+    let now = now_unix_secs_i64();
+    match rb.send().await {
+        Ok(resp) if resp.status().is_success() => {
+            // Go `handleAPIModelTest`: a healthy probe unfreezes the provider.
+            state.router.unfreeze_provider(&p.name);
+            Json(json!({
+                "model": model,
+                "status": "healthy",
+                "latency_ms": started.elapsed().as_millis(),
+                "error": "",
+                "retry_after_ms": 0,
+                "updated_at": now,
+                "provider_disabled": false,
+            })).into_response()
+        }
+        Ok(resp) => Json(json!({
+            "model": model,
+            "status": "error",
+            "latency_ms": started.elapsed().as_millis(),
+            "error": format!("HTTP {}", resp.status().as_u16()),
+            "retry_after_ms": 0,
+            "updated_at": now,
+            "provider_disabled": false,
+        })).into_response(),
+        Err(e) => Json(json!({
+            "model": model,
+            "status": "error",
+            "latency_ms": started.elapsed().as_millis(),
+            "error": crate::adapter::redact_query_secret(&e.to_string(), &p.api_key),
+            "retry_after_ms": 0,
+            "updated_at": now,
+            "provider_disabled": false,
+        })).into_response(),
     }
 }
 
+/// Go `handleAPIGatewayProtocolCheck` (protocol_check.go): probe the gateway's
+/// own four inference endpoints and return a per-protocol result list.
+/// `{ok, passed, total, model, paused, auth_enabled, total_tokens,
+/// duration_ms, results[]}` — the shape `web/src/api/index.ts` reads.
 pub async fn api_protocol_check(
     State(state): State<ApiState>,
     method: Method,
@@ -679,15 +909,298 @@ pub async fn api_protocol_check(
 ) -> Response {
     if method != Method::POST { return json_error(405, "Method Not Allowed"); }
     let req: Value = match serde_json::from_slice(&body) { Ok(v) => v, Err(e) => return json_error(400, &format!("Invalid JSON: {e}")) };
-    let model = req.get("model").and_then(|v| v.as_str()).unwrap_or("auto").trim().to_string();
-    let protocol = req.get("protocol").and_then(|v| v.as_str()).unwrap_or("openai_chat").trim().to_string();
+    let mut model = req.get("model").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    if model.is_empty() { model = "auto".to_string(); }
     if model.contains(['\r', '\n', '?', '#']) { return json_error(400, "Invalid model name"); }
-    let url = format!("http://127.0.0.1:{}/api/health", state.port);
-    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).build();
+    let requested = req.get("protocol").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let api_key = state.master_key();
+    let auth_enabled = !api_key.is_empty();
+    let base = format!("http://127.0.0.1:{}", state.port);
+    let started = std::time::Instant::now();
+    let paused = state.paused.load(Ordering::SeqCst);
+
+    // (protocol, label, endpoint)
+    let all: [(&str, &str, String); 4] = [
+        ("openai_chat", "OpenAI Chat", "/v1/chat/completions".to_string()),
+        ("openai_responses", "OpenAI Responses", "/v1/responses".to_string()),
+        ("anthropic_messages", "Anthropic Messages", "/v1/messages".to_string()),
+        (
+            "gemini_native",
+            "Gemini Native",
+            format!("/v1beta/models/{model}:generateContent"),
+        ),
+    ];
+    let specs: Vec<(&str, &str, String)> = if requested.is_empty() {
+        all.to_vec()
+    } else {
+        let picked: Vec<_> = all.iter().filter(|s| s.0 == requested).cloned().collect();
+        if picked.is_empty() {
+            return json_error(400, &format!("Unsupported protocol: {requested}"));
+        }
+        picked
+    };
+
+    if paused {
+        let results: Vec<Value> = specs
+            .iter()
+            .map(|(p, label, endpoint)| {
+                json!({
+                    "protocol": p,
+                    "label": label,
+                    "endpoint": endpoint,
+                    "ok": false,
+                    "status_code": 503,
+                    "latency_ms": 0,
+                    "error": "Gateway is currently paused",
+                })
+            })
+            .collect();
+        return Json(json!({
+            "ok": false,
+            "passed": 0,
+            "total": specs.len(),
+            "model": model,
+            "paused": true,
+            "auth_enabled": auth_enabled,
+            "total_tokens": 0,
+            "duration_ms": started.elapsed().as_millis() as i64,
+            "results": results,
+        }))
+        .into_response();
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(25))
+        .build();
     let Ok(client) = client else { return json_error(500, "client error"); };
-    let ok = matches!(client.get(&url).send().await, Ok(r) if r.status().is_success());
-    Json(json!({"success": ok, "model": model, "protocol": protocol,
-        "message": if ok { "Gateway protocol check passed" } else { "Gateway health check failed" }})).into_response()
+
+    let mut handles = Vec::new();
+    for (proto, label, endpoint) in specs.clone() {
+        let client = client.clone();
+        let base = base.clone();
+        let model = model.clone();
+        let api_key = api_key.clone();
+        handles.push(tokio::spawn(async move {
+            let t0 = std::time::Instant::now();
+            let (path, payload) = match proto {
+                "openai_chat" => (
+                    "/v1/chat/completions".to_string(),
+                    json!({"model": model, "messages": [{"role": "user", "content": "Reply ok"}], "max_tokens": 64, "stream": false}),
+                ),
+                "openai_responses" => (
+                    "/v1/responses".to_string(),
+                    json!({"model": model, "input": "Reply ok", "max_output_tokens": 64, "stream": false}),
+                ),
+                "anthropic_messages" => (
+                    "/v1/messages".to_string(),
+                    json!({"model": model, "max_tokens": 64, "messages": [{"role": "user", "content": "Reply ok"}], "stream": false}),
+                ),
+                _ => (
+                    format!("/v1beta/models/{model}:generateContent"),
+                    json!({"contents": [{"role": "user", "parts": [{"text": "Reply ok"}]}], "generationConfig": {"maxOutputTokens": 64}}),
+                ),
+            };
+            let mut rb = client
+                .post(format!("{base}{path}"))
+                .header("content-type", "application/json")
+                .header("user-agent", "Lapwing-Check/1.0")
+                .json(&payload);
+            if !api_key.is_empty() {
+                rb = match proto {
+                    "anthropic_messages" => rb.header("x-api-key", &api_key),
+                    "gemini_native" => rb.header("x-goog-api-key", &api_key),
+                    _ => rb.header("Authorization", format!("Bearer {api_key}")),
+                };
+            }
+            if proto == "anthropic_messages" {
+                rb = rb.header("anthropic-version", "2023-06-01");
+            }
+            let mut res = json!({
+                "protocol": proto,
+                "label": label,
+                "endpoint": endpoint,
+                "ok": false,
+                "status_code": 0,
+                "latency_ms": 0,
+            });
+            match rb.send().await {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    let provider = resp
+                        .headers()
+                        .get("x-provider")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let gateway_model = resp
+                        .headers()
+                        .get("x-gateway-model")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let text = resp.text().await.unwrap_or_default();
+                    let elapsed = t0.elapsed().as_millis() as i64;
+                    res["status_code"] = json!(status);
+                    res["latency_ms"] = json!(elapsed);
+                    if !provider.is_empty() {
+                        res["provider"] = json!(provider);
+                    }
+                    if status != 200 {
+                        res["error"] = json!(protocol_error_message(&text, status, &api_key));
+                        return res;
+                    }
+                    let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                    let (resolved, in_tok, out_tok, err_msg) = validate_protocol_body(proto, &body);
+                    let resolved = if gateway_model.is_empty() { resolved } else { gateway_model };
+                    if !resolved.is_empty() {
+                        res["resolved_model"] = json!(resolved);
+                    }
+                    if in_tok > 0 {
+                        res["input_tokens"] = json!(in_tok);
+                    }
+                    if out_tok > 0 {
+                        res["output_tokens"] = json!(out_tok);
+                    }
+                    if err_msg.is_empty() {
+                        res["ok"] = json!(true);
+                    } else {
+                        res["error"] = json!(err_msg);
+                    }
+                    res
+                }
+                Err(e) => {
+                    res["latency_ms"] = json!(t0.elapsed().as_millis() as i64);
+                    res["error"] = json!(crate::adapter::redact_query_secret(&e.to_string(), &api_key));
+                    res
+                }
+            }
+        }));
+    }
+    let mut results = Vec::new();
+    for h in handles {
+        if let Ok(v) = h.await {
+            results.push(v);
+        }
+    }
+    let passed = results.iter().filter(|r| r["ok"] == json!(true)).count();
+    let total_tokens: i64 = results
+        .iter()
+        .map(|r| {
+            r["input_tokens"].as_i64().unwrap_or(0) + r["output_tokens"].as_i64().unwrap_or(0)
+        })
+        .sum();
+    Json(json!({
+        "ok": passed == results.len() && !results.is_empty(),
+        "passed": passed,
+        "total": results.len(),
+        "model": model,
+        "paused": false,
+        "auth_enabled": auth_enabled,
+        "total_tokens": total_tokens,
+        "duration_ms": started.elapsed().as_millis() as i64,
+        "results": results,
+    }))
+    .into_response()
+}
+
+/// Go `extractProtocolErrorMessage`: pull a message out of an error envelope,
+/// redact the master key, truncate to 220 chars.
+fn protocol_error_message(body: &str, status: u16, secret: &str) -> String {
+    let mut msg = String::new();
+    if let Ok(v) = serde_json::from_str::<Value>(body) {
+        if let Some(e) = v.get("error") {
+            if let Some(m) = e.get("message").and_then(|x| x.as_str()) {
+                msg = m.trim().to_string();
+            } else if let Some(m) = e.as_str() {
+                msg = m.trim().to_string();
+            }
+        }
+        if msg.is_empty() {
+            if let Some(m) = v.get("message").and_then(|x| x.as_str()) {
+                msg = m.trim().to_string();
+            }
+        }
+    }
+    if msg.is_empty() {
+        let raw = body.trim();
+        msg = if raw.is_empty() { format!("HTTP {status}") } else { raw.to_string() };
+    }
+    if !secret.is_empty() {
+        msg = msg.replace(secret, "[REDACTED]");
+    }
+    if msg.chars().count() > 220 {
+        msg = format!("{}...", msg.chars().take(220).collect::<String>());
+    }
+    msg
+}
+
+/// Go protocol-check body validators: (resolved_model, input_tokens,
+/// output_tokens, error_message).
+fn validate_protocol_body(proto: &str, body: &Value) -> (String, i64, i64, String) {
+    match proto {
+        "openai_chat" => {
+            if body.is_null() {
+                return (String::new(), 0, 0, "Invalid OpenAI Chat JSON response".into());
+            }
+            let model = body.get("model").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let in_tok = body.pointer("/usage/prompt_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
+            let out_tok = body.pointer("/usage/completion_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
+            let choices = body.get("choices").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+            if choices == 0 {
+                return (model, in_tok, out_tok, "Empty choices in OpenAI Chat response".into());
+            }
+            (model, in_tok, out_tok, String::new())
+        }
+        "openai_responses" => {
+            if body.is_null() {
+                return (String::new(), 0, 0, "Invalid OpenAI Responses JSON response".into());
+            }
+            let model = body.get("model").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let in_tok = body.pointer("/usage/input_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
+            let out_tok = body.pointer("/usage/output_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
+            let object = body.get("object").and_then(|v| v.as_str()).unwrap_or("");
+            let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            if object != "response" && id.is_empty() {
+                return (model, in_tok, out_tok, "Missing response envelope in OpenAI Responses output".into());
+            }
+            (model, in_tok, out_tok, String::new())
+        }
+        "anthropic_messages" => {
+            if body.is_null() {
+                return (String::new(), 0, 0, "Invalid Anthropic Messages JSON response".into());
+            }
+            let model = body.get("model").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let in_tok = body.pointer("/usage/input_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
+            let out_tok = body.pointer("/usage/output_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
+            let typ = body.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let content = body.get("content").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+            if typ != "message" && content == 0 {
+                return (model, in_tok, out_tok, "Missing message payload in Anthropic response".into());
+            }
+            (model, in_tok, out_tok, String::new())
+        }
+        _ => {
+            if body.is_null() {
+                return (String::new(), 0, 0, "Invalid Gemini Native JSON response".into());
+            }
+            let model = body.get("modelVersion").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let in_tok = body.pointer("/usageMetadata/promptTokenCount").and_then(|v| v.as_i64()).unwrap_or(0);
+            let cand = body.pointer("/usageMetadata/candidatesTokenCount").and_then(|v| v.as_i64()).unwrap_or(0);
+            let thoughts = body.pointer("/usageMetadata/thoughtsTokenCount").and_then(|v| v.as_i64()).unwrap_or(0);
+            let total = body.pointer("/usageMetadata/totalTokenCount").and_then(|v| v.as_i64()).unwrap_or(0);
+            let mut out_tok = cand + thoughts;
+            if total > in_tok + out_tok {
+                out_tok = total - in_tok;
+            }
+            let cands = body.get("candidates").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+            if cands == 0 {
+                return (model, in_tok, out_tok, "Empty candidates in Gemini response".into());
+            }
+            (model, in_tok, out_tok, String::new())
+        }
+    }
 }
 
 pub async fn api_provider_models_status(
@@ -888,6 +1401,7 @@ fn routes_to_backup(routes: &[RouteData]) -> Vec<BackupRoute> {
                 .map(|t| BackupRouteTarget {
                     provider: t.provider.clone(),
                     model: t.model.clone(),
+                    free_mode: t.free_mode.clone(),
                     route: t.route.clone(),
                     enabled: Some(t.enabled),
                 })
@@ -910,6 +1424,7 @@ fn backup_routes_to_data(routes: &[BackupRoute], normalize: bool) -> Vec<RouteDa
                 .map(|t| crate::catalog::RouteTargetData {
                     provider: t.provider.clone(),
                     model: t.model.clone(),
+                    free_mode: t.free_mode.clone(),
                     route: t.route.clone(),
                     enabled: t.enabled.unwrap_or(true),
                 })

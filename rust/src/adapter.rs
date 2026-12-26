@@ -1397,12 +1397,17 @@ pub fn extract_usage(kind: UpstreamKind, json: &Value) -> Usage {
                 &["usage", "output_tokens_details", "reasoning_tokens"],
             ),
         },
-        UpstreamKind::Anthropic => Usage {
-            prompt_tokens: i64_field(json, &["usage", "input_tokens"]),
-            completion_tokens: i64_field(json, &["usage", "output_tokens"]),
-            cached_tokens: i64_field(json, &["usage", "cache_read_input_tokens"]),
-            reasoning_tokens: 0,
-        },
+        UpstreamKind::Anthropic => {
+            let raw_in = i64_field(json, &["usage", "input_tokens"]);
+            let cached = i64_field(json, &["usage", "cache_read_input_tokens"]);
+            let cache_create = i64_field(json, &["usage", "cache_creation_input_tokens"]);
+            Usage {
+                prompt_tokens: raw_in + cached + cache_create,
+                completion_tokens: i64_field(json, &["usage", "output_tokens"]),
+                cached_tokens: cached,
+                reasoning_tokens: 0,
+            }
+        }
         UpstreamKind::GeminiStudio | UpstreamKind::GeminiVertex => {
             let prompt = i64_field(json, &["usageMetadata", "promptTokenCount"]);
             let candidates = i64_field(json, &["usageMetadata", "candidatesTokenCount"]);
@@ -1638,25 +1643,125 @@ fn gemini_converted_response(text: &str, usage: Usage, model: &str) -> Value {
         .completion_tokens
         .saturating_sub(usage.reasoning_tokens)
         .max(0);
+    let mut um = serde_json::Map::new();
+    um.insert("promptTokenCount".into(), json!(usage.prompt_tokens));
+    um.insert("candidatesTokenCount".into(), json!(candidates));
+    um.insert("totalTokenCount".into(), json!(usage.prompt_tokens + usage.completion_tokens));
+    if usage.cached_tokens > 0 {
+        um.insert("cachedContentTokenCount".into(), json!(usage.cached_tokens));
+    }
+    if usage.reasoning_tokens > 0 {
+        um.insert("thoughtsTokenCount".into(), json!(usage.reasoning_tokens));
+    }
     json!({
         "candidates": [{
             "content": {"role": "model", "parts": [{"text": text}]},
             "finishReason": "STOP",
             "index": 0
         }],
-        "usageMetadata": {
-            "promptTokenCount": usage.prompt_tokens,
-            "candidatesTokenCount": candidates,
-            "totalTokenCount": usage.prompt_tokens + usage.completion_tokens,
-            "cachedContentTokenCount": usage.cached_tokens,
-            "thoughtsTokenCount": usage.reasoning_tokens
-        },
+        "usageMetadata": Value::Object(um),
         "modelVersion": model
     })
 }
 
+static RESP_ITEM_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn unix_now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn next_response_item_id(prefix: &str) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = RESP_ITEM_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{prefix}_{nanos}_{seq}")
+}
+
+fn build_chat_response(
+    id: Value,
+    created: i64,
+    model: &str,
+    provider: &str,
+    message: Value,
+    finish_reason: &str,
+    usage: Usage,
+) -> Value {
+    json!({
+        "id": id,
+        "object": "chat.completion",
+        "created": created,
+        "model": model,
+        "provider": provider,
+        "choices": [{
+            "index": 0,
+            "message": message,
+            "finish_reason": finish_reason
+        }],
+        "usage": {
+            "prompt_tokens": usage.prompt_tokens,
+            "completion_tokens": usage.completion_tokens,
+            "total_tokens": usage.prompt_tokens + usage.completion_tokens,
+            "prompt_tokens_details": {"cached_tokens": usage.cached_tokens},
+            "completion_tokens_details": {"reasoning_tokens": usage.reasoning_tokens}
+        }
+    })
+}
+
+fn build_responses_response(
+    id: Value,
+    created_at: i64,
+    model: &str,
+    text: &str,
+    usage: Usage,
+) -> Value {
+    json!({
+        "id": id,
+        "object": "response",
+        "created_at": created_at,
+        "status": "completed",
+        "model": model,
+        "output": [{
+            "id": next_response_item_id("msg"),
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": text, "annotations": []}]
+        }],
+        "usage": {
+            "input_tokens": usage.prompt_tokens,
+            "output_tokens": usage.completion_tokens,
+            "total_tokens": usage.prompt_tokens + usage.completion_tokens,
+            "input_tokens_details": {"cached_tokens": usage.cached_tokens},
+            "output_tokens_details": {"reasoning_tokens": usage.reasoning_tokens}
+        }
+    })
+}
+
+fn build_messages_response(id: Value, model: &str, text: &str, usage: Usage) -> Value {
+    let uncached_input = usage.prompt_tokens.saturating_sub(usage.cached_tokens).max(0);
+    json!({
+        "id": id,
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": [{"type": "text", "text": text}],
+        "stop_reason": "end_turn",
+        "stop_sequence": null,
+        "usage": {
+            "input_tokens": uncached_input,
+            "output_tokens": usage.completion_tokens,
+            "cache_read_input_tokens": usage.cached_tokens
+        }
+    })
+}
+
 /// Convert an upstream JSON response into the inbound protocol's shape.
-/// Same-protocol responses are returned untouched.
+/// Same-protocol responses are returned untouched when `ctx` is `None`.
 pub fn convert_response(
     upstream: UpstreamKind,
     inbound: Protocol,
@@ -1671,15 +1776,88 @@ pub fn convert_response_with_ctx(
     upstream_json: &Value,
     ctx: Option<&ResponseContext<'_>>,
 ) -> Value {
-    if same_protocol(inbound, upstream) || upstream == UpstreamKind::Unsupported {
+    if upstream == UpstreamKind::Unsupported {
         return upstream_json.clone();
     }
+    let now = unix_now_secs();
+    if same_protocol(inbound, upstream) {
+        let Some(ctx) = ctx else {
+            return upstream_json.clone();
+        };
+        let mut out = upstream_json.clone();
+        if let Some(obj) = out.as_object_mut() {
+            let model_override = (!ctx.model.is_empty()).then_some(ctx.model);
+            match inbound {
+                Protocol::Chat => {
+                    if !obj.contains_key("created") {
+                        obj.insert("created".into(), json!(now));
+                    }
+                    if !ctx.provider.is_empty() && !obj.contains_key("provider") {
+                        obj.insert("provider".into(), json!(ctx.provider));
+                    }
+                    if let Some(m) = model_override {
+                        obj.insert("model".into(), json!(m));
+                    }
+                }
+                Protocol::Responses => {
+                    if !obj.contains_key("created_at") {
+                        obj.insert("created_at".into(), json!(now));
+                    }
+                    if let Some(m) = model_override {
+                        obj.insert("model".into(), json!(m));
+                    }
+                    if let Some(outputs) = obj.get_mut("output").and_then(|v| v.as_array_mut()) {
+                        for item in outputs.iter_mut() {
+                            if let Some(item_obj) = item.as_object_mut() {
+                                let missing_id = item_obj
+                                    .get("id")
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| s.is_empty())
+                                    .unwrap_or(true);
+                                if missing_id {
+                                    let prefix =
+                                        match item_obj.get("type").and_then(|v| v.as_str()) {
+                                            Some("reasoning") => "rs",
+                                            Some("function_call") => "fc",
+                                            Some("custom_tool_call") => "ctc",
+                                            _ => "msg",
+                                        };
+                                    item_obj
+                                        .insert("id".into(), json!(next_response_item_id(prefix)));
+                                }
+                            }
+                        }
+                    }
+                }
+                Protocol::Messages => {
+                    if let Some(m) = model_override {
+                        obj.insert("model".into(), json!(m));
+                    }
+                    if let Some(u) = obj.get_mut("usage").and_then(|v| v.as_object_mut()) {
+                        if u.get("cache_creation_input_tokens").and_then(|v| v.as_i64()) == Some(0)
+                        {
+                            u.remove("cache_creation_input_tokens");
+                        }
+                    }
+                }
+                Protocol::Gemini => {}
+            }
+        }
+        return out;
+    }
+
     let usage = extract_usage(upstream, upstream_json);
-    let model = upstream_json
-        .get("model")
-        .and_then(|v| v.as_str())
-        .or_else(|| ctx.map(|c| c.model))
+    let model = ctx
+        .map(|c| c.model)
+        .filter(|s| !s.is_empty())
+        .or_else(|| upstream_json.get("model").and_then(|v| v.as_str()))
         .unwrap_or("");
+    let provider = ctx.map(|c| c.provider).unwrap_or("");
+    let created = upstream_json
+        .get("created")
+        .and_then(|v| v.as_i64())
+        .or_else(|| upstream_json.get("created_at").and_then(|v| v.as_i64()))
+        .unwrap_or(now);
 
     if upstream.is_gemini() {
         let (text, _reasoning, tool_calls, finish_reason) =
@@ -1692,58 +1870,26 @@ pub fn convert_response_with_ctx(
                 if !tool_calls.is_empty() {
                     message.insert("tool_calls".into(), Value::Array(tool_calls));
                 }
-                json!({
-                    "id": upstream_json.get("id").cloned().unwrap_or_else(|| json!("chatcmpl-converted")),
-                    "object": "chat.completion",
-                    "model": model,
-                    "choices": [{
-                        "index": 0,
-                        "message": Value::Object(message),
-                        "finish_reason": finish_reason
-                    }],
-                    "usage": {
-                        "prompt_tokens": usage.prompt_tokens,
-                        "completion_tokens": usage.completion_tokens,
-                        "total_tokens": usage.prompt_tokens + usage.completion_tokens,
-                        "prompt_tokens_details": {"cached_tokens": usage.cached_tokens},
-                        "completion_tokens_details": {"reasoning_tokens": usage.reasoning_tokens}
-                    }
-                })
+                let id = upstream_json
+                    .get("id")
+                    .cloned()
+                    .unwrap_or_else(|| json!("chatcmpl-converted"));
+                build_chat_response(
+                    id,
+                    created,
+                    model,
+                    provider,
+                    Value::Object(message),
+                    &finish_reason,
+                    usage,
+                )
             }
-            Protocol::Responses => json!({
-                "id": "resp-converted",
-                "object": "response",
-                "status": "completed",
-                "model": model,
-                "output": [{
-                    "type": "message",
-                    "role": "assistant",
-                    "status": "completed",
-                    "content": [{"type": "output_text", "text": text, "annotations": []}]
-                }],
-                "usage": {
-                    "input_tokens": usage.prompt_tokens,
-                    "output_tokens": usage.completion_tokens,
-                    "total_tokens": usage.prompt_tokens + usage.completion_tokens,
-                    "input_tokens_details": {"cached_tokens": usage.cached_tokens},
-                    "output_tokens_details": {"reasoning_tokens": usage.reasoning_tokens}
-                }
-            }),
-            Protocol::Messages => json!({
-                "id": "msg-converted",
-                "type": "message",
-                "role": "assistant",
-                "model": model,
-                "content": [{"type": "text", "text": text}],
-                "stop_reason": "end_turn",
-                "stop_sequence": null,
-                "usage": {
-                    "input_tokens": usage.prompt_tokens,
-                    "output_tokens": usage.completion_tokens,
-                    "cache_read_input_tokens": usage.cached_tokens,
-                    "cache_creation_input_tokens": 0
-                }
-            }),
+            Protocol::Responses => {
+                build_responses_response(json!("resp-converted"), created, model, &text, usage)
+            }
+            Protocol::Messages => {
+                build_messages_response(json!("msg-converted"), model, &text, usage)
+            }
             Protocol::Gemini => upstream_json.clone(),
         };
     }
@@ -1753,57 +1899,35 @@ pub fn convert_response_with_ctx(
         return gemini_converted_response(&text, usage, model);
     }
     match inbound {
-        Protocol::Chat => json!({
-            "id": upstream_json.get("id").cloned().unwrap_or_else(|| json!("chatcmpl-converted")),
-            "object": "chat.completion",
-            "model": model,
-            "choices": [{
-                "index": 0,
-                "message": {"role": "assistant", "content": text},
-                "finish_reason": "stop"
-            }],
-            "usage": {
-                "prompt_tokens": usage.prompt_tokens,
-                "completion_tokens": usage.completion_tokens,
-                "total_tokens": usage.prompt_tokens + usage.completion_tokens,
-                "prompt_tokens_details": {"cached_tokens": usage.cached_tokens},
-                "completion_tokens_details": {"reasoning_tokens": usage.reasoning_tokens}
-            }
-        }),
-        Protocol::Responses => json!({
-            "id": upstream_json.get("id").cloned().unwrap_or_else(|| json!("resp-converted")),
-            "object": "response",
-            "status": "completed",
-            "model": model,
-            "output": [{
-                "type": "message",
-                "role": "assistant",
-                "status": "completed",
-                "content": [{"type": "output_text", "text": text, "annotations": []}]
-            }],
-            "usage": {
-                "input_tokens": usage.prompt_tokens,
-                "output_tokens": usage.completion_tokens,
-                "total_tokens": usage.prompt_tokens + usage.completion_tokens,
-                "input_tokens_details": {"cached_tokens": usage.cached_tokens},
-                "output_tokens_details": {"reasoning_tokens": usage.reasoning_tokens}
-            }
-        }),
-        Protocol::Messages => json!({
-            "id": upstream_json.get("id").cloned().unwrap_or_else(|| json!("msg-converted")),
-            "type": "message",
-            "role": "assistant",
-            "model": model,
-            "content": [{"type": "text", "text": text}],
-            "stop_reason": "end_turn",
-            "stop_sequence": null,
-            "usage": {
-                "input_tokens": usage.prompt_tokens,
-                "output_tokens": usage.completion_tokens,
-                "cache_read_input_tokens": usage.cached_tokens,
-                "cache_creation_input_tokens": 0
-            }
-        }),
+        Protocol::Chat => {
+            let id = upstream_json
+                .get("id")
+                .cloned()
+                .unwrap_or_else(|| json!("chatcmpl-converted"));
+            build_chat_response(
+                id,
+                created,
+                model,
+                provider,
+                json!({"role": "assistant", "content": text}),
+                "stop",
+                usage,
+            )
+        }
+        Protocol::Responses => {
+            let id = upstream_json
+                .get("id")
+                .cloned()
+                .unwrap_or_else(|| json!("resp-converted"));
+            build_responses_response(id, created, model, &text, usage)
+        }
+        Protocol::Messages => {
+            let id = upstream_json
+                .get("id")
+                .cloned()
+                .unwrap_or_else(|| json!("msg-converted"));
+            build_messages_response(id, model, &text, usage)
+        }
         Protocol::Gemini => unreachable!(),
     }
 }
@@ -1817,26 +1941,345 @@ pub struct AdapterError {
     pub retryable: bool,
 }
 
+/// Go `isNonRetryableClientError` mirror (internal/router/router.go:934).
+pub fn is_non_retryable_client_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("blocked prompt")
+        || lower.contains("content_filter")
+        || lower.contains("context_length")
+        || lower.contains("exceeds the maximum")
+        || lower.contains("too many tokens")
+        || lower.contains("token count exceeds")
+}
+
+/// Go `isPaymentOrAccountQuotaError` mirror (internal/router/pool.go:440).
+pub fn is_payment_or_account_quota_error(status: u16, msg: &str) -> bool {
+    if is_non_retryable_client_error(msg) {
+        return false;
+    }
+    let lower = msg.to_ascii_lowercase();
+    status == 402
+        || lower.contains("http 402")
+        || lower.contains("402 payment required")
+        || lower.contains("payment required")
+        || lower.contains("insufficient_quota")
+        || lower.contains("insufficient balance")
+        || lower.contains("balance will not cover")
+        || lower.contains("billing_hard_limit")
+        || lower.contains("out of credits")
+        || lower.contains("account_suspended")
+        || lower.contains("account suspended")
+}
+
+/// Go `isQuotaExhausted` mirror (internal/router/router.go:712).
+pub fn is_quota_exhausted(status: u16, msg: &str) -> bool {
+    if is_non_retryable_client_error(msg) {
+        return false;
+    }
+    if status == 429 {
+        return true;
+    }
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("http 429")
+        || lower.contains("429 too many requests")
+        || lower.contains("too many requests")
+        || lower.contains("resource_exhausted")
+        || lower.contains("resource exhausted")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("quota")
+}
+
+/// Go `isDailyQuotaExhaustedError` mirror (internal/router/pool.go:456).
+pub fn is_daily_quota_exhausted(msg: &str) -> bool {
+    if is_non_retryable_client_error(msg) {
+        return false;
+    }
+    let lower = msg.to_ascii_lowercase();
+    let has_daily = lower.contains("daily")
+        || lower.contains("per day")
+        || lower.contains("per-day")
+        || lower.contains("per_day")
+        || lower.contains("today")
+        || lower.contains("requestsperday")
+        || lower.contains("tokensperday")
+        || lower.contains("rpd");
+    if !has_daily {
+        return false;
+    }
+    lower.contains("quota")
+        || lower.contains("limit")
+        || lower.contains("exhaust")
+        || lower.contains("allocation")
+        || lower.contains("used up")
+        || lower.contains("exceeded")
+        || lower.contains("reached")
+}
+
+/// Parse an HTTP `Retry-After` header value (integer seconds, clamped to 24h).
+pub fn parse_retry_after_header(raw: &str) -> Option<std::time::Duration> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let secs = trimmed.parse::<u64>().ok()?;
+    if secs == 0 {
+        return None;
+    }
+    Some(std::time::Duration::from_secs(secs.min(86_400)))
+}
+
+/// Returns true if `raw` mentions an HTTP status code `target` using the same
+/// boundary rules as Go's `http429StatusRegex` / `http401StatusRegex` /
+/// `http403StatusRegex` / `http400StatusRegex` (`internal/server/server.go:759`).
+/// Avoids false positives on IDs/counts like `request_id=429001`, `call_40123`,
+/// or `context 4038 tokens`.
+fn contains_http_status_code(raw: &str, target: u16) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    let code_str = target.to_string();
+    let bytes = lower.as_bytes();
+    let code_bytes = code_str.as_bytes();
+
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let check_phrase_before = |pos: usize| -> bool {
+        // Walk back over optional whitespace and optional ':' or '='.
+        let mut i = pos;
+        while i > 0 && bytes[i - 1].is_ascii_whitespace() {
+            i -= 1;
+        }
+        if i > 0 && (bytes[i - 1] == b':' || bytes[i - 1] == b'=') {
+            i -= 1;
+            while i > 0 && bytes[i - 1].is_ascii_whitespace() {
+                i -= 1;
+            }
+        }
+        let prefixes: &[&[u8]] = &[
+            b"http status",
+            b"status code",
+            b"http",
+            b"status",
+            b"error",
+            b"err",
+        ];
+        for p in prefixes {
+            if i >= p.len() && &bytes[i - p.len()..i] == *p {
+                let start = i - p.len();
+                let left_ok = start == 0 || !is_word(bytes[start - 1]);
+                // Normalize multi-whitespace inside "http status" / "status code" handled below.
+                if left_ok {
+                    return true;
+                }
+            }
+        }
+        // Also handle arbitrary whitespace between "http" and "status" or "status" and "code".
+        for (first, second) in [(b"http".as_slice(), b"status".as_slice()), (b"status".as_slice(), b"code".as_slice())] {
+            if i >= second.len() && &bytes[i - second.len()..i] == second {
+                let mut j = i - second.len();
+                if j > 0 && bytes[j - 1].is_ascii_whitespace() {
+                    while j > 0 && bytes[j - 1].is_ascii_whitespace() {
+                        j -= 1;
+                    }
+                    if j >= first.len() && &bytes[j - first.len()..j] == first {
+                        let start = j - first.len();
+                        if start == 0 || !is_word(bytes[start - 1]) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    };
+    let check_phrase_after = |end: usize| -> bool {
+        let rest = &lower[end..];
+        let trimmed = rest.trim_start();
+        if trimmed.len() == rest.len() {
+            return false;
+        }
+        let words: &[&str] = match target {
+            429 => &["too many requests"],
+            401 => &["unauthorized"],
+            403 => &["forbidden"],
+            _ => &[],
+        };
+        for w in words {
+            if let Some(after) = trimmed.strip_prefix(w) {
+                let right_ok = after.is_empty() || !is_word(after.as_bytes()[0]);
+                if right_ok {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+
+    let mut pos = 0;
+    while pos + code_bytes.len() <= bytes.len() {
+        if let Some(rel) = lower[pos..].find(&code_str) {
+            let start = pos + rel;
+            let end = start + code_bytes.len();
+            let left_ok = start == 0 || !is_word(bytes[start - 1]);
+            let right_ok = end == bytes.len() || !is_word(bytes[end]);
+            if left_ok && right_ok && (check_phrase_before(start) || check_phrase_after(end)) {
+                return true;
+            }
+            pos = start + 1;
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+/// Exact mirror of Go's `classifyUpstreamError` (`internal/server/server.go:766`).
+/// Returns `(http_status, error_type, error_code)`.
+pub fn classify_upstream_error(raw: &str) -> (u16, &'static str, &'static str) {
+    let msg = raw.to_ascii_lowercase();
+    if contains_http_status_code(raw, 429)
+        || msg.contains("resource_exhausted")
+        || msg.contains("rate limit")
+        || msg.contains("rate_limit")
+        || msg.contains("too many requests")
+        || msg.contains("quota")
+    {
+        (429, "rate_limit_error", "rate_limit_exceeded")
+    } else if msg.contains("exceeds the maximum")
+        || msg.contains("context_length")
+        || msg.contains("too many tokens")
+        || msg.contains("token count exceeds")
+    {
+        (400, "invalid_request_error", "context_length_exceeded")
+    } else if contains_http_status_code(raw, 401)
+        || contains_http_status_code(raw, 403)
+        || msg.contains("api key not valid")
+        || msg.contains("permission_denied")
+        || msg.contains("unauthorized")
+    {
+        (401, "authentication_error", "invalid_api_key")
+    } else if msg.contains("blocked prompt") || msg.contains("content_filter") {
+        (400, "invalid_request_error", "content_filter")
+    } else if msg.contains("has no enabled target models")
+        || msg.contains("has no available active targets")
+    {
+        (400, "invalid_request_error", "route_unavailable")
+    } else if contains_http_status_code(raw, 400) || msg.contains("invalid_argument") {
+        (400, "invalid_request_error", "invalid_request")
+    } else {
+        (502, "server_error", "upstream_error")
+    }
+}
+
+/// Exact mirror of Go's `classifyAttemptOutcome` (`internal/router/router.go:1301`).
+pub fn classify_attempt_outcome(raw: &str) -> &'static str {
+    if is_quota_exhausted(0, raw) {
+        return "rate_limited";
+    }
+    let msg = raw.to_ascii_lowercase();
+    if msg.contains("http 401")
+        || msg.contains("http 402")
+        || msg.contains("http 403")
+        || msg.contains("invalid_api_key")
+        || msg.contains("unauthorized")
+    {
+        "auth_error"
+    } else if msg.contains("timeout") || msg.contains("deadline exceeded") {
+        "timeout"
+    } else {
+        "error"
+    }
+}
+
+/// Exact mirror of Go's `metrics.ExtractHTTPStatusCode` (`internal/metrics/metrics.go:469`).
+/// Bounded to `(400|401|403|404|408|413|429|500|502|503|504)` and defaults to `502`.
+pub fn extract_http_status_code(raw: &str) -> u16 {
+    const CODES: &[u16] = &[400, 401, 403, 404, 408, 413, 429, 500, 502, 503, 504];
+    for &c in CODES {
+        if contains_http_status_code(raw, c) {
+            return c;
+        }
+    }
+    let bytes = raw.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    for &c in CODES {
+        let s = c.to_string();
+        let sb = s.as_bytes();
+        let mut pos = 0;
+        while pos + sb.len() <= bytes.len() {
+            if let Some(rel) = raw[pos..].find(&s) {
+                let start = pos + rel;
+                let end = start + sb.len();
+                let left_ok = start == 0 || !is_word(bytes[start - 1]);
+                let right_ok = end == bytes.len() || !is_word(bytes[end]);
+                if left_ok && right_ok {
+                    return c;
+                }
+                pos = start + 1;
+            } else {
+                break;
+            }
+        }
+    }
+    502
+}
+
+/// Exact mirror of Go's `grpcStatusForHTTP` (`internal/server/gemini_generate.go:299`).
+pub fn grpc_status_for_http(status: u16) -> &'static str {
+    match status {
+        400 | 405 => "INVALID_ARGUMENT",
+        401 => "UNAUTHENTICATED",
+        403 => "PERMISSION_DENIED",
+        404 => "NOT_FOUND",
+        429 => "RESOURCE_EXHAUSTED",
+        503 | 502 => "UNAVAILABLE",
+        _ => "INTERNAL",
+    }
+}
+
 pub fn classify_upstream_status(status: u16, body: &str) -> AdapterError {
     let snippet: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lower_body = snippet.to_ascii_lowercase();
     let truncated = if snippet.chars().count() > 240 {
         let head: String = snippet.chars().take(237).collect();
         format!("{head}...")
     } else {
         snippet
     };
-    let (outcome, retryable) = match status {
-        429 => ("rate_limited", true),
-        401 | 403 => ("auth_error", true),
-        408 | 409 | 425 | 500..=599 => ("upstream_error", true),
-        404 => ("not_found", false),
-        400..=499 => ("invalid_request", false),
-        _ => ("upstream_error", true),
-    };
     let message = if truncated.is_empty() {
         format!("upstream HTTP {status}")
     } else {
         format!("upstream HTTP {status}: {truncated}")
+    };
+    let (outcome, retryable) = if is_non_retryable_client_error(&lower_body) {
+        ("invalid_request", false)
+    } else if is_payment_or_account_quota_error(status, &lower_body) {
+        ("quota_revoked", true)
+    } else if is_quota_exhausted(status, &lower_body) {
+        ("rate_limited", true)
+    } else if status == 401
+        || lower_body.contains("invalid_api_key")
+        || lower_body.contains("invalid api key")
+        || lower_body.contains("authentication_error")
+    {
+        ("auth_error", true)
+    } else if status == 403
+        || lower_body.contains("permission_denied")
+        || lower_body.contains("account_suspended")
+    {
+        ("auth_error", true)
+    } else if status == 410
+        || lower_body.contains("model_not_found")
+        || lower_body.contains("does not exist")
+    {
+        ("not_found", true)
+    } else {
+        // Go `internal/router/router.go:1649, 2058` fails over on every error
+        // unless `isNonRetryableClientError(err)` matches.
+        match status {
+            405 | 408 | 409 | 425 | 500..=599 => ("upstream_error", true),
+            404 => ("not_found", true),
+            400..=499 => ("invalid_request", true),
+            _ => ("upstream_error", true),
+        }
     };
     AdapterError {
         status,
@@ -1847,13 +2290,7 @@ pub fn classify_upstream_status(status: u16, body: &str) -> AdapterError {
 }
 
 pub fn adapter_error_status(err: &AdapterError) -> u16 {
-    if err.status == 429 {
-        429
-    } else if (400..500).contains(&err.status) {
-        err.status
-    } else {
-        502
-    }
+    classify_upstream_error(&err.message).0
 }
 
 #[cfg(test)]
@@ -1959,6 +2396,118 @@ mod tests {
         assert!(!prepared.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-evil-inject")));
         assert_eq!(prepared.body["custom_field"], json!("marker"));
         assert_eq!(prepared.body["model"], json!("m1"));
+        let err_402 = classify_upstream_status(
+            402,
+            r#"{"error":{"message":"your balance will not cover this job; add funds and send it again."}}"#,
+        );
+        assert_eq!(err_402.outcome, "quota_revoked");
+        assert!(err_402.retryable, "402 insufficient balance must fail over to the next candidate");
+
+        // Complete matrix matching Go classifyCooldownForError / isNonRetryableClientError / isQuotaExhausted.
+        for (status, body, want_outcome, want_retryable) in [
+            (400, r#"{"error":"context_length_exceeded"}"#, "invalid_request", false),
+            (400, r#"{"error":"blocked prompt by safety"}"#, "invalid_request", false),
+            (400, r#"{"error":"content_filter triggered"}"#, "invalid_request", false),
+            (400, r#"{"error":"too many tokens in prompt"}"#, "invalid_request", false),
+            (400, r#"{"error":"invalid_api_key"}"#, "auth_error", true),
+            (401, r#"{"error":"unauthorized"}"#, "auth_error", true),
+            (402, r#"{"error":"payment required"}"#, "quota_revoked", true),
+            (400, r#"{"error":"insufficient_quota"}"#, "quota_revoked", true),
+            (400, r#"{"error":"insufficient balance"}"#, "quota_revoked", true),
+            (400, r#"{"error":"out of credits"}"#, "quota_revoked", true),
+            (400, r#"{"error":"billing_hard_limit"}"#, "quota_revoked", true),
+            (403, r#"{"error":"forbidden"}"#, "auth_error", true),
+            (400, r#"{"error":"permission_denied"}"#, "auth_error", true),
+            (400, r#"{"error":"account_suspended"}"#, "quota_revoked", true),
+            (404, r#"{"error":"not found"}"#, "not_found", true),
+            (404, r#"{"error":"model_not_found"}"#, "not_found", true),
+            (404, r#"{"error":"that model does not exist"}"#, "not_found", true),
+            (405, r#"{"error":"method not allowed"}"#, "upstream_error", true),
+            (408, r#"{"error":"timeout"}"#, "upstream_error", true),
+            (409, r#"{"error":"conflict"}"#, "upstream_error", true),
+            (410, r#"{"error":"model retired"}"#, "not_found", true),
+            (413, r#"{"error":"payload too large"}"#, "invalid_request", true),
+            (422, r#"{"error":"unprocessable"}"#, "invalid_request", true),
+            (425, r#"{"error":"too early"}"#, "upstream_error", true),
+            (429, r#"{"error":"too many requests"}"#, "rate_limited", true),
+            (400, r#"{"error":"RESOURCE_EXHAUSTED"}"#, "rate_limited", true),
+            (429, r#"{"error":"context_length exceeded"}"#, "invalid_request", false),
+            (500, r#"{"error":"internal"}"#, "upstream_error", true),
+            (502, r#"{"error":"bad gateway"}"#, "upstream_error", true),
+            (503, r#"{"error":"unavailable"}"#, "upstream_error", true),
+            (504, r#"{"error":"gateway timeout"}"#, "upstream_error", true),
+            (529, r#"{"error":"overloaded"}"#, "upstream_error", true),
+        ] {
+            let e = classify_upstream_status(status, body);
+            assert_eq!(e.outcome, want_outcome, "status={status} body={body}");
+            assert_eq!(e.retryable, want_retryable, "status={status} body={body}");
+        }
+
+        // Exact Go `classifyUpstreamError` parity (`internal/server/server.go:766`).
+        for (raw, want) in [
+            ("upstream HTTP 402: your balance will not cover this job", (502, "server_error", "upstream_error")),
+            ("upstream HTTP 402: insufficient_quota", (429, "rate_limit_error", "rate_limit_exceeded")),
+            ("upstream HTTP 401: invalid_api_key", (401, "authentication_error", "invalid_api_key")),
+            ("upstream HTTP 403: permission_denied", (401, "authentication_error", "invalid_api_key")),
+            ("upstream HTTP 400: context_length_exceeded", (400, "invalid_request_error", "context_length_exceeded")),
+            ("upstream HTTP 400: blocked prompt", (400, "invalid_request_error", "content_filter")),
+            ("upstream HTTP 400: content_filter", (400, "invalid_request_error", "content_filter")),
+            ("route [r] has no available active targets", (400, "invalid_request_error", "route_unavailable")),
+            ("route [r] has no enabled target models", (400, "invalid_request_error", "route_unavailable")),
+            ("upstream HTTP 400: invalid parameter", (400, "invalid_request_error", "invalid_request")),
+            ("upstream HTTP 404: endpoint not found", (502, "server_error", "upstream_error")),
+            ("upstream HTTP 405: method not allowed", (502, "server_error", "upstream_error")),
+            ("upstream HTTP 410: model retired", (502, "server_error", "upstream_error")),
+            ("upstream HTTP 429: too many requests", (429, "rate_limit_error", "rate_limit_exceeded")),
+            ("upstream HTTP 500: internal server error", (502, "server_error", "upstream_error")),
+            // False-positive ID guards matching Go `fixes_coverage_test.go:395`.
+            ("upstream error request_id=429001", (502, "server_error", "upstream_error")),
+            ("call_40123 failed", (502, "server_error", "upstream_error")),
+            ("context 4038 tokens", (502, "server_error", "upstream_error")),
+        ] {
+            assert_eq!(classify_upstream_error(raw), want, "raw={raw}");
+        }
+
+        // Exact Go `classifyAttemptOutcome` parity (`internal/router/router.go:1301`).
+        assert_eq!(classify_attempt_outcome("upstream HTTP 429: too many requests"), "rate_limited");
+        assert_eq!(classify_attempt_outcome("upstream HTTP 402: balance will not cover"), "auth_error");
+        assert_eq!(classify_attempt_outcome("upstream HTTP 401: invalid_api_key"), "auth_error");
+        assert_eq!(classify_attempt_outcome("upstream HTTP 403: forbidden"), "auth_error");
+        assert_eq!(classify_attempt_outcome("context deadline exceeded"), "timeout");
+        assert_eq!(classify_attempt_outcome("upstream HTTP 500: boom"), "error");
+        assert_eq!(classify_attempt_outcome("upstream HTTP 404: not found"), "error");
+
+        // Exact Go `metrics.ExtractHTTPStatusCode` parity (`internal/metrics/metrics.go:469`).
+        assert_eq!(extract_http_status_code("upstream HTTP 400: bad"), 400);
+        assert_eq!(extract_http_status_code("upstream HTTP 401: unauth"), 401);
+        assert_eq!(extract_http_status_code("upstream HTTP 402: balance"), 502);
+        assert_eq!(extract_http_status_code("upstream HTTP 403: forbidden"), 403);
+        assert_eq!(extract_http_status_code("upstream HTTP 404: missing"), 404);
+        assert_eq!(extract_http_status_code("upstream HTTP 405: method"), 502);
+        assert_eq!(extract_http_status_code("upstream HTTP 410: gone"), 502);
+        assert_eq!(extract_http_status_code("upstream HTTP 429: rate"), 429);
+        assert_eq!(extract_http_status_code("upstream HTTP 500: boom"), 500);
+        assert_eq!(extract_http_status_code("upstream HTTP 503: down"), 503);
+
+        // Exact Go `grpcStatusForHTTP` parity (`internal/server/gemini_generate.go:299`).
+        assert_eq!(grpc_status_for_http(400), "INVALID_ARGUMENT");
+        assert_eq!(grpc_status_for_http(405), "INVALID_ARGUMENT");
+        assert_eq!(grpc_status_for_http(401), "UNAUTHENTICATED");
+        assert_eq!(grpc_status_for_http(403), "PERMISSION_DENIED");
+        assert_eq!(grpc_status_for_http(404), "NOT_FOUND");
+        assert_eq!(grpc_status_for_http(429), "RESOURCE_EXHAUSTED");
+        assert_eq!(grpc_status_for_http(502), "UNAVAILABLE");
+        assert_eq!(grpc_status_for_http(503), "UNAVAILABLE");
+        assert_eq!(grpc_status_for_http(500), "INTERNAL");
+
+        assert!(is_daily_quota_exhausted("exceeded your daily quota limit"));
+        assert!(is_daily_quota_exhausted("requestsPerDay limit reached"));
+        assert!(!is_daily_quota_exhausted("rate limit per minute exceeded"));
+        assert!(!is_daily_quota_exhausted("context_length exceeded today"));
+        assert_eq!(parse_retry_after_header("120"), Some(std::time::Duration::from_secs(120)));
+        assert_eq!(parse_retry_after_header("999999"), Some(std::time::Duration::from_secs(86_400)));
+        assert_eq!(parse_retry_after_header("0"), None);
+        assert_eq!(parse_retry_after_header("not-a-number"), None);
     }
 
     #[test]
@@ -2027,10 +2576,68 @@ mod tests {
         assert_eq!((u.prompt_tokens, u.completion_tokens, u.cached_tokens, u.reasoning_tokens), (11, 7, 3, 2));
         let resp = convert_response(UpstreamKind::OpenAiChat, Protocol::Responses, &chat);
         assert_eq!(resp["output"][0]["content"][0]["text"], json!("hello"));
+        assert!(resp["created_at"].as_i64().is_some());
+        assert!(resp["output"][0]["id"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("msg_")));
         assert_eq!(resp["usage"]["input_tokens"], json!(11));
         let anth = convert_response(UpstreamKind::OpenAiChat, Protocol::Messages, &chat);
         assert_eq!(anth["content"][0]["text"], json!("hello"));
+        assert_eq!(anth["usage"]["input_tokens"], json!(8));
         assert_eq!(anth["usage"]["output_tokens"], json!(7));
+        assert_eq!(anth["usage"]["cache_read_input_tokens"], json!(3));
+        assert!(anth["usage"].get("cache_creation_input_tokens").is_none());
+
+        let ctx = ResponseContext {
+            signatures: None,
+            provider: "upstream-a",
+            model: "req-model",
+        };
+        let chat_from_anth = convert_response_with_ctx(
+            UpstreamKind::Anthropic,
+            Protocol::Chat,
+            &anth,
+            Some(&ctx),
+        );
+        assert!(chat_from_anth["created"].as_i64().is_some());
+        assert_eq!(chat_from_anth["provider"], json!("upstream-a"));
+        assert_eq!(chat_from_anth["model"], json!("req-model"));
+
+        // Same-protocol shaping with ctx echoes metadata without double-subtracting Anthropic input_tokens.
+        let same_chat = convert_response_with_ctx(
+            UpstreamKind::OpenAiChat,
+            Protocol::Chat,
+            &chat,
+            Some(&ctx),
+        );
+        assert!(same_chat["created"].as_i64().is_some());
+        assert_eq!(same_chat["provider"], json!("upstream-a"));
+        assert_eq!(same_chat["model"], json!("req-model"));
+        let same_resp = convert_response_with_ctx(
+            UpstreamKind::OpenAiResponses,
+            Protocol::Responses,
+            &json!({"id":"r1","object":"response","model":"up","output":[{"type":"message","role":"assistant","content":[]}]}),
+            Some(&ctx),
+        );
+        assert!(same_resp["created_at"].as_i64().is_some());
+        assert!(same_resp["output"][0]["id"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("msg_")));
+        assert_eq!(same_resp["model"], json!("req-model"));
+        let same_anth = convert_response_with_ctx(
+            UpstreamKind::Anthropic,
+            Protocol::Messages,
+            &json!({"id":"m1","type":"message","model":"up","content":[],"usage":{"input_tokens":8,"output_tokens":7,"cache_read_input_tokens":3,"cache_creation_input_tokens":0}}),
+            Some(&ctx),
+        );
+        assert_eq!(same_anth["usage"]["input_tokens"], json!(8));
+        assert!(same_anth["usage"].get("cache_creation_input_tokens").is_none());
+        assert_eq!(same_anth["model"], json!("req-model"));
+        // Same-protocol without ctx remains untouched.
+        assert_eq!(
+            convert_response(UpstreamKind::OpenAiChat, Protocol::Chat, &chat),
+            chat
+        );
     }
 
     #[test]

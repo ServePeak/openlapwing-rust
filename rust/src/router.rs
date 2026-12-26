@@ -19,13 +19,136 @@ use crate::storage::StoragePool;
 pub const MAX_ROUTE_NESTING_DEPTH: usize = 10;
 pub const AFFINITY_LRU_CAP: usize = 512;
 pub const COOLDOWN_AFTER_429: Duration = Duration::from_secs(60);
+pub const COOLDOWN_AUTH_PROVIDER: Duration = Duration::from_secs(10 * 60);
+pub const COOLDOWN_RETIRED_MODEL: Duration = Duration::from_secs(30 * 60);
+pub const COOLDOWN_UPSTREAM_5XX: Duration = Duration::from_secs(20);
+pub const COOLDOWN_TRANSPORT: Duration = Duration::from_secs(30);
+pub const LOCAL_ENDPOINT_COOLDOWN: Duration = Duration::from_secs(5);
+pub const PAYMENT_REQUIRED_FREEZE_DUR: Duration = Duration::from_secs(24 * 60 * 60);
+pub const RATE_LIMIT_DIRECT_RETRY_MIN: Duration = Duration::from_secs(2 * 60);
+pub const MIN_DAILY_QUOTA_RESET_DUR: Duration = Duration::from_secs(5 * 60);
 pub const FREEZE_AFTER_429: Duration = Duration::from_secs(24 * 60 * 60);
+pub const RELIABILITY_HALF_LIFE_SECS: f64 = 48.0 * 3600.0;
+
+pub const FREEZE_REASON_RATE_LIMIT: &str = "rate_limit";
+pub const FREEZE_REASON_DAILY_QUOTA: &str = "daily_quota";
+pub const FREEZE_REASON_PAYMENT_REQUIRED: &str = "payment_required";
+
 const RATE_LIMIT_FREEZE_LADDER: [Duration; 4] = [
     Duration::from_secs(5 * 60),
     Duration::from_secs(30 * 60),
     Duration::from_secs(2 * 60 * 60),
     Duration::from_secs(24 * 60 * 60),
 ];
+
+/// Go `isLocalProvider`: true for loopback, private, link-local, localhost,
+/// `.localhost`, or `host.docker.internal` URLs.
+pub fn is_local_provider_url(base_url: &str) -> bool {
+    let raw = base_url.trim();
+    if raw.is_empty() {
+        return false;
+    }
+    let with_scheme = if raw.contains("://") {
+        raw.to_string()
+    } else {
+        format!("http://{raw}")
+    };
+    let Ok(parsed) = reqwest::Url::parse(&with_scheme) else {
+        return false;
+    };
+    let Some(host_raw) = parsed.host_str() else {
+        return false;
+    };
+    let host = host_raw.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".localhost") || host == "host.docker.internal" {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+            }
+        };
+    }
+    false
+}
+
+/// Go `nextDailyQuotaResetDuration`: duration until next midnight + 1m buffer
+/// (UTC for most providers; PST -8h approximation for Google AI Studio / Vertex AI),
+/// clamped to [5m, 24h].
+pub fn next_daily_quota_reset_duration(provider_type: &str, now_epoch: i64) -> Duration {
+    let lower = provider_type.trim().to_ascii_lowercase();
+    let offset_secs: i64 = if lower == "google_ai_studio" || lower == "gcp_vertex_ai" || lower == "vertex_ai" || lower == "gcp" {
+        -8 * 3600
+    } else {
+        0
+    };
+    let local_epoch = now_epoch + offset_secs;
+    let secs_into_day = local_epoch.rem_euclid(86_400);
+    let mut rem = 86_400 - secs_into_day + 60;
+    if rem < MIN_DAILY_QUOTA_RESET_DUR.as_secs() as i64 {
+        rem = MIN_DAILY_QUOTA_RESET_DUR.as_secs() as i64;
+    }
+    if rem > FREEZE_AFTER_429.as_secs() as i64 {
+        rem = FREEZE_AFTER_429.as_secs() as i64;
+    }
+    Duration::from_secs(rem as u64)
+}
+
+#[derive(Debug, Clone)]
+struct ReliabilityBucket {
+    successes: f64,
+    failures: f64,
+    updated_at: Instant,
+}
+
+impl ReliabilityBucket {
+    fn decayed(&self, now: Instant) -> Self {
+        let elapsed = now.saturating_duration_since(self.updated_at).as_secs_f64();
+        let factor = if elapsed > 0.0 {
+            0.5_f64.powf(elapsed / RELIABILITY_HALF_LIFE_SECS)
+        } else {
+            1.0
+        };
+        Self {
+            successes: self.successes * factor,
+            failures: self.failures * factor,
+            updated_at: now,
+        }
+    }
+
+    fn score(&self, now: Instant) -> f64 {
+        let d = self.decayed(now);
+        let total = d.successes + d.failures;
+        if total <= 0.0 {
+            1.0
+        } else {
+            (d.successes + 1.0) / (total + 1.0)
+        }
+    }
+}
+
+/// RAII guard tracking concurrent in-flight upstream requests per provider/model.
+pub struct InFlightGuard {
+    state: Arc<RouterState>,
+    key: String,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let mut guard = self.state.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cnt) = guard.get_mut(&self.key) {
+            if *cnt <= 1 {
+                guard.remove(&self.key);
+            } else {
+                *cnt -= 1;
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Candidate {
@@ -45,6 +168,9 @@ pub struct AffinityEntry {
 struct FrozenEntry {
     until: Instant,
     hits_ms: Vec<i64>,
+    /// Ladder step (1..=4) for the current freeze; 0 when not frozen.
+    level: i64,
+    reason: String,
 }
 
 fn now_unix_ms() -> i64 {
@@ -54,12 +180,29 @@ fn now_unix_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// Best-effort quota counters (display only, never enforced). Mirrors Go
+/// `poolState` rpmWindow/dailyCounts/tpmWindow/dailyTokens.
+#[derive(Default)]
+struct QuotaCounters {
+    /// quota bucket key -> request timestamps inside the rolling 1m window.
+    rpm_window: HashMap<String, Vec<Instant>>,
+    /// quota bucket key -> (UTC day, request count).
+    daily_counts: HashMap<String, (String, i64)>,
+    /// quota bucket key -> (timestamp, tokens) inside the rolling 1m window.
+    tpm_window: HashMap<String, Vec<(Instant, i64)>>,
+    /// quota bucket key -> (UTC day, token count).
+    daily_tokens: HashMap<String, (String, i64)>,
+}
+
 pub struct RouterState {
     affinity: Mutex<LruCache<String, AffinityEntry>>,
     rr_counter: AtomicU64,
     route_rr: Mutex<HashMap<String, u64>>,
     cooldowns: Mutex<HashMap<String, Instant>>,
     freezes: Mutex<HashMap<String, FrozenEntry>>,
+    reliability: Mutex<HashMap<String, ReliabilityBucket>>,
+    in_flight: Mutex<HashMap<String, usize>>,
+    quota: Mutex<QuotaCounters>,
     store: Option<Arc<StoragePool>>,
 }
 
@@ -79,6 +222,9 @@ impl RouterState {
             route_rr: Mutex::new(HashMap::new()),
             cooldowns: Mutex::new(HashMap::new()),
             freezes: Mutex::new(HashMap::new()),
+            reliability: Mutex::new(HashMap::new()),
+            in_flight: Mutex::new(HashMap::new()),
+            quota: Mutex::new(QuotaCounters::default()),
             store: None,
         }
     }
@@ -96,15 +242,17 @@ impl RouterState {
         let Some(pool) = self.store.as_ref() else {
             return;
         };
-        let rows: Vec<(String, i64, String)> = match pool.with_reader(|c| {
+        let rows: Vec<(String, i64, String, i64, String)> = match pool.with_reader(|c| {
             let mut stmt = c.prepare(
-                "SELECT provider_key, until_unix_ms, hit_times_json FROM provider_freezes",
+                "SELECT provider_key, until_unix_ms, hit_times_json, level, COALESCE(reason, 'rate_limit') FROM provider_freezes",
             )?;
             let mapped = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, i64>(1)?,
                     r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
                 ))
             })?;
             let mut out = Vec::new();
@@ -123,7 +271,7 @@ impl RouterState {
         let cutoff = now_ms - FREEZE_AFTER_429.as_millis() as i64;
         let mut loaded = HashMap::new();
         let mut stale = Vec::new();
-        for (key_raw, until_ms, hits_json) in rows {
+        for (key_raw, until_ms, hits_json, level, reason) in rows {
             let key = key_raw.trim().to_lowercase();
             if key.is_empty() {
                 continue;
@@ -145,7 +293,16 @@ impl RouterState {
             };
             loaded.insert(
                 key,
-                FrozenEntry { until, hits_ms: hits },
+                FrozenEntry {
+                    until,
+                    hits_ms: hits,
+                    level: if active_until { level } else { 0 },
+                    reason: if reason.trim().is_empty() {
+                        FREEZE_REASON_RATE_LIMIT.to_string()
+                    } else {
+                        reason
+                    },
+                },
             );
         }
         if !loaded.is_empty() {
@@ -167,7 +324,14 @@ impl RouterState {
         }
     }
 
-    fn persist_freeze_row(&self, key: &str, until_unix_ms: i64, level: i64, hits_ms: &[i64]) {
+    fn persist_freeze_row(
+        &self,
+        key: &str,
+        until_unix_ms: i64,
+        level: i64,
+        hits_ms: &[i64],
+        reason: &str,
+    ) {
         let Some(pool) = self.store.as_ref() else {
             return;
         };
@@ -178,14 +342,14 @@ impl RouterState {
             c.execute(
                 "INSERT INTO provider_freezes \
                  (provider_key, until_unix_ms, reason, level, hit_times_json, updated_at_unix_ms) \
-                 VALUES (?1, ?2, 'rate_limit', ?3, ?4, ?5) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
                  ON CONFLICT(provider_key) DO UPDATE SET \
                    until_unix_ms = excluded.until_unix_ms, \
                    reason = excluded.reason, \
                    level = excluded.level, \
                    hit_times_json = excluded.hit_times_json, \
                    updated_at_unix_ms = excluded.updated_at_unix_ms",
-                rusqlite::params![key, until_active, level, hits_json, now_ms],
+                rusqlite::params![key, until_active, reason, level, hits_json, now_ms],
             )?;
             Ok(())
         });
@@ -268,35 +432,124 @@ impl RouterState {
         )
     }
 
+    fn provider_cooldown_key(provider: &str) -> String {
+        format!("{}\u{0}*", provider.trim().to_lowercase())
+    }
+
     pub fn cooldown_remaining(&self, provider: &str, model: &str) -> Duration {
-        let key = Self::cooldown_key(provider, model);
+        let m_key = Self::cooldown_key(provider, model);
+        let p_key = Self::provider_cooldown_key(provider);
         let mut guard = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(until) = guard.get(&key).copied() else {
-            return Duration::ZERO;
-        };
         let now = Instant::now();
-        if until > now {
-            until - now
-        } else {
-            guard.remove(&key);
-            Duration::ZERO
+        let mut best = Duration::ZERO;
+        for key in [m_key, p_key] {
+            if let Some(until) = guard.get(&key).copied() {
+                if until > now {
+                    best = best.max(until - now);
+                } else {
+                    guard.remove(&key);
+                }
+            }
         }
+        best
+    }
+
+    /// Set a cooldown only if longer than any currently active cooldown (Go rule:
+    /// never shorten an active longer cooldown).
+    fn set_cooldown_if_longer(&self, key: String, dur: Duration) {
+        if dur.is_zero() {
+            return;
+        }
+        let now = Instant::now();
+        let new_until = now + dur;
+        let mut guard = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.get(&key).copied() {
+            Some(cur) if cur >= new_until => {}
+            _ => {
+                guard.insert(key, new_until);
+            }
+        }
+    }
+
+    pub fn reliability_at(&self, provider: &str, model: &str) -> f64 {
+        let key = Self::cooldown_key(provider, model);
+        let guard = self.reliability.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(&key)
+            .map(|b| b.score(Instant::now()))
+            .unwrap_or(1.0)
+    }
+
+    fn note_reliability(&self, key: String, success: bool) {
+        let now = Instant::now();
+        let mut guard = self.reliability.lock().unwrap_or_else(|e| e.into_inner());
+        let mut b = guard
+            .get(&key)
+            .map(|cur| cur.decayed(now))
+            .unwrap_or(ReliabilityBucket {
+                successes: 0.0,
+                failures: 0.0,
+                updated_at: now,
+            });
+        if success {
+            b.successes += 1.0;
+        } else {
+            b.failures += 1.0;
+        }
+        guard.insert(key, b);
+    }
+
+    pub fn acquire_in_flight(self: &Arc<Self>, provider: &str, model: &str) -> InFlightGuard {
+        let key = Self::cooldown_key(provider, model);
+        {
+            let mut guard = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            *guard.entry(key.clone()).or_insert(0) += 1;
+        }
+        InFlightGuard {
+            state: Arc::clone(self),
+            key,
+        }
+    }
+
+    pub fn in_flight_count(&self, provider: &str, model: &str) -> usize {
+        let key = Self::cooldown_key(provider, model);
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn frozen_retry_after(&self, providers: &[String]) -> Duration {
+        let now = Instant::now();
+        let guard = self.freezes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut soonest: Option<Duration> = None;
+        for name in providers {
+            let key = name.trim().to_lowercase();
+            if let Some(entry) = guard.get(&key) {
+                if entry.until > now {
+                    let rem = entry.until - now;
+                    soonest = Some(match soonest {
+                        None => rem,
+                        Some(s) => s.min(rem),
+                    });
+                }
+            }
+        }
+        soonest.unwrap_or(Duration::from_secs(1))
     }
 
     /// Record an upstream 429: model cooldown immediately; provider-level
     /// escalating freeze after 2+ hits in the rolling 24h window
     /// (5m -> 30m -> 2h -> 24h), persisted in SQLite across restarts.
     pub fn record_rate_limit(&self, provider: &str, model: &str) -> Duration {
-        let now = Instant::now();
-        let cooldown_until = now + COOLDOWN_AFTER_429;
-        {
-            let mut guard = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
-            guard.insert(Self::cooldown_key(provider, model), cooldown_until);
-        }
+        self.set_cooldown_if_longer(Self::cooldown_key(provider, model), COOLDOWN_AFTER_429);
         let key = provider.trim().to_lowercase();
         if key.is_empty() {
             return Duration::ZERO;
         }
+        let now = Instant::now();
         let now_ms = now_unix_ms();
         let cutoff = now_ms - FREEZE_AFTER_429.as_millis() as i64;
         let (duration, until_unix_ms, level, hits_snapshot) = {
@@ -304,6 +557,8 @@ impl RouterState {
             let entry = guard.entry(key.clone()).or_insert_with(|| FrozenEntry {
                 until: now,
                 hits_ms: Vec::new(),
+                level: 0,
+                reason: FREEZE_REASON_RATE_LIMIT.to_string(),
             });
             if entry.until > now {
                 // Concurrent burst while already frozen must not jump ladder
@@ -320,6 +575,8 @@ impl RouterState {
             };
             if dur > Duration::ZERO {
                 entry.until = now + dur;
+                entry.level = level;
+                entry.reason = FREEZE_REASON_RATE_LIMIT.to_string();
             }
             let until_unix = if dur > Duration::ZERO {
                 now_ms + dur.as_millis() as i64
@@ -328,18 +585,224 @@ impl RouterState {
             };
             (dur, until_unix, level, entry.hits_ms.clone())
         };
-        self.persist_freeze_row(&key, until_unix_ms, level, &hits_snapshot);
+        self.persist_freeze_row(&key, until_unix_ms, level, &hits_snapshot, FREEZE_REASON_RATE_LIMIT);
         duration
+    }
+
+    /// Direct provider freeze with explicit duration & reason (e.g. `payment_required` 24h
+    /// or `daily_quota` until reset), persisted in SQLite across restarts.
+    pub fn record_direct_freeze(&self, provider: &str, dur: Duration, reason: &str) {
+        let key = provider.trim().to_lowercase();
+        if key.is_empty() || dur.is_zero() {
+            return;
+        }
+        let now = Instant::now();
+        let now_ms = now_unix_ms();
+        let until = now + dur;
+        let until_ms = now_ms + dur.as_millis() as i64;
+        let (level, hits) = {
+            let mut guard = self.freezes.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = guard.entry(key.clone()).or_insert_with(|| FrozenEntry {
+                until: now,
+                hits_ms: Vec::new(),
+                level: 1,
+                reason: reason.to_string(),
+            });
+            if until > entry.until {
+                entry.until = until;
+                entry.reason = reason.to_string();
+                if entry.level == 0 {
+                    entry.level = 1;
+                }
+            }
+            (entry.level, entry.hits_ms.clone())
+        };
+        self.persist_freeze_row(&key, until_ms, level, &hits, reason);
+    }
+
+    /// Provider-wide cooldown for non-429 account/auth failures (402 insufficient
+    /// balance, 401/403 auth failure). Mirrors Go `classifyCooldownForError`:
+    /// subsequent requests immediately skip the provider until it expires, is
+    /// manually unfrozen, or succeeds after top-up/credential update.
+    pub fn record_provider_cooldown(&self, provider: &str, dur: Duration) {
+        self.set_cooldown_if_longer(Self::provider_cooldown_key(provider), dur);
+    }
+
+    /// Unified Go `markExecFailure` + `markProviderFailureAt` + `noteProviderRateLimitAt`.
+    /// Handles 402 payment_required (24h freeze + 10m provider-wide cooldown),
+    /// 401/403 auth errors (10m provider-wide cooldown without poisoning model reliability),
+    /// daily quota exhaustion (direct freeze until reset), 429 escalation ladder,
+    /// 410/model_not_found (30m model cooldown), 405/5xx (20s model cooldown),
+    /// transport failures (30s model cooldown), local-endpoint 5s cap (no freeze),
+    /// and non-retryable client error exclusion.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_exec_failure(
+        &self,
+        provider: &str,
+        provider_type: &str,
+        base_url: &str,
+        model: &str,
+        status: u16,
+        err_msg: &str,
+        retry_after: Option<Duration>,
+        counted_429: &mut HashSet<String>,
+    ) {
+        if crate::adapter::is_non_retryable_client_error(err_msg) {
+            return;
+        }
+        let local = is_local_provider_url(base_url);
+        let lower = err_msg.to_ascii_lowercase();
+        let (mut dur, provider_wide) = if status == 401
+            || lower.contains("http 401")
+            || lower.contains("401 unauthorized")
+            || lower.contains("invalid_api_key")
+            || lower.contains("invalid api key")
+            || lower.contains("authentication_error")
+        {
+            (COOLDOWN_AUTH_PROVIDER, true)
+        } else if status == 403
+            || lower.contains("http 403")
+            || lower.contains("403 forbidden")
+            || lower.contains("permission_denied")
+            || lower.contains("account_suspended")
+        {
+            (COOLDOWN_AUTH_PROVIDER, true)
+        } else if crate::adapter::is_payment_or_account_quota_error(status, err_msg) {
+            (COOLDOWN_AUTH_PROVIDER, true)
+        } else if status == 410
+            || lower.contains("http 410")
+            || lower.contains("410 gone")
+            || lower.contains("model_not_found")
+            || lower.contains("does not exist")
+        {
+            (COOLDOWN_RETIRED_MODEL, false)
+        } else if crate::adapter::is_quota_exhausted(status, err_msg) {
+            (COOLDOWN_AFTER_429, false)
+        } else if matches!(status, 405 | 500 | 502 | 503 | 504 | 529)
+            || lower.contains("http 405")
+            || lower.contains("http 500")
+            || lower.contains("http 502")
+            || lower.contains("http 503")
+            || lower.contains("http 504")
+        {
+            (COOLDOWN_UPSTREAM_5XX, false)
+        } else if status == 0
+            || lower.contains("connection refused")
+            || lower.contains("dial tcp")
+            || lower.contains("i/o timeout")
+            || lower.contains("tls handshake timeout")
+            || lower.contains("context deadline exceeded")
+            || lower.contains("no such host")
+            || lower.contains("eof")
+            || lower.contains("timed out")
+        {
+            (COOLDOWN_TRANSPORT, false)
+        } else {
+            (Duration::ZERO, false)
+        };
+
+        let effective_provider_wide = if local {
+            if dur > LOCAL_ENDPOINT_COOLDOWN {
+                dur = LOCAL_ENDPOINT_COOLDOWN;
+            }
+            false
+        } else {
+            if crate::adapter::is_quota_exhausted(status, err_msg) {
+                if let Some(ra) = retry_after {
+                    if ra > dur {
+                        dur = ra;
+                    }
+                }
+            }
+            provider_wide
+        };
+
+        let cd_key = if effective_provider_wide {
+            Self::provider_cooldown_key(provider)
+        } else {
+            Self::cooldown_key(provider, model)
+        };
+        self.set_cooldown_if_longer(cd_key.clone(), dur);
+        self.note_reliability(cd_key, false);
+
+        if local {
+            return;
+        }
+        let prov_key = provider.trim().to_lowercase();
+        if prov_key.is_empty() {
+            return;
+        }
+        if crate::adapter::is_payment_or_account_quota_error(status, err_msg) {
+            if counted_429.insert(prov_key) {
+                self.record_direct_freeze(provider, PAYMENT_REQUIRED_FREEZE_DUR, FREEZE_REASON_PAYMENT_REQUIRED);
+            }
+        } else if crate::adapter::is_quota_exhausted(status, err_msg) && counted_429.insert(prov_key) {
+            if crate::adapter::is_daily_quota_exhausted(err_msg) {
+                let d = next_daily_quota_reset_duration(provider_type, now_unix_ms() / 1000);
+                self.record_direct_freeze(provider, d, FREEZE_REASON_DAILY_QUOTA);
+            } else if let Some(ra) = retry_after.filter(|d| *d >= RATE_LIMIT_DIRECT_RETRY_MIN) {
+                self.record_direct_freeze(provider, ra, FREEZE_REASON_RATE_LIMIT);
+            } else {
+                self.record_rate_limit(provider, model);
+            }
+        }
+    }
+
+    /// Model-scoped failure hook for dual-mode chat+media providers (Go `markModelFailure`):
+    /// cools down only that model so media quota/402/403 never freezes chat models.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_model_failure(
+        &self,
+        provider: &str,
+        base_url: &str,
+        model: &str,
+        status: u16,
+        err_msg: &str,
+        retry_after: Option<Duration>,
+    ) {
+        if crate::adapter::is_non_retryable_client_error(err_msg) {
+            return;
+        }
+        let local = is_local_provider_url(base_url);
+        let mut dur = if status == 401 || status == 402 || status == 403
+            || crate::adapter::is_payment_or_account_quota_error(status, err_msg)
+        {
+            COOLDOWN_AUTH_PROVIDER
+        } else if status == 410 {
+            COOLDOWN_RETIRED_MODEL
+        } else if crate::adapter::is_quota_exhausted(status, err_msg) {
+            COOLDOWN_AFTER_429
+        } else if matches!(status, 405 | 500 | 502 | 503 | 504 | 529) {
+            COOLDOWN_UPSTREAM_5XX
+        } else {
+            Duration::ZERO
+        };
+        if local && dur > LOCAL_ENDPOINT_COOLDOWN {
+            dur = LOCAL_ENDPOINT_COOLDOWN;
+        } else if !local && crate::adapter::is_quota_exhausted(status, err_msg) {
+            if let Some(ra) = retry_after {
+                if ra > dur {
+                    dur = ra;
+                }
+            }
+        }
+        let m_key = Self::cooldown_key(provider, model);
+        self.set_cooldown_if_longer(m_key.clone(), dur);
+        self.note_reliability(m_key, false);
     }
 
     /// Any successful upstream reply proves the provider is healthy: clear
     /// its model cooldown and reset the 24h 429 escalation ladder (persisted
     /// row included), matching Go `markSuccessAt`.
     pub fn record_success(&self, provider: &str, model: &str) {
+        let m_key = Self::cooldown_key(provider, model);
+        let p_key = Self::provider_cooldown_key(provider);
         {
             let mut c = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
-            c.remove(&Self::cooldown_key(provider, model));
+            c.remove(&m_key);
+            c.remove(&p_key);
         }
+        self.note_reliability(m_key, true);
         let key = provider.trim().to_lowercase();
         if key.is_empty() {
             return;
@@ -373,6 +836,49 @@ impl RouterState {
             .collect();
         guard.retain(|_, e| e.until > now || e.hits_ms.iter().any(|t| *t >= cutoff));
         out.sort();
+        out
+    }
+
+    /// Go `Router.FrozenProviders`: active configured providers currently
+    /// frozen, as Go-shaped status objects (`provider`, `label`, `remaining_ms`,
+    /// `until_unix_ms`, `reason`, `level`). Inactive providers are omitted.
+    pub fn frozen_provider_statuses(&self, snap: &CatalogSnapshot) -> Vec<serde_json::Value> {
+        let now = Instant::now();
+        let now_ms = now_unix_ms();
+        let guard = self.freezes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rows: Vec<(String, Instant, i64, String)> = guard
+            .iter()
+            .filter(|(_, e)| e.until > now)
+            .map(|(k, e)| (k.clone(), e.until, e.level, e.reason.clone()))
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut out = Vec::new();
+        for (key, until, level, reason) in rows {
+            let Some(p) = snap
+                .providers()
+                .iter()
+                .find(|p| snap.provider_name(p).trim().to_lowercase() == key)
+            else {
+                continue;
+            };
+            let name = snap.provider_name(p).to_string();
+            if !snap.is_provider_active(&name) {
+                continue;
+            }
+            let remaining_ms = until.saturating_duration_since(now).as_millis() as i64;
+            let mut row = serde_json::json!({
+                "provider": name,
+                "remaining_ms": remaining_ms,
+                "until_unix_ms": now_ms + remaining_ms,
+                "reason": if reason.is_empty() { FREEZE_REASON_RATE_LIMIT } else { reason.as_str() },
+                "level": level,
+            });
+            let label = snap.arena_str(p.label).trim();
+            if !label.is_empty() {
+                row["label"] = serde_json::Value::String(label.to_string());
+            }
+            out.push(row);
+        }
         out
     }
 
@@ -415,6 +921,419 @@ impl RouterState {
         self.delete_all_persisted_freezes();
         n + m
     }
+
+    // -----------------------------------------------------------------
+    // Best-effort quota counters (Go poolState rpmWindow/dailyCounts/
+    // tpmWindow/dailyTokens). Display only: never reject or throttle.
+    // -----------------------------------------------------------------
+
+    /// Go `poolMemberKey`: lower(trim(provider)) + "::" + lower(trim(model)).
+    fn pool_member_key(provider: &str, model: &str) -> String {
+        format!(
+            "{}::{}",
+            provider.trim().to_lowercase(),
+            model.trim().to_lowercase()
+        )
+    }
+
+    /// Go `quotaBucketKey`: per-model pool_key, else provider pool_key, else
+    /// the (provider, model) member key.
+    fn quota_bucket_key(p: &ProviderEntry, snap: &CatalogSnapshot, model: &str) -> String {
+        if let Some((_, q)) = p
+            .model_quotas
+            .iter()
+            .find(|(k, _)| snap.arena_str(*k) == model)
+        {
+            let pk = q.pool_key.trim();
+            if !pk.is_empty() {
+                return pk.to_string();
+            }
+        }
+        if let Some(q) = &p.quota_spec {
+            let pk = q.pool_key.trim();
+            if !pk.is_empty() {
+                return pk.to_string();
+            }
+        }
+        Self::pool_member_key(snap.provider_name(p), model)
+    }
+
+    /// Go `effectiveQuotaSpec`: per-model spec, else provider spec.
+    fn effective_quota_spec<'a>(
+        p: &'a ProviderEntry,
+        snap: &CatalogSnapshot,
+        model: &str,
+    ) -> Option<&'a crate::catalog::QuotaSpec> {
+        if let Some((_, q)) = p
+            .model_quotas
+            .iter()
+            .find(|(k, _)| snap.arena_str(*k) == model)
+        {
+            return Some(q);
+        }
+        p.quota_spec.as_ref()
+    }
+
+    /// Record one dispatched request against the provider/model quota bucket
+    /// (Go `acquireLease`: rpm window + daily count).
+    /// Go `scoreMemberAt` mirror (internal/router/pool.go:1064):
+    /// base 100.0, +15 default model bonus, -40 headroom ramp below 20% RPM/RPD,
+    /// -10 credits quota type penalty, -min(latency/250, 25) latency penalty.
+    pub fn score_member(
+        &self,
+        snap: &CatalogSnapshot,
+        p: &ProviderEntry,
+        model_name: &str,
+        latency_ms: i64,
+        is_default_model: bool,
+    ) -> f64 {
+        let mut score = 100.0_f64;
+        if is_default_model {
+            score += 15.0;
+        }
+        let pname = snap.provider_name(p);
+        let qs = p
+            .model_quotas
+            .iter()
+            .find(|(k, _)| snap.arena_str(*k).eq_ignore_ascii_case(model_name))
+            .map(|(_, q)| q)
+            .or(p.quota_spec.as_ref());
+        if let Some(qs) = qs {
+            let bucket = Self::quota_bucket_key(p, snap, model_name);
+            let now = Instant::now();
+            let day = utc_day(now_unix_ms() / 1000);
+            let (rpm_used, rpd_used) = {
+                let mut q = self.quota.lock().unwrap_or_else(|e| e.into_inner());
+                let cutoff = now.checked_sub(Duration::from_secs(60)).unwrap_or(now);
+                let list = q.rpm_window.entry(bucket.clone()).or_default();
+                list.retain(|t| *t >= cutoff);
+                let rpm = list.len() as f64;
+                let rpd = q
+                    .daily_counts
+                    .get(&bucket)
+                    .filter(|(d, _)| d == &day)
+                    .map(|(_, c)| *c as f64)
+                    .unwrap_or(0.0);
+                (rpm, rpd)
+            };
+            if qs.rpm > 0 {
+                let rem = ((qs.rpm as f64 - rpm_used) / qs.rpm as f64).max(0.0);
+                if rem < 0.20 {
+                    score -= (1.0 - rem / 0.20) * 40.0;
+                }
+            }
+            if qs.rpd > 0 {
+                let rem = ((qs.rpd as f64 - rpd_used) / qs.rpd as f64).max(0.0);
+                if rem < 0.20 {
+                    score -= (1.0 - rem / 0.20) * 40.0;
+                }
+            }
+            if qs.quota_type.eq_ignore_ascii_case("credits") {
+                score -= 10.0;
+            }
+        }
+        let in_flight = self.in_flight_count(pname, model_name);
+        score -= in_flight as f64 * 18.0;
+        if latency_ms > 0 {
+            let lat_penalty = (latency_ms as f64 / 250.0).min(25.0);
+            score -= lat_penalty;
+        }
+        let rel = self.reliability_at(pname, model_name);
+        score -= (1.0 - rel) * 30.0;
+        score
+    }
+
+    pub fn preview_auto_pool(
+        &self,
+        snap: &CatalogSnapshot,
+        default_model: &str,
+    ) -> Vec<(Candidate, f64, Duration)> {
+        let def = default_model.trim();
+        let def_active = if def.eq_ignore_ascii_case("auto") { "" } else { def };
+        let mut ranked: Vec<(Candidate, f64, Duration)> = Vec::new();
+        for name in snap.active_provider_names() {
+            let Some(p) = snap.provider_by_name(name) else { continue };
+            if !provider_active(snap, p)
+                || !provider_has_credentials(snap, p)
+                || self.is_frozen(snap.provider_name(p))
+            {
+                continue;
+            }
+            let pname = snap.provider_name(p);
+            for m in snap.models_for_provider(pname) {
+                let mid = snap.model_id(m).trim();
+                if mid.is_empty() || m.disabled || !m.available || !is_chat_capable_model_name(mid) {
+                    continue;
+                }
+                let cd = self.cooldown_remaining(pname, mid);
+                let is_def = !def_active.is_empty() && mid.eq_ignore_ascii_case(def_active);
+                let sc = self.score_member(snap, p, mid, m.latency_ms, is_def);
+                ranked.push((candidate_from_provider(snap, p, mid), sc, cd));
+            }
+        }
+        ranked.sort_by(|a, b| {
+            let a_ok = a.2.is_zero();
+            let b_ok = b.2.is_zero();
+            if a_ok != b_ok {
+                return b_ok.cmp(&a_ok);
+            }
+            if !a_ok && !b_ok && a.2 != b.2 {
+                return a.2.cmp(&b.2);
+            }
+            b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        ranked
+    }
+
+    pub fn record_request(&self, snap: &CatalogSnapshot, provider: &str, model: &str) {
+        let Some(p) = snap.provider_by_name(provider) else {
+            return;
+        };
+        let q_key = Self::quota_bucket_key(p, snap, model);
+        let now = Instant::now();
+        let day = utc_day(now_unix_ms() / 1000);
+        let mut q = self.quota.lock().unwrap_or_else(|e| e.into_inner());
+        let cutoff = now - Duration::from_secs(60);
+        let list = q.rpm_window.entry(q_key.clone()).or_default();
+        list.retain(|t| *t >= cutoff);
+        list.push(now);
+        let entry = q.daily_counts.entry(q_key).or_insert_with(|| (day.clone(), 0));
+        if entry.0 != day {
+            *entry = (day, 0);
+        }
+        entry.1 += 1;
+    }
+
+    /// Record prompt+completion tokens against the quota bucket and the
+    /// (provider, model) member key (Go `recordTokensAt`).
+    pub fn record_tokens(
+        &self,
+        snap: &CatalogSnapshot,
+        provider: &str,
+        model: &str,
+        prompt_tokens: i64,
+        completion_tokens: i64,
+    ) {
+        let total = prompt_tokens + completion_tokens;
+        if total <= 0 {
+            return;
+        }
+        let Some(p) = snap.provider_by_name(provider) else {
+            return;
+        };
+        let q_key = Self::quota_bucket_key(p, snap, model);
+        let m_key = Self::pool_member_key(provider, model);
+        let mut keys = vec![q_key];
+        if keys[0] != m_key {
+            keys.push(m_key);
+        }
+        let now = Instant::now();
+        let day = utc_day(now_unix_ms() / 1000);
+        let cutoff = now - Duration::from_secs(60);
+        let mut q = self.quota.lock().unwrap_or_else(|e| e.into_inner());
+        for key in keys {
+            let list = q.tpm_window.entry(key.clone()).or_default();
+            list.retain(|(t, _)| *t >= cutoff);
+            list.push((now, total));
+            let entry = q.daily_tokens.entry(key).or_insert_with(|| (day.clone(), 0));
+            if entry.0 != day {
+                *entry = (day.clone(), 0);
+            }
+            entry.1 += total;
+        }
+    }
+
+    /// Go `QuotaUsageSnapshot`: per-provider (provider mode) or per-model
+    /// (model mode) used/limit rows for every configured provider.
+    pub fn quota_usage_snapshot(&self, snap: &CatalogSnapshot) -> Vec<serde_json::Value> {
+        let now = Instant::now();
+        let now_ms = now_unix_ms();
+        let day = utc_day(now_ms / 1000);
+        let cutoff = now - Duration::from_secs(60);
+        let mut out = Vec::new();
+        let mut q = self.quota.lock().unwrap_or_else(|e| e.into_inner());
+        for p in snap.providers() {
+            let name = snap.provider_name(p).to_string();
+            let mode = if snap.arena_str(p.quota_mode).eq_ignore_ascii_case("model") {
+                "model"
+            } else {
+                "provider"
+            };
+            if mode == "model" {
+                let mut models: Vec<String> = snap
+                    .models_for_provider(&name)
+                    .iter()
+                    .map(|m| snap.model_id(m).to_string())
+                    .collect();
+                if models.is_empty() {
+                    models = p
+                        .model_quotas
+                        .iter()
+                        .map(|(k, _)| snap.arena_str(*k).to_string())
+                        .collect();
+                    models.sort();
+                }
+                for m in models {
+                    let m = m.trim().to_string();
+                    if m.is_empty() {
+                        continue;
+                    }
+                    let key = Self::quota_bucket_key(p, snap, &m);
+                    let spec = Self::effective_quota_spec(p, snap, &m);
+                    let mut row = quota_row(&name, Some(&m), mode, spec, &mut q, &key, &day, cutoff, now_ms);
+                    row["provider"] = serde_json::Value::String(name.clone());
+                    out.push(row);
+                }
+                continue;
+            }
+            // Provider mode: sum over every model bucket key on the provider.
+            let mut keys: Vec<String> = Vec::new();
+            for m in snap.models_for_provider(&name) {
+                let id = snap.model_id(m);
+                if id.trim().is_empty() {
+                    continue;
+                }
+                let k = Self::quota_bucket_key(p, snap, id);
+                if !keys.contains(&k) {
+                    keys.push(k);
+                }
+            }
+            if keys.is_empty() {
+                keys.push(Self::pool_member_key(&name, ""));
+            }
+            let mut row = quota_row(
+                &name,
+                None,
+                mode,
+                p.quota_spec.as_ref(),
+                &mut q,
+                &keys[0],
+                &day,
+                cutoff,
+                now_ms,
+            );
+            if keys.len() > 1 {
+                let (rpm, rpd, tpm, tpd) = sum_usage(&mut q, &keys, &day, cutoff);
+                row["rpm_used"] = serde_json::json!(rpm);
+                row["rpd_used"] = serde_json::json!(rpd);
+                row["tpm_used"] = serde_json::json!(tpm);
+                row["tpd_used"] = serde_json::json!(tpd);
+            }
+            out.push(row);
+        }
+        out
+    }
+}
+
+/// UTC day key `YYYY-MM-DD` for an epoch-seconds timestamp.
+fn utc_day(epoch_secs: i64) -> String {
+    let (y, mo, d, _, _, _) = crate::metrics::civil_from_epoch(epoch_secs);
+    format!("{y:04}-{mo:02}-{d:02}")
+}
+
+/// Pruned counters for one bucket key: (rpm, rpd, tpm, tpd, earliest rpm ms).
+fn usage_for_key(
+    q: &mut QuotaCounters,
+    key: &str,
+    day: &str,
+    cutoff: Instant,
+) -> (i64, i64, i64, i64, Option<i64>) {
+    let now_ms = now_unix_ms();
+    let rpm_list = q.rpm_window.entry(key.to_string()).or_default();
+    rpm_list.retain(|t| *t >= cutoff);
+    let rpm = rpm_list.len() as i64;
+    let earliest_rpm = rpm_list.first().map(|t| {
+        let elapsed = Instant::now().saturating_duration_since(*t).as_millis() as i64;
+        now_ms - elapsed
+    });
+    let rpd = q
+        .daily_counts
+        .get(key)
+        .filter(|(d, _)| d == day)
+        .map(|(_, c)| *c)
+        .unwrap_or(0);
+    let tpm_list = q.tpm_window.entry(key.to_string()).or_default();
+    tpm_list.retain(|(t, _)| *t >= cutoff);
+    let tpm: i64 = tpm_list.iter().map(|(_, n)| *n).sum();
+    let tpd = q
+        .daily_tokens
+        .get(key)
+        .filter(|(d, _)| d == day)
+        .map(|(_, c)| *c)
+        .unwrap_or(0);
+    (rpm, rpd, tpm, tpd, earliest_rpm)
+}
+
+/// Summed counters across several bucket keys (provider mode).
+fn sum_usage(
+    q: &mut QuotaCounters,
+    keys: &[String],
+    day: &str,
+    cutoff: Instant,
+) -> (i64, i64, i64, i64) {
+    let (mut rpm, mut rpd, mut tpm, mut tpd) = (0, 0, 0, 0);
+    for k in keys {
+        let (a, b, c, d, _) = usage_for_key(q, k, day, cutoff);
+        rpm += a;
+        rpd += b;
+        tpm += c;
+        tpd += d;
+    }
+    (rpm, rpd, tpm, tpd)
+}
+
+/// Build one Go-shaped `ProviderQuotaUsage` row from the live counters.
+#[allow(clippy::too_many_arguments)]
+fn quota_row(
+    provider: &str,
+    model: Option<&str>,
+    mode: &str,
+    spec: Option<&crate::catalog::QuotaSpec>,
+    q: &mut QuotaCounters,
+    key: &str,
+    day: &str,
+    cutoff: Instant,
+    now_ms: i64,
+) -> serde_json::Value {
+    let (rpm, rpd, tpm, tpd, earliest_rpm) = usage_for_key(q, key, day, cutoff);
+    let (rpm_limit, rpd_limit, tpm_limit, tpd_limit) = spec
+        .map(|s| (s.rpm, s.rpd, s.tpm, s.tpd))
+        .unwrap_or((0, 0, 0, 0));
+    let mut row = serde_json::json!({
+        "provider": provider,
+        "mode": mode,
+        "rpm_used": rpm,
+        "rpd_used": rpd,
+        "tpm_used": tpm,
+        "tpd_used": tpd,
+    });
+    if let Some(m) = model {
+        row["model"] = serde_json::Value::String(m.to_string());
+    }
+    if rpm_limit > 0 {
+        row["rpm_limit"] = serde_json::json!(rpm_limit);
+    }
+    if rpd_limit > 0 {
+        row["rpd_limit"] = serde_json::json!(rpd_limit);
+    }
+    if tpm_limit > 0 {
+        row["tpm_limit"] = serde_json::json!(tpm_limit);
+    }
+    if tpd_limit > 0 {
+        row["tpd_limit"] = serde_json::json!(tpd_limit);
+    }
+    if let Some(earliest) = earliest_rpm {
+        let rem = 60_000 - now_ms.saturating_sub(earliest);
+        if rem > 0 {
+            row["rpm_reset_ms"] = serde_json::json!(rem);
+        }
+    }
+    let day_ms = 86_400_000i64;
+    let daily_reset = day_ms - (now_ms % day_ms);
+    if daily_reset > 0 {
+        row["daily_reset_ms"] = serde_json::json!(daily_reset);
+    }
+    row
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -509,6 +1428,9 @@ fn model_disabled_on_provider(
     let Some(m) = model_entry(snap, p, matched).or_else(|| model_entry(snap, p, requested)) else {
         return false;
     };
+    if !m.has_health {
+        return m.disabled;
+    }
     m.disabled || !m.available
 }
 
@@ -659,6 +1581,56 @@ fn candidate_from_provider(
     }
 }
 
+/// Go `filterCandidatesByFreeMode`: narrows an "any provider" route target
+/// by `free_mode` ("model" = actually free model, "provider" = provider free toggle).
+fn filter_candidates_by_free_mode(
+    snap: &CatalogSnapshot,
+    cands: Vec<Candidate>,
+    free_mode: &str,
+) -> Vec<Candidate> {
+    let fm = free_mode.trim().to_ascii_lowercase();
+    if fm.is_empty() {
+        return cands;
+    }
+    cands
+        .into_iter()
+        .filter(|c| {
+            let Some(p) = snap.provider_by_name(&c.provider) else {
+                return false;
+            };
+            match fm.as_str() {
+                crate::routes::FREE_MODE_PROVIDER => p.free == Some(true),
+                crate::routes::FREE_MODE_MODEL => {
+                    // Check explicit per-model override first (case-insensitive)
+                    let models = &snap.models()[p.model_range.clone()];
+                    if let Some(m) = models
+                        .iter()
+                        .find(|m| snap.model_id(m).eq_ignore_ascii_case(&c.model))
+                    {
+                        if let Some(explicit) = m.model_free {
+                            return explicit;
+                        }
+                        if c.model.to_ascii_lowercase().contains("free") {
+                            return true;
+                        }
+                        if m.has_price {
+                            let inp = m.input_per_1m.unwrap_or(0.0);
+                            let out = m.output_per_1m.unwrap_or(0.0);
+                            return m.input_per_1m.is_some()
+                                && m.output_per_1m.is_some()
+                                && inp == 0.0
+                                && out == 0.0;
+                        }
+                        return false;
+                    }
+                    c.model.to_ascii_lowercase().contains("free")
+                }
+                _ => true,
+            }
+        })
+        .collect()
+}
+
 fn expand_route(
     snap: &CatalogSnapshot,
     state: &RouterState,
@@ -762,6 +1734,9 @@ fn expand_route(
             }
             let mut cands = find_candidates_for_model(snap, target_model, no_fallback);
             if !cands.is_empty() {
+                cands = filter_candidates_by_free_mode(snap, cands, &t.free_mode);
+            }
+            if !cands.is_empty() {
                 apply_policy(state, cfg, &mut cands, affinity_key);
                 cooldown_sort(state, &mut cands);
                 for c in cands {
@@ -841,58 +1816,9 @@ fn primary_route_candidate(
         }
     }
 
-    // Rank active providers' first verified chat model. Prefer preferred
-    // model if it is verified, otherwise lowest latency then catalog order.
-    let mut best: Option<(i64, Candidate)> = None;
-    let active = snap.active_provider_names();
-    for name in active {
-        let Some(p) = snap.provider_by_name(name) else {
-            continue;
-        };
-        if !provider_active(snap, p)
-            || !provider_has_credentials(snap, p)
-            || state.is_frozen(snap.provider_name(p))
-        {
-            continue;
-        }
-        let models = snap.models_for_provider(snap.provider_name(p));
-        for m in models {
-            let mid = snap.model_id(m);
-            if m.disabled
-                || !m.available
-                || !is_chat_capable_model_name(mid)
-                || state.cooldown_remaining(snap.provider_name(p), mid) > Duration::ZERO
-            {
-                continue;
-            }
-            if !preferred_model.is_empty()
-                && !preferred_model.eq_ignore_ascii_case("auto")
-                && !mid.eq_ignore_ascii_case(preferred_model)
-            {
-                continue;
-            }
-            let latency = if m.latency_ms > 0 { m.latency_ms } else { i64::MAX / 2 };
-            let cand = candidate_from_provider(snap, p, mid);
-            let better = match &best {
-                None => true,
-                Some((bl, bc)) => {
-                    latency < *bl
-                        || (latency == *bl && cand.provider == bc.provider
-                            && cand.model < bc.model)
-                }
-            };
-            if better {
-                best = Some((latency, cand));
-                break;
-            }
-        }
-    }
-
-    let Some((_, primary)) = best else {
-        // Fall back to any active verified chat model if preferred diffused.
-        if !preferred_model.is_empty() && !preferred_model.eq_ignore_ascii_case("auto") {
-            return primary_route_candidate(snap, state, cfg, "", affinity_key);
-        }
+    // Rank all active verified chat models using Go's scoreMemberAt/poolChoiceBetter algorithm.
+    let ranked = state.preview_auto_pool(snap, preferred_model);
+    let Some((primary, _, _)) = ranked.into_iter().next() else {
         return Vec::new();
     };
     ordered.push(primary.clone());
@@ -1067,7 +1993,7 @@ pub fn resolve_candidates(
 mod tests {
     use super::*;
     use crate::catalog::{
-        ModelHealth, ProviderRow, ProviderSettingsPayload, RouteData, RouteTargetData,
+        ModelHealth, ProviderRow, ProviderSettingsPayload, QuotaSpec, RouteData, RouteTargetData,
     };
 
     fn provider(name: &str, models: &[&str]) -> ProviderRow {
@@ -1106,6 +2032,7 @@ mod tests {
                 targets: vec![RouteTargetData {
                     provider: "p1".into(),
                     model: "m1".into(),
+                    free_mode: String::new(),
                     route: String::new(),
                     enabled: true,
                 }],
@@ -1118,6 +2045,7 @@ mod tests {
                 targets: vec![RouteTargetData {
                     provider: String::new(),
                     model: String::new(),
+                    free_mode: String::new(),
                     route: "leaf".into(),
                     enabled: true,
                 }],
@@ -1130,6 +2058,7 @@ mod tests {
                 targets: vec![RouteTargetData {
                     provider: String::new(),
                     model: String::new(),
+                    free_mode: String::new(),
                     route: "mid".into(),
                     enabled: true,
                 }],
@@ -1143,12 +2072,14 @@ mod tests {
                     RouteTargetData {
                         provider: "p2".into(),
                         model: "m2".into(),
+                        free_mode: String::new(),
                         route: String::new(),
                         enabled: true,
                     },
                     RouteTargetData {
                         provider: "p3".into(),
                         model: "m3".into(),
+                        free_mode: String::new(),
                         route: String::new(),
                         enabled: true,
                     },
@@ -1207,6 +2138,7 @@ mod tests {
             targets: vec![RouteTargetData {
                 provider: String::new(),
                 model: String::new(),
+                free_mode: String::new(),
                 route: "b".into(),
                 enabled: true,
             }],
@@ -1220,12 +2152,14 @@ mod tests {
                 RouteTargetData {
                     provider: String::new(),
                     model: String::new(),
+                    free_mode: String::new(),
                     route: "a".into(),
                     enabled: true,
                 },
                 RouteTargetData {
                     provider: "p2".into(),
                     model: "m2".into(),
+                    free_mode: String::new(),
                     route: String::new(),
                     enabled: true,
                 },
@@ -1372,5 +2306,535 @@ mod tests {
         let c = resolve_candidates(&snap, &st, &cfg, "auto", None, false, "").unwrap();
         assert_eq!(c[0].provider, "p1");
         assert_eq!(c[0].model, "m1");
+    }
+
+    #[test]
+    fn auto_pool_scoring_matches_go_bonuses_and_penalties() {
+        let mut p1 = provider("slow", &["m-slow"]);
+        p1.settings.model_status.insert(
+            "m-slow".into(),
+            ModelHealth { available: true, latency_ms: 4000, ..Default::default() },
+        );
+        let mut p2 = provider("credits", &["m-credits"]);
+        p2.settings.quota_spec = Some(QuotaSpec {
+            quota_type: "credits".into(),
+            ..Default::default()
+        });
+        let p3 = provider("fast", &["m-fast"]);
+        let snap = CatalogSnapshot::build(
+            vec![p1, p2, p3],
+            vec!["slow".into(), "credits".into(), "fast".into()],
+            Vec::new(),
+        );
+        let st = RouterState::new();
+        let ranked = st.preview_auto_pool(&snap, "");
+        assert_eq!(ranked[0].0.provider, "fast");
+        assert_eq!(ranked[1].0.provider, "credits");
+        assert_eq!(ranked[2].0.provider, "slow");
+        let ranked_pref = st.preview_auto_pool(&snap, "m-credits");
+        assert_eq!(ranked_pref[0].0.provider, "credits");
+    }
+
+    fn quota_provider(name: &str, models: &[&str], spec: Option<QuotaSpec>) -> ProviderRow {
+        let mut row = provider(name, models);
+        row.settings.quota_spec = spec;
+        row
+    }
+
+    fn snap_of(rows: Vec<ProviderRow>) -> CatalogSnapshot {
+        let names: Vec<String> = rows.iter().map(|r| r.name.clone()).collect();
+        CatalogSnapshot::build(rows, names, Vec::new())
+    }
+
+    /// Mirrors Go `TestTokenCountersAndQuotaSnapshotProviderMode`: provider-mode
+    /// rows sum RPM/RPD/TPM/TPD across the provider's model buckets and carry
+    /// the configured limits plus a daily reset hint.
+    /// Go `Router.FrozenProviders` shape: objects with provider, remaining_ms,
+    /// until_unix_ms, reason, level (label only when set), and inactive
+    /// providers omitted.
+    #[test]
+    fn frozen_provider_statuses_are_go_shaped() {
+        let snap = snap_of(vec![provider("p1", &["m1"]), provider("p2", &["m2"])]);
+        let st = RouterState::new();
+        // Two 429s escalate to ladder level 1 (5m freeze).
+        st.record_rate_limit("p1", "m1");
+        st.record_rate_limit("p1", "m1");
+        assert!(st.is_frozen("p1"));
+        let rows = st.frozen_provider_statuses(&snap);
+        assert_eq!(rows.len(), 1, "only the frozen provider: {rows:?}");
+        let r = &rows[0];
+        assert_eq!(r["provider"], "p1");
+        assert!(r["remaining_ms"].as_i64().unwrap() > 0, "{r}");
+        assert!(r["until_unix_ms"].as_i64().unwrap() > 0, "{r}");
+        assert_eq!(r["reason"], "rate_limit");
+        assert_eq!(r["level"], 1);
+        assert!(r.get("label").is_none(), "empty label omitted: {r}");
+        // Unfreezing clears the row.
+        st.unfreeze_provider("p1");
+        assert!(st.frozen_provider_statuses(&snap).is_empty());
+    }
+
+    /// Inactive providers are omitted from the frozen status list (Go
+    /// `FrozenProviders` filters by the active set).
+    #[test]
+    fn frozen_provider_statuses_skip_inactive_providers() {
+        let snap = CatalogSnapshot::build_with_active(
+            vec![provider("p1", &["m1"]), provider("p2", &["m2"])],
+            Some(vec!["p1".into()]),
+            Vec::new(),
+        );
+        let st = RouterState::new();
+        st.record_rate_limit("p2", "m2");
+        st.record_rate_limit("p2", "m2");
+        assert!(st.is_frozen("p2"));
+        assert!(
+            st.frozen_provider_statuses(&snap).is_empty(),
+            "inactive p2 must not appear"
+        );
+    }
+
+    #[test]
+    fn quota_snapshot_provider_mode_counts_tokens() {
+        let snap = snap_of(vec![quota_provider(
+            "p1",
+            &["m1", "m2"],
+            Some(QuotaSpec {
+                rpm: 60,
+                rpd: 1000,
+                tpm: 10000,
+                tpd: 100000,
+                ..Default::default()
+            }),
+        )]);
+        let st = RouterState::new();
+        st.record_tokens(&snap, "p1", "m1", 100, 50);
+        st.record_tokens(&snap, "p1", "m2", 200, 25);
+        let usage = st.quota_usage_snapshot(&snap);
+        assert_eq!(usage.len(), 1, "one provider row: {usage:?}");
+        let u = &usage[0];
+        assert_eq!(u["provider"], "p1");
+        assert_eq!(u["mode"], "provider");
+        assert!(u.get("model").is_none(), "provider mode has no model: {u}");
+        assert_eq!(u["tpm_used"], 375);
+        assert_eq!(u["tpd_used"], 375);
+        assert_eq!(u["rpm_limit"], 60);
+        assert_eq!(u["rpd_limit"], 1000);
+        assert_eq!(u["tpm_limit"], 10000);
+        assert_eq!(u["tpd_limit"], 100000);
+        assert!(u["daily_reset_ms"].as_i64().unwrap() > 0, "daily reset hint: {u}");
+    }
+
+    /// Mirrors Go `TestTokenCountersAndQuotaSnapshotModelMode`: one row per
+    /// model with per-model limits (absent limits are omitted, not zeroed).
+    #[test]
+    fn quota_snapshot_model_mode_per_model_rows() {
+        let mut row = quota_provider("p1", &["m1", "m2"], None);
+        row.settings.quota_mode = "model".into();
+        row.settings.model_quotas.insert(
+            "m1".into(),
+            QuotaSpec {
+                tpm: 1000,
+                tpd: 5000,
+                ..Default::default()
+            },
+        );
+        let snap = snap_of(vec![row]);
+        let st = RouterState::new();
+        st.record_tokens(&snap, "p1", "m1", 100, 50);
+        st.record_tokens(&snap, "p1", "m2", 7, 3);
+        let usage = st.quota_usage_snapshot(&snap);
+        assert_eq!(usage.len(), 2, "per-model rows: {usage:?}");
+        assert_eq!(usage[0]["model"], "m1");
+        assert_eq!(usage[0]["mode"], "model");
+        assert_eq!(usage[0]["tpm_used"], 150);
+        assert_eq!(usage[0]["tpm_limit"], 1000);
+        assert_eq!(usage[1]["model"], "m2");
+        assert_eq!(usage[1]["tpm_used"], 10);
+        assert!(usage[1].get("tpm_limit").is_none(), "no limit for m2: {}", usage[1]);
+    }
+
+    /// Dispatched requests count toward RPM/RPD (Go `acquireLease`).
+    #[test]
+    fn quota_snapshot_counts_dispatched_requests() {
+        let snap = snap_of(vec![quota_provider(
+            "p1",
+            &["m1"],
+            Some(QuotaSpec {
+                rpm: 10,
+                rpd: 100,
+                ..Default::default()
+            }),
+        )]);
+        let st = RouterState::new();
+        st.record_request(&snap, "p1", "m1");
+        st.record_request(&snap, "p1", "m1");
+        let usage = st.quota_usage_snapshot(&snap);
+        assert_eq!(usage[0]["rpm_used"], 2);
+        assert_eq!(usage[0]["rpd_used"], 2);
+        assert!(usage[0]["rpm_reset_ms"].as_i64().unwrap() > 0, "rpm reset hint: {}", usage[0]);
+    }
+
+    /// Tokens recorded under a shared `pool_key` bucket aggregate into one
+    /// provider row (Go `quotaBucketKey` pool_key precedence).
+    #[test]
+    fn quota_snapshot_honors_pool_key() {
+        let snap = snap_of(vec![quota_provider(
+            "p1",
+            &["m1", "m2"],
+            Some(QuotaSpec {
+                pool_key: "shared-pool".into(),
+                tpm: 5000,
+                ..Default::default()
+            }),
+        )]);
+        let st = RouterState::new();
+        st.record_tokens(&snap, "p1", "m1", 10, 5);
+        st.record_tokens(&snap, "p1", "m2", 20, 5);
+        let usage = st.quota_usage_snapshot(&snap);
+        assert_eq!(usage.len(), 1);
+        assert_eq!(usage[0]["tpm_used"], 40, "shared pool bucket: {}", usage[0]);
+    }
+
+    #[test]
+    fn payment_required_402_freezes_24h_persists_and_clears() {
+        let dir = std::env::temp_dir().join(format!("lrt-402-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = Arc::new(StoragePool::open(&dir.join("gateway.db")).unwrap());
+        let snap = snap_of(vec![provider("p1", &["m1", "m2"])]);
+
+        let st = RouterState::with_storage(Arc::clone(&pool));
+        let mut counted = HashSet::new();
+        st.record_exec_failure(
+            "p1",
+            "openai_compatible",
+            "https://inference.ai.exchange/v1",
+            "m1",
+            402,
+            "upstream HTTP 402: your balance will not cover this job",
+            None,
+            &mut counted,
+        );
+        assert!(st.is_frozen("p1"));
+        assert!(st.cooldown_remaining("p1", "m2") > Duration::from_secs(500), "402 must cool sibling models");
+        let statuses = st.frozen_provider_statuses(&snap);
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0]["reason"], FREEZE_REASON_PAYMENT_REQUIRED);
+        assert!(statuses[0]["remaining_ms"].as_i64().unwrap() > 23 * 3600 * 1000);
+
+        // Survives restart via SQLite provider_freezes.
+        drop(st);
+        let st2 = RouterState::with_storage(Arc::clone(&pool));
+        assert!(st2.is_frozen("p1"));
+        assert_eq!(st2.frozen_provider_statuses(&snap)[0]["reason"], FREEZE_REASON_PAYMENT_REQUIRED);
+
+        // Success or manual unfreeze lifts it.
+        st2.record_success("p1", "m1");
+        assert!(!st2.is_frozen("p1"));
+        assert!(st2.cooldown_remaining("p1", "m2").is_zero());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auth_401_403_provider_wide_cooldown_preserves_model_reliability() {
+        let st = RouterState::new();
+        let mut counted = HashSet::new();
+        st.record_exec_failure(
+            "badkey",
+            "openai_compatible",
+            "https://api.example.com/v1",
+            "m1",
+            401,
+            "HTTP 401 Unauthorized: invalid_api_key",
+            None,
+            &mut counted,
+        );
+        assert!(st.cooldown_remaining("badkey", "m2") >= Duration::from_secs(9 * 60));
+        assert_eq!(st.reliability_at("badkey", "m1"), 1.0, "provider-wide 401 must not poison model reliability");
+        assert!(!st.is_frozen("badkey"));
+
+        st.unfreeze_provider("badkey");
+        assert!(st.cooldown_remaining("badkey", "m2").is_zero());
+    }
+
+    #[test]
+    fn model_scoped_410_405_5xx_transport_leave_siblings_healthy() {
+        let st = RouterState::new();
+        for (prov, status, msg, min_cd) in [
+            ("p410", 410, "HTTP 410 Gone", Duration::from_secs(29 * 60)),
+            ("p404", 404, "model_not_found", Duration::from_secs(29 * 60)),
+            ("p405", 405, "HTTP 405 Method Not Allowed", Duration::from_secs(19)),
+            ("p503", 503, "HTTP 503 Service Unavailable", Duration::from_secs(19)),
+            ("pnet", 0, "connection refused", Duration::from_secs(29)),
+        ] {
+            let mut counted = HashSet::new();
+            st.record_exec_failure(
+                prov,
+                "openai_compatible",
+                "https://api.example.com/v1",
+                "bad-model",
+                status,
+                msg,
+                None,
+                &mut counted,
+            );
+            assert!(st.cooldown_remaining(prov, "bad-model") >= min_cd, "{prov} {status}");
+            assert!(st.cooldown_remaining(prov, "healthy-sibling").is_zero(), "{prov} {status}");
+            assert!(!st.is_frozen(prov));
+        }
+    }
+
+    #[test]
+    fn cooldown_never_shortened_by_shorter_error() {
+        let st = RouterState::new();
+        let mut c1 = HashSet::new();
+        st.record_exec_failure(
+            "p1",
+            "openai_compatible",
+            "https://api.example.com/v1",
+            "m1",
+            410,
+            "HTTP 410 Gone",
+            None,
+            &mut c1,
+        );
+        let mut c2 = HashSet::new();
+        st.record_exec_failure(
+            "p1",
+            "openai_compatible",
+            "https://api.example.com/v1",
+            "m1",
+            503,
+            "HTTP 503",
+            None,
+            &mut c2,
+        );
+        assert!(st.cooldown_remaining("p1", "m1") >= Duration::from_secs(29 * 60));
+    }
+
+    #[test]
+    fn local_provider_exempt_from_freeze_and_capped_at_5s() {
+        for url in [
+            "http://127.0.0.1:11434/v1",
+            "http://localhost:1234/v1",
+            "http://192.168.1.50:8080/v1",
+            "http://10.0.0.2:8000/v1",
+            "http://host.docker.internal:11434/v1",
+        ] {
+            assert!(is_local_provider_url(url), "expected local: {url}");
+        }
+        assert!(!is_local_provider_url("https://api.openai.com/v1"));
+        assert!(!is_local_provider_url("https://inference.ai.exchange/v1"));
+
+        let st = RouterState::new();
+        let mut counted = HashSet::new();
+        st.record_exec_failure(
+            "ollama",
+            "openai_compatible",
+            "http://127.0.0.1:11434/v1",
+            "llama3",
+            402,
+            "HTTP 402 payment required",
+            None,
+            &mut counted,
+        );
+        assert!(!st.is_frozen("ollama"));
+        assert!(st.cooldown_remaining("ollama", "llama3") <= LOCAL_ENDPOINT_COOLDOWN);
+        assert!(st.cooldown_remaining("ollama", "other-local").is_zero());
+    }
+
+    #[test]
+    fn non_retryable_client_errors_never_cool_or_freeze() {
+        let st = RouterState::new();
+        let mut counted = HashSet::new();
+        for msg in [
+            "HTTP 400: context_length exceeded",
+            "HTTP 400: content_filter blocked",
+            "HTTP 429: blocked prompt safety",
+            "HTTP 400: too many tokens",
+        ] {
+            st.record_exec_failure(
+                "p1",
+                "openai_compatible",
+                "https://api.example.com/v1",
+                "m1",
+                400,
+                msg,
+                None,
+                &mut counted,
+            );
+        }
+        assert!(!st.is_frozen("p1"));
+        assert!(st.cooldown_remaining("p1", "m1").is_zero());
+        assert_eq!(st.reliability_at("p1", "m1"), 1.0);
+    }
+
+    #[test]
+    fn daily_quota_direct_freeze_and_retry_after_2m_freeze() {
+        let d_utc = next_daily_quota_reset_duration("openai_compatible", 1_700_000_000);
+        let d_goog = next_daily_quota_reset_duration("google_ai_studio", 1_700_000_000);
+        assert!(d_utc >= MIN_DAILY_QUOTA_RESET_DUR && d_utc <= FREEZE_AFTER_429);
+        assert!(d_goog >= MIN_DAILY_QUOTA_RESET_DUR && d_goog <= FREEZE_AFTER_429);
+        assert_ne!(d_utc, d_goog);
+
+        let snap = snap_of(vec![provider("g1", &["m1"]), provider("o1", &["m1"])]);
+        let st = RouterState::new();
+        let mut c1 = HashSet::new();
+        st.record_exec_failure(
+            "g1",
+            "google_ai_studio",
+            "https://generativelanguage.googleapis.com/v1beta",
+            "m1",
+            429,
+            "RESOURCE_EXHAUSTED: exceeded your daily quota limit",
+            None,
+            &mut c1,
+        );
+        assert!(st.is_frozen("g1"));
+        let fs = st.frozen_provider_statuses(&snap);
+        assert_eq!(fs[0]["reason"], FREEZE_REASON_DAILY_QUOTA);
+
+        let mut c2 = HashSet::new();
+        st.record_exec_failure(
+            "o1",
+            "openai_compatible",
+            "https://api.openai.com/v1",
+            "m1",
+            429,
+            "HTTP 429 too many requests",
+            Some(Duration::from_secs(300)),
+            &mut c2,
+        );
+        assert!(st.is_frozen("o1"));
+        assert!(st.frozen_retry_after(&["o1".into()]) >= Duration::from_secs(290));
+    }
+
+    #[test]
+    fn reliability_and_in_flight_penalties_affect_auto_score() {
+        let snap = snap_of(vec![provider("a", &["m"]), provider("b", &["m"])]);
+        let st = Arc::new(RouterState::new());
+        let p_a = snap.provider_by_name("a").unwrap();
+        let p_b = snap.provider_by_name("b").unwrap();
+
+        let base_a = st.score_member(&snap, p_a, "m", 0, false);
+        assert_eq!(base_a, 100.0);
+
+        // In-flight burst on `a` applies -18 per request and clears on drop.
+        let guard = st.acquire_in_flight("a", "m");
+        assert_eq!(st.in_flight_count("a", "m"), 1);
+        assert_eq!(st.score_member(&snap, p_a, "m", 0, false), 82.0);
+        assert_eq!(st.preview_auto_pool(&snap, "")[0].0.provider, "b");
+        drop(guard);
+        assert_eq!(st.in_flight_count("a", "m"), 0);
+
+        // Failures lower reliability score on `a`.
+        let mut c = HashSet::new();
+        st.record_exec_failure("a", "openai_compatible", "https://api.example.com/v1", "m", 500, "HTTP 500", None, &mut c);
+        assert!(st.reliability_at("a", "m") < 1.0);
+        assert!(st.score_member(&snap, p_a, "m", 0, false) < st.score_member(&snap, p_b, "m", 0, false));
+    }
+
+    #[test]
+    fn dual_mode_media_failure_is_strictly_model_scoped() {
+        let st = RouterState::new();
+        st.record_model_failure(
+            "dual",
+            "https://api.example.com/v1",
+            "imagen-3",
+            402,
+            "HTTP 402 payment required",
+            None,
+        );
+        assert!(!st.is_frozen("dual"), "dual-mode media 402 must not freeze chat provider");
+        assert!(st.cooldown_remaining("dual", "imagen-3") >= Duration::from_secs(9 * 60));
+        assert!(st.cooldown_remaining("dual", "gemini-2.5-pro").is_zero());
+    }
+
+    #[test]
+    fn route_target_free_modes_match_go_test() {
+        let mut p_free = provider("providerfree", &["shared"]);
+        p_free.settings.free = Some(true);
+        let mut p_model_free = provider("modelfree", &["shared"]);
+        p_model_free.settings.model_free.insert("shared".into(), true);
+        let mut p_paid = provider("paid", &["shared"]);
+        p_paid.settings.free = Some(true);
+        p_paid.settings.model_free.insert("shared".into(), false);
+        let p_any = provider("anyonly", &["shared"]);
+
+        let base_cfg = DeviceConfig {
+            host: "127.0.0.1".into(),
+            port: "18499".into(),
+            proxy_url: String::new(),
+            db_path: String::new(),
+            api_key: String::new(),
+            default_model: "auto".into(),
+            fallback_model: String::new(),
+            active_providers: Some(vec!["anyonly".into(), "providerfree".into(), "modelfree".into(), "paid".into()]),
+            affinity_policy: "priority".into(),
+            allow_lan: false,
+            auto_fallback: Some(true),
+            log_retention_days: Some(365),
+            verbose_logging: false,
+            launch_at_login: None,
+            minimize_to_tray: None,
+            setup_completed: true,
+            routes: Vec::new(),
+        };
+
+        for (free_mode, want) in [
+            ("", vec!["anyonly", "providerfree", "modelfree", "paid"]),
+            ("model", vec!["modelfree"]),
+            ("provider", vec!["providerfree", "paid"]),
+        ] {
+            let route = RouteData {
+                id: format!("r-{free_mode}"),
+                description: String::new(),
+                strategy: "priority".into(),
+                enabled: true,
+                targets: vec![RouteTargetData {
+                    provider: String::new(),
+                    model: "shared".into(),
+                    free_mode: free_mode.into(),
+                    route: String::new(),
+                    enabled: true,
+                }],
+            };
+            let snap = CatalogSnapshot::build(
+                vec![p_any.clone(), p_free.clone(), p_model_free.clone(), p_paid.clone()],
+                vec!["anyonly".into(), "providerfree".into(), "modelfree".into(), "paid".into()],
+                vec![route.clone()],
+            );
+            let st = RouterState::new();
+            let got: Vec<String> = expand_route(&snap, &st, &base_cfg, &route, false, "")
+                .unwrap()
+                .into_iter()
+                .map(|c| c.provider)
+                .collect();
+            assert_eq!(got, want, "free_mode={free_mode:?}");
+        }
+    }
+
+    #[test]
+    fn counted_429_dedupes_multiple_attempts_on_same_provider() {
+        let st = RouterState::new();
+        let mut counted = HashSet::new();
+        st.record_exec_failure("p1", "openai_compatible", "https://api.example.com/v1", "m1", 429, "HTTP 429", None, &mut counted);
+        st.record_exec_failure("p1", "openai_compatible", "https://api.example.com/v1", "m2", 429, "HTTP 429", None, &mut counted);
+        assert!(!st.is_frozen("p1"), "two 429s in one request (same counted set) must count as 1 hit");
+
+        let mut counted2 = HashSet::new();
+        st.record_exec_failure("p1", "openai_compatible", "https://api.example.com/v1", "m1", 429, "HTTP 429", None, &mut counted2);
+        assert!(st.is_frozen("p1"), "second request 429 escalates to freeze");
+    }
+
+    #[test]
+    fn untested_model_allowed_on_custom_route_excluded_from_auto_pool() {
+        let mut untested = provider("p-untested", &["brand-new"]);
+        untested.settings.model_status.clear();
+        let snap = CatalogSnapshot::build(vec![untested], vec!["p-untested".into()], Vec::new());
+        let st = RouterState::new();
+        let p = snap.provider_by_name("p-untested").unwrap();
+        assert!(!model_disabled_on_provider(&snap, p, "brand-new", "brand-new"));
+        assert!(st.preview_auto_pool(&snap, "").is_empty(), "smart auto must exclude untested models");
     }
 }

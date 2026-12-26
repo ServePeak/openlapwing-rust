@@ -93,7 +93,7 @@ pub struct ProviderFull {
     pub quota_spec: Option<QuotaSpec>,
     #[serde(default, skip_serializing_if = "is_none_or_empty")]
     pub model_quotas: Option<BTreeMap<String, QuotaSpec>>,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(default, skip_serializing_if = "is_default_quota_mode")]
     pub quota_mode: String,
     #[serde(default, skip_serializing_if = "is_none_or_empty")]
     pub model_pricing: Option<BTreeMap<String, ModelPrice>>,
@@ -117,6 +117,10 @@ pub struct ProviderFull {
 
 fn is_zero_i64(v: &i64) -> bool {
     *v == 0
+}
+
+fn is_default_quota_mode(v: &String) -> bool {
+    v.is_empty() || v.eq_ignore_ascii_case("provider")
 }
 
 impl ProviderFull {
@@ -336,6 +340,8 @@ struct RouteTargetTomlIn {
     #[serde(default)]
     model: String,
     #[serde(default)]
+    free_mode: String,
+    #[serde(default)]
     route: String,
     #[serde(default)]
     enabled: Option<bool>,
@@ -368,6 +374,7 @@ impl From<RouteTomlIn> for RouteData {
                 .map(|t| RouteTargetData {
                     provider: t.provider.trim().to_string(),
                     model: t.model.trim().to_string(),
+                    free_mode: t.free_mode.trim().to_lowercase(),
                     route: t.route.trim().to_string(),
                     enabled: t.enabled.unwrap_or(true),
                 })
@@ -521,6 +528,8 @@ struct RouteTargetTomlOut {
     #[serde(skip_serializing_if = "String::is_empty")]
     model: String,
     #[serde(skip_serializing_if = "String::is_empty")]
+    free_mode: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     route: String,
     enabled: Option<bool>,
 }
@@ -635,6 +644,7 @@ pub fn save_config_toml(data_dir: &Path, cfg: &DeviceConfig) -> Result<(), Strin
                     .map(|t| RouteTargetTomlOut {
                         provider: t.provider.clone(),
                         model: t.model.clone(),
+                        free_mode: t.free_mode.clone(),
                         route: t.route.clone(),
                         enabled: Some(t.enabled),
                     })
@@ -948,7 +958,7 @@ mod tests {
             description: "d".into(),
             strategy: "priority".into(),
             enabled: true,
-            targets: vec![RouteTargetData { provider: "p".into(), model: "m".into(), route: String::new(), enabled: true }],
+            targets: vec![RouteTargetData { provider: "p".into(), model: "m".into(), free_mode: String::new(), route: String::new(), enabled: true }],
         }]);
         save_config_toml(&dir, &cfg).unwrap();
         let text = std::fs::read_to_string(dir.join("config.toml")).unwrap();

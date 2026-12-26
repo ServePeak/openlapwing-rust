@@ -217,11 +217,17 @@ fn routes_crud_and_models_pagination() {
         assert_eq!(status, 200);
         assert_eq!(v["routes"].as_array().unwrap().len(), 26);
 
-        // --- /api/models pagination ---
+        // --- /api/models: bare call matches Go full dual list; offset/limit enable pagination ---
         let (status, v) = get_json("/api/models");
         assert_eq!(status, 200);
+        assert_eq!(v["data"].as_array().unwrap().len(), 3678, "bare /api/models matches Go full list");
+        assert_eq!(v["models"].as_array().unwrap().len(), 3678, "bare /api/models includes Gemini models array");
+        assert_eq!(v["has_more"], false);
+
+        let (status, v) = get_json("/api/models?offset=0");
+        assert_eq!(status, 200);
         assert_eq!(v["total"], 3678);
-        assert_eq!(v["data"].as_array().unwrap().len(), 100, "default limit 100");
+        assert_eq!(v["data"].as_array().unwrap().len(), 100, "default limit 100 when paginated");
         assert_eq!(v["offset"], 0);
         assert_eq!(v["limit"], 100);
         assert_eq!(v["has_more"], true);

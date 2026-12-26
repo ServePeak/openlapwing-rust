@@ -261,6 +261,29 @@ fn is_admin_path(path: &str) -> bool {
     path == "/api/health" || path.starts_with("/api/")
 }
 
+fn unauthorized_response_for(path: &str) -> Response {
+    if matches!(
+        path,
+        "/v1/messages" | "/messages" | "/v1/messages/count_tokens" | "/messages/count_tokens"
+    ) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({
+                "type": "error",
+                "error": {
+                    "type": "authentication_error",
+                    "message": "Invalid API key"
+                }
+            })),
+        )
+            .into_response();
+    }
+    if path.starts_with("/v1beta/models/") {
+        return gemini_error(401, "UNAUTHENTICATED", "Invalid API key");
+    }
+    unauthorized_response()
+}
+
 fn is_catalog_path(path: &str) -> bool {
     path == "/v1/models"
         || path.starts_with("/v1/models/")
@@ -268,6 +291,14 @@ fn is_catalog_path(path: &str) -> bool {
         || path.starts_with("/v1beta/models/")
         || path == "/models"
         || path.starts_with("/models/")
+        || path == "/v1/chat/completions"
+        || path == "/chat/completions"
+        || path == "/v1/responses"
+        || path == "/responses"
+        || path == "/v1/messages"
+        || path == "/messages"
+        || path == "/v1/messages/count_tokens"
+        || path == "/messages/count_tokens"
 }
 
 /// Guard middleware mirroring Go outer handler (server.go:533-618) plus the
@@ -286,7 +317,7 @@ async fn guard_middleware(
     next: Next,
 ) -> Response {
     let method = req.method().clone();
-    let path = req.uri().path().to_string();
+    let path = normalize_proxy_path(req.uri().path());
     let query = req.uri().query().map(|s| s.to_string());
     let headers = req.headers().clone();
     let host = header_str(&headers, "host").unwrap_or("").to_string();
@@ -359,7 +390,7 @@ async fn guard_middleware(
                 query_param(query.as_deref(), "key").as_deref(),
             );
             if !allowed {
-                let mut resp = unauthorized_response();
+                let mut resp = unauthorized_response_for(&path);
                 add_cors_headers(&mut resp, origin_echo, origin_echo.is_some());
                 return resp;
             }
@@ -384,6 +415,93 @@ async fn track_inflight(
 
 /// Build the full axum router. Handlers are registered here; expansion in
 /// later M2 stages adds routes without touching main.rs.
+/// Exact mirror of Go's `normalizeProxyPath` (`internal/server/path_normalize.go:10`).
+pub fn normalize_proxy_path(p: &str) -> String {
+    let mut s = p.to_string();
+    while s.starts_with("/v1/v1") {
+        let rest = &s["/v1".len()..];
+        if rest == "/v1" || rest.starts_with("/v1/") {
+            s = rest.to_string();
+        } else {
+            break;
+        }
+    }
+    match s.as_str() {
+        "/v1/chat/completions/" | "/chat/completions/"
+        | "/v1/responses/" | "/responses/"
+        | "/v1/messages/" | "/messages/"
+        | "/v1/messages/count_tokens/" | "/messages/count_tokens/"
+        | "/v1/images/generations/"
+        | "/v1/audio/speech/"
+        | "/v1/audio/transcriptions/"
+        | "/v1/audio/music/"
+        | "/v1/videos/"
+        | "/v1/video/generations/"
+        | "/v1/models/"
+        | "/v1beta/models/"
+        | "/models/"
+        | "/mcp/" | "/mcp/lapwing/" | "/mcp/hub/" => {
+            s.pop();
+        }
+        _ => {}
+    }
+    s
+}
+
+async fn normalized_proxy_fallback(
+    State(state): State<ApiState>,
+    req: Request,
+) -> Response {
+    use futures_util::future::BoxFuture;
+    let orig_path = req.uri().path().to_string();
+    let normalized = normalize_proxy_path(&orig_path);
+    if normalized == orig_path {
+        return (StatusCode::NOT_FOUND, "404 page not found\n").into_response();
+    }
+    match normalized.as_str() {
+        "/v1/images/generations" => return crate::media::image_generations(State(state), req).await,
+        "/v1/audio/speech" => return crate::media::audio_speech(State(state), req).await,
+        "/v1/audio/transcriptions" => return crate::media::audio_transcriptions(State(state), req).await,
+        "/v1/audio/music" => return crate::media::audio_music(State(state), req).await,
+        "/v1/videos" | "/v1/video/generations" => return crate::media::videos_root(State(state), req).await,
+        _ => {}
+    }
+    let headers = req.headers().clone();
+    let method = req.method().clone();
+    let query_str = req.uri().query().map(|s| s.to_string());
+    let body = match axum::body::to_bytes(req.into_body(), 32 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err(_) => return json_error(413, "request body too large"),
+    };
+    let q_map: HashMap<String, String> = query_str
+        .as_deref()
+        .map(|q| {
+            q.split('&')
+                .filter_map(|pair| pair.split_once('='))
+                .map(|(k, v)| (percent_decode(k), percent_decode(v)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let fut: BoxFuture<'_, Response> = match normalized.as_str() {
+        "/v1/chat/completions" | "/chat/completions" => Box::pin(chat_completions(State(state), headers, body)),
+        "/v1/responses" | "/responses" => Box::pin(responses_inference(State(state), headers, body)),
+        "/v1/messages" | "/messages" => Box::pin(messages_inference(State(state), headers, body)),
+        "/v1/messages/count_tokens" | "/messages/count_tokens" => Box::pin(messages_count_tokens(State(state), body)),
+        "/v1/models" | "/models" => Box::pin(list_openai(State(state), Query(q_map))),
+        "/v1beta/models" => Box::pin(list_gemini(State(state), Query(q_map))),
+        p if p.starts_with("/v1/models/") => {
+            let id = p["/v1/models/".len()..].to_string();
+            Box::pin(single_openai(State(state), method, headers, Path(id), Query(q_map), body))
+        }
+        p if p.starts_with("/v1beta/models/") => {
+            let id = p["/v1beta/models/".len()..].to_string();
+            Box::pin(single_gemini(State(state), method, headers, Path(id), Query(q_map), body))
+        }
+        _ => return (StatusCode::NOT_FOUND, "404 page not found\n").into_response(),
+    };
+    fut.await
+}
+
 pub fn build_router(state: ApiState, tracker: Arc<ActivityTracker>) -> Router {
     Router::new()
         .route("/api/health", any(health))
@@ -411,6 +529,68 @@ pub fn build_router(state: ApiState, tracker: Arc<ActivityTracker>) -> Router {
         .route("/api/providers/models/status", any(crate::admin::api_provider_models_status))
         .route("/api/models/test", any(crate::admin::api_model_test))
         .route("/api/models/scores", any(crate::admin::api_model_scores))
+        // Agents API
+        .route("/api/agents", any(crate::agents::api_agents))
+        .route("/api/agents/apply", any(crate::agents::api_agent_apply))
+        .route("/api/agents/apply-provider", any(crate::agents::api_agent_apply_provider))
+        .route("/api/agents/config-only", any(crate::agents::api_agent_config_only))
+        .route("/api/agents/restore", any(crate::agents::api_agent_restore))
+        .route("/api/agents/test", any(crate::agents::api_agent_test))
+        .route("/api/agents/launch-terminal", any(crate::agents::api_agent_launch_terminal))
+        .route("/api/agents/mcp/status", any(crate::mcp::handle_api_mcp_agent_status))
+        .route("/api/agents/mcp/apply", any(crate::agents::api_agents_mcp_apply))
+        .route("/api/agents/mcp/remove", any(crate::agents::api_agents_mcp_remove))
+        // Misc admin API
+        .route("/api/providers/secret", any(crate::misc_api::api_providers_secret))
+        .route("/api/providers/gcp-local-adc", any(crate::misc_api::api_providers_gcp_local_adc))
+        .route("/api/ui/settings", any(crate::misc_api::api_ui_settings))
+        .route("/api/open-external", any(crate::misc_api::api_open_external))
+        .route("/api/clipboard", any(crate::misc_api::api_clipboard))
+        // MCP Server, Hub, Library, Templates & Registry
+        .route("/mcp", any(crate::mcp::handle_mcp))
+        .route("/mcp/lapwing", any(crate::mcp::handle_mcp))
+        .route("/api/mcp/rpc", any(crate::mcp::handle_mcp))
+        .route("/mcp/hub", any(crate::mcp::handle_mcp_hub))
+        .route("/api/mcp/library", any(crate::mcp::handle_api_mcp_library))
+        .route("/api/mcp/library/delete", any(crate::mcp::handle_api_mcp_library_delete))
+        .route("/api/mcp/library/toggle", any(crate::mcp::handle_api_mcp_library_toggle))
+        .route("/api/mcp/library/sync", any(crate::mcp::handle_api_mcp_library_sync))
+        .route("/api/mcp/library/resolve", any(crate::mcp::handle_api_mcp_library_resolve))
+        .route("/api/mcp/library/import", any(crate::mcp::handle_api_mcp_library_import))
+        .route("/api/mcp/library/add-hub", any(crate::mcp::handle_api_mcp_library_add_hub))
+        .route("/api/mcp/templates", any(crate::mcp::handle_api_mcp_templates))
+        .route("/api/mcp/registry/search", any(crate::mcp::handle_api_mcp_registry_search))
+        // Skills API
+        .route("/api/skills", any(crate::skills::handle_api_skills))
+        .route("/api/skills/toggle", any(crate::skills::handle_api_skills_toggle))
+        .route("/api/skills/relink", any(crate::skills::handle_api_skills_relink))
+        .route("/api/skills/search", any(crate::skills::handle_api_skills_search))
+        .route("/api/skills/preview", any(crate::skills::handle_api_skills_preview))
+        .route("/api/skills/install", any(crate::skills::handle_api_skills_install))
+        .route("/api/skills/update", any(crate::skills::handle_api_skills_update))
+        .route("/api/skills/uninstall", any(crate::skills::handle_api_skills_uninstall))
+        // Media Generation & Playground
+        .route("/api/playground/responses", any(playground_responses))
+        .route("/api/playground/chat", any(playground_chat))
+        .route("/v1/images/generations", any(crate::media::image_generations))
+        .route("/api/playground/images", any(crate::media::image_generations))
+        .route("/v1/audio/speech", any(crate::media::audio_speech))
+        .route("/api/playground/audio/speech", any(crate::media::audio_speech))
+        .route("/v1/audio/transcriptions", any(crate::media::audio_transcriptions))
+        .route("/api/playground/audio/transcriptions", any(crate::media::audio_transcriptions))
+        .route("/v1/audio/music", any(crate::media::audio_music))
+        .route("/api/playground/audio/music", any(crate::media::audio_music))
+        .route("/v1/videos", any(crate::media::videos_root))
+        .route("/v1/videos/{*rest}", any(crate::media::videos_by_path))
+        .route("/v1/video/generations", any(crate::media::videos_root))
+        .route("/v1/video/generations/{*rest}", any(crate::media::videos_by_path))
+        .route("/api/playground/videos", any(crate::media::videos_root))
+        .route("/api/playground/videos/{*rest}", any(crate::media::videos_by_path))
+        .route("/v1/tasks/{*rest}", any(crate::media::media_tasks_by_path))
+        .route("/api/playground/tasks/{*rest}", any(crate::media::media_tasks_by_path))
+        .route("/v1/media/{*path}", any(crate::media::serve_local_media))
+        .route("/api/media/{*path}", any(crate::media::serve_local_media))
+        .route("/api/media-tasks", any(crate::media::api_media_tasks))
         .route("/v1/chat/completions", any(chat_completions))
         .route("/chat/completions", any(chat_completions))
         .route("/v1/responses", any(responses_inference))
@@ -420,11 +600,15 @@ pub fn build_router(state: ApiState, tracker: Arc<ActivityTracker>) -> Router {
         .route("/v1/messages/count_tokens", any(messages_count_tokens))
         .route("/messages/count_tokens", any(messages_count_tokens))
         .route("/v1/models", any(list_openai))
+        .route("/v1/models/", any(list_openai))
         .route("/v1/models/{*id}", any(single_openai))
         .route("/v1beta/models", any(list_gemini))
+        .route("/v1beta/models/", any(list_gemini))
         .route("/v1beta/models/{*id}", any(single_gemini))
         .route("/models", any(list_openai))
+        .route("/models/", any(list_openai))
         .route("/models/{*id}", any(single_openai))
+        .fallback(normalized_proxy_fallback)
         .with_state(state.clone())
         .layer(middleware::from_fn_with_state(state, guard_middleware))
         .layer(middleware::from_fn_with_state(tracker, track_inflight))
@@ -433,6 +617,15 @@ pub fn build_router(state: ApiState, tracker: Arc<ActivityTracker>) -> Router {
 // ---------------------------------------------------------------------------
 // Health (extended in stage D with device-derived pending-restart fields)
 // ---------------------------------------------------------------------------
+
+pub fn go_arch_name() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        "x86" => "386",
+        other => other,
+    }
+}
 
 pub fn go_os_name() -> &'static str {
     match std::env::consts::OS {
@@ -484,7 +677,7 @@ async fn health(State(state): State<ApiState>) -> Json<HealthResponse> {
         listen_allow_lan: false,
         pending_restart,
         host_os: go_os_name(),
-        host_arch: std::env::consts::ARCH,
+        host_arch: go_arch_name(),
         version: state.version.clone(),
         channel: crate::version::version_channel(&state.version),
         commit: String::new(),
@@ -529,7 +722,7 @@ pub struct ModelEntryJson {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub available_providers: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub unavailable_providers: Option<Vec<String>>,
+    pub unavailable_providers: Option<Option<Vec<String>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub all_providers: Option<Vec<String>>,
     pub root: String,
@@ -688,6 +881,7 @@ fn exact_entry<'a>(snap: &'a CatalogSnapshot, p: &ProviderEntry, model_exact: &s
 pub struct RouteTargetStatusInternal {
     pub provider: String,
     pub model: String,
+    pub free_mode: String,
     pub route: String,
     pub enabled: bool,
     pub available: bool,
@@ -835,6 +1029,7 @@ fn verified_auto_pool_targets(snap: &CatalogSnapshot) -> Vec<RouteTargetStatusIn
             out.push(RouteTargetStatusInternal {
                 provider: pname.clone(),
                 model: trimmed.to_string(),
+                free_mode: String::new(),
                 route: String::new(),
                 enabled: true,
                 available: true,
@@ -971,6 +1166,33 @@ pub fn evaluate_routes_status(snap: &CatalogSnapshot) -> Vec<RouteStatusInternal
             by_lower.push((key, norm));
         }
     }
+    fn provider_matches_free_mode(
+        snap: &CatalogSnapshot,
+        p: &ProviderEntry,
+        model_id: &str,
+        free_mode: &str,
+    ) -> bool {
+        match free_mode.trim().to_ascii_lowercase().as_str() {
+            route_cfg::FREE_MODE_PROVIDER => p.free == Some(true),
+            route_cfg::FREE_MODE_MODEL => {
+                if let Some(m) = exact_entry(snap, p, model_id) {
+                    if let Some(explicit) = m.model_free {
+                        return explicit;
+                    }
+                    if model_id.to_ascii_lowercase().contains("free") {
+                        return true;
+                    }
+                    if m.has_price {
+                        return m.input_per_1m == Some(0.0) && m.output_per_1m == Some(0.0);
+                    }
+                    return false;
+                }
+                model_id.to_ascii_lowercase().contains("free")
+            }
+            _ => true,
+        }
+    }
+
     fn find_route<'a>(lower: &str, by_lower: &'a [(String, RouteData)]) -> Option<&'a RouteData> {
         by_lower.iter().rev().find(|(k, _)| k == lower).map(|(_, v)| v)
     }
@@ -1006,6 +1228,7 @@ pub fn evaluate_routes_status(snap: &CatalogSnapshot) -> Vec<RouteStatusInternal
             let mut ts = RouteTargetStatusInternal {
                 provider: t.provider.clone(),
                 model: t.model.clone(),
+                free_mode: t.free_mode.clone(),
                 route: t.route.trim().to_string(),
                 enabled: t.enabled,
                 available: false,
@@ -1044,6 +1267,9 @@ pub fn evaluate_routes_status(snap: &CatalogSnapshot) -> Vec<RouteStatusInternal
                             for p in candidates {
                                 let pname = snap.provider_name(p);
                                 if !snap.is_provider_active(pname) || !snap.provider_has_required_credentials(p) {
+                                    continue;
+                                }
+                                if !provider_matches_free_mode(snap, p, &leaf.model, &leaf.free_mode) {
                                     continue;
                                 }
                                 if let Some(exact) = provider_offers_model(snap, p, &leaf.model) {
@@ -1089,6 +1315,9 @@ pub fn evaluate_routes_status(snap: &CatalogSnapshot) -> Vec<RouteStatusInternal
                 for p in snap.providers() {
                     let pname = snap.provider_name(p);
                     if !snap.is_provider_active(pname) || !snap.provider_has_required_credentials(p) {
+                        continue;
+                    }
+                    if !provider_matches_free_mode(snap, p, &t.model, &t.free_mode) {
                         continue;
                     }
                     if let Some(exact) = provider_offers_model(snap, p, &t.model) {
@@ -1201,6 +1430,10 @@ fn build_route_entry(
                     format!("route:{}", t.route)
                 } else if !t.provider.is_empty() {
                     format!("{}/{}", t.provider, t.model)
+                } else if t.free_mode == route_cfg::FREE_MODE_MODEL {
+                    format!("really-free/{}", t.model)
+                } else if t.free_mode == route_cfg::FREE_MODE_PROVIDER {
+                    format!("any-free/{}", t.model)
                 } else {
                     t.model.clone()
                 }
@@ -1364,7 +1597,7 @@ fn build_agg_entry(
         owned_by: owner,
         providers: display_provs,
         available_providers: Some(avail_provs),
-        unavailable_providers: Some(unavail_provs),
+        unavailable_providers: if unavail_provs.is_empty() { Some(None) } else { Some(Some(unavail_provs)) },
         all_providers: Some(all_provs.clone()),
         root: id.clone(),
         description: desc,
@@ -1473,7 +1706,7 @@ async fn list_openai(State(state): State<ApiState>, Query(q): Query<HashMap<Stri
     let entries = collect_catalog_entries(&snap, show_all, now, &now_rfc);
     let first_id: Option<String> = entries.first().map(|e| e.json.id.clone());
     let last_id: Option<String> = entries.last().map(|e| e.json.id.clone());
-    let mut chunks: Vec<Bytes> = Vec::with_capacity(entries.len() + 2);
+    let mut chunks: Vec<Bytes> = Vec::with_capacity(entries.len() * 2 + 4);
     chunks.push(Bytes::from_static(b"{\"object\":\"list\",\"data\":["));
     for (i, e) in entries.iter().enumerate() {
         let mut s = String::new();
@@ -1481,6 +1714,15 @@ async fn list_openai(State(state): State<ApiState>, Query(q): Query<HashMap<Stri
             s.push(',');
         }
         s.push_str(&serde_json::to_string(&e.json).unwrap_or_else(|_| "{}".to_string()));
+        chunks.push(Bytes::from(s));
+    }
+    chunks.push(Bytes::from_static(b"],\"models\":["));
+    for (i, e) in entries.iter().enumerate() {
+        let mut s = String::new();
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str(&serde_json::to_string(&gemini_entry(e)).unwrap_or_else(|_| "{}".to_string()));
         chunks.push(Bytes::from(s));
     }
     let footer = format!(
@@ -1495,23 +1737,10 @@ async fn list_openai(State(state): State<ApiState>, Query(q): Query<HashMap<Stri
 /// Streaming Gemini-shape list (DESIGN: /v1beta/models is Gemini only;
 /// Go's builder sets inputTokenLimit only — no outputTokenLimit).
 async fn list_gemini(State(state): State<ApiState>, Query(q): Query<HashMap<String, String>>) -> Response {
-    let show_all = q.get("all").map(|v| v == "true").unwrap_or(false);
-    let snap = state.snapshot();
-    let now = now_unix();
-    let now_rfc = crate::backup::format_rfc3339_utc(now);
-    let entries = collect_catalog_entries(&snap, show_all, now, &now_rfc);
-    let mut chunks: Vec<Bytes> = Vec::with_capacity(entries.len() + 2);
-    chunks.push(Bytes::from_static(b"{\"models\":["));
-    for (i, e) in entries.iter().enumerate() {
-        let mut s = String::new();
-        if i > 0 {
-            s.push(',');
-        }
-        s.push_str(&serde_json::to_string(&gemini_entry(e)).unwrap_or_else(|_| "{}".to_string()));
-        chunks.push(Bytes::from(s));
-    }
-    chunks.push(Bytes::from_static(b"]}"));
-    stream_body(chunks)
+    // Go `internal/server/server.go:1479` serves the exact same dual
+    // `{object, data, models, has_more, first_id, last_id}` payload for both
+    // `/v1/models` and `/v1beta/models`.
+    list_openai(State(state), Query(q)).await
 }
 
 /// Go `parseGeminiModelAndAction` on the wildcard remainder.
@@ -1585,6 +1814,22 @@ fn find_entry<'a>(entries: &'a [CatalogEntryInternal], single: &str) -> Option<&
     })
 }
 
+fn single_model_merged(entry: &ModelEntryJson) -> serde_json::Value {
+    let mut val = serde_json::to_value(entry).unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("name".to_string(), serde_json::json!(format!("models/{}", entry.id)));
+        obj.insert("displayName".to_string(), serde_json::json!(entry.id));
+        obj.insert(
+            "supportedGenerationMethods".to_string(),
+            serde_json::json!(["generateContent", "streamGenerateContent", "countTokens"]),
+        );
+        if entry.is_route != Some(true) {
+            obj.entry("unavailable_providers".to_string()).or_insert(serde_json::Value::Null);
+        }
+    }
+    val
+}
+
 async fn single_openai(
     State(state): State<ApiState>,
     method: Method,
@@ -1602,14 +1847,14 @@ async fn single_openai(
     let now_rfc = crate::backup::format_rfc3339_utc(now);
     let entries = collect_catalog_entries(&snap, show_all, now, &now_rfc);
     if let Some(e) = find_entry(&entries, &id) {
-        return Json(e.json.clone()).into_response();
+        return Json(single_model_merged(&e.json)).into_response();
     }
     // Go auto special case: routeItems[0] is the built-in auto route.
     if id.trim().eq_ignore_ascii_case("auto") {
         let items = evaluate_routes_status(&snap);
         if let Some(first) = items.first() {
             let entry = build_route_entry(first, now, &now_rfc);
-            return Json(entry.json).into_response();
+            return Json(single_model_merged(&entry.json)).into_response();
         }
     }
     // Go placeholder for unknown single ids (200, owned_by "unknown").
@@ -1655,9 +1900,39 @@ async fn single_gemini(
     let now_rfc = crate::backup::format_rfc3339_utc(now);
     let entries = collect_catalog_entries(&snap, show_all, now, &now_rfc);
     if let Some(e) = find_entry(&entries, &id) {
-        return Json(gemini_entry(e)).into_response();
+        return Json(single_model_merged(&e.json)).into_response();
     }
-    gemini_error(404, "NOT_FOUND", &format!("model not found: {id}"))
+    if id.trim().eq_ignore_ascii_case("auto") {
+        let items = evaluate_routes_status(&snap);
+        if let Some(first) = items.first() {
+            let entry = build_route_entry(first, now, &now_rfc);
+            return Json(single_model_merged(&entry.json)).into_response();
+        }
+    }
+    // Go `internal/server/server.go:1438` returns 200 placeholder for unknown single ids.
+    #[derive(Serialize)]
+    struct Placeholder {
+        id: String,
+        object: &'static str,
+        #[serde(rename = "type")]
+        typ: &'static str,
+        display_name: String,
+        created: i64,
+        created_at: String,
+        owned_by: &'static str,
+        providers: Vec<String>,
+    }
+    Json(Placeholder {
+        id: id.clone(),
+        object: "model",
+        typ: "model",
+        display_name: id.clone(),
+        created: now,
+        created_at: now_rfc,
+        owned_by: "unknown",
+        providers: Vec::new(),
+    })
+    .into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -1671,6 +1946,8 @@ struct RouteTargetIn {
     provider: String,
     #[serde(default)]
     model: String,
+    #[serde(default)]
+    free_mode: String,
     #[serde(default)]
     route: String,
     #[serde(default)]
@@ -1704,6 +1981,7 @@ impl From<RouteIn> for RouteData {
                 .map(|t| crate::catalog::RouteTargetData {
                     provider: t.provider,
                     model: t.model,
+                    free_mode: t.free_mode,
                     route: t.route,
                     enabled: t.enabled.unwrap_or(true),
                 })
@@ -1718,6 +1996,8 @@ struct RouteTargetJson {
     provider: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     model: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    free_mode: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     route: String,
     enabled: Option<bool>,
@@ -1748,6 +2028,7 @@ fn route_to_json(r: &RouteData) -> RouteJson {
             .map(|t| RouteTargetJson {
                 provider: t.provider.clone(),
                 model: t.model.clone(),
+                free_mode: t.free_mode.clone(),
                 route: t.route.clone(),
                 enabled: Some(t.enabled),
             })
@@ -1760,6 +2041,8 @@ pub struct RouteTargetStatusJson {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub provider: String,
     pub model: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub free_mode: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub route: String,
     pub enabled: bool,
@@ -1837,6 +2120,7 @@ pub fn route_status_json(item: &RouteStatusInternal) -> RouteStatusJson {
             .map(|t| RouteTargetStatusJson {
                 provider: t.provider.clone(),
                 model: t.model.clone(),
+                free_mode: t.free_mode.clone(),
                 route: t.route.clone(),
                 enabled: t.enabled,
                 available: t.available,
@@ -1870,20 +2154,102 @@ struct MediaPoolsJson {
     video: MediaPoolJson,
 }
 
-fn media_pools_json() -> MediaPoolsJson {
-    let pool = |modality: &str, endpoint: &str| MediaPoolJson {
-        modality: modality.to_string(),
-        endpoint: endpoint.to_string(),
-        available_models: 0,
-        pool_providers: 0,
-        targets: Vec::new(),
+fn media_pools_json(snap: &CatalogSnapshot, state: &ApiState) -> MediaPoolsJson {
+    let frozen_set: std::collections::HashSet<String> = state
+        .router
+        .frozen_provider_statuses(snap)
+        .into_iter()
+        .filter_map(|v| v.get("provider").and_then(|s| s.as_str()).map(|s| s.trim().to_ascii_lowercase()))
+        .collect();
+    let build_pool = |modality: &str, endpoint: &str| -> MediaPoolJson {
+        let mut targets: Vec<RouteTargetStatusJson> = Vec::new();
+        let mut prov_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut avail_count = 0usize;
+        for p in snap.providers() {
+            let pname = snap.provider_name(p);
+            if !snap.is_provider_active(pname) || !snap.provider_has_required_credentials(p) {
+                continue;
+            }
+            let is_frozen = frozen_set.contains(&pname.to_ascii_lowercase());
+            for m in &snap.models()[p.model_range.clone()] {
+                if m.disabled {
+                    continue;
+                }
+                let mid = snap.model_id(m);
+                if detect_model_modality(mid) != modality {
+                    continue;
+                }
+                if !is_frozen {
+                    avail_count += 1;
+                    prov_seen.insert(pname.to_ascii_lowercase());
+                }
+                targets.push(RouteTargetStatusJson {
+                    provider: pname.to_string(),
+                    model: mid.to_string(),
+                    free_mode: String::new(),
+                    route: String::new(),
+                    enabled: true,
+                    available: !is_frozen,
+                    matched_providers: vec![pname.to_string()],
+                    reason: if is_frozen { "frozen".to_string() } else { String::new() },
+                    latency_ms: 0,
+                });
+            }
+        }
+        if targets.is_empty() && modality == "audio_stt" {
+            for p in snap.providers() {
+                let pname = snap.provider_name(p);
+                let pt = snap.arena_str(p.provider_type).trim().to_ascii_lowercase();
+                if !matches!(
+                    pt.as_str(),
+                    "google_ai_studio" | "ai_studio" | "gcp_vertex_ai" | "vertex_ai" | "gcp"
+                ) {
+                    continue;
+                }
+                if !snap.is_provider_active(pname) || !snap.provider_has_required_credentials(p) {
+                    continue;
+                }
+                let is_frozen = frozen_set.contains(&pname.to_ascii_lowercase());
+                for m in &snap.models()[p.model_range.clone()] {
+                    if m.disabled {
+                        continue;
+                    }
+                    let mid = snap.model_id(m);
+                    if detect_model_modality(mid) != "chat" {
+                        continue;
+                    }
+                    if !is_frozen {
+                        avail_count += 1;
+                        prov_seen.insert(pname.to_ascii_lowercase());
+                    }
+                    targets.push(RouteTargetStatusJson {
+                        provider: pname.to_string(),
+                        model: mid.to_string(),
+                        free_mode: String::new(),
+                        route: String::new(),
+                        enabled: true,
+                        available: !is_frozen,
+                        matched_providers: vec![pname.to_string()],
+                        reason: if is_frozen { "frozen".to_string() } else { String::new() },
+                        latency_ms: 0,
+                    });
+                }
+            }
+        }
+        MediaPoolJson {
+            modality: modality.to_string(),
+            endpoint: endpoint.to_string(),
+            available_models: avail_count,
+            pool_providers: prov_seen.len(),
+            targets,
+        }
     };
     MediaPoolsJson {
-        image: pool("image", "/v1/images/generations"),
-        audio_tts: pool("audio_tts", "/v1/audio/speech"),
-        audio_stt: pool("audio_stt", "/v1/audio/transcriptions"),
-        music: pool("music", "/v1/audio/music"),
-        video: pool("video", "/v1/videos"),
+        image: build_pool("image", "/v1/images/generations"),
+        audio_tts: build_pool("audio_tts", "/v1/audio/speech"),
+        audio_stt: build_pool("audio_stt", "/v1/audio/transcriptions"),
+        music: build_pool("music", "/v1/audio/music"),
+        video: build_pool("video", "/v1/videos"),
     }
 }
 
@@ -1891,7 +2257,7 @@ fn media_pools_json() -> MediaPoolsJson {
 struct RoutesListBody {
     routes: Vec<RouteStatusJson>,
     media_pools: MediaPoolsJson,
-    frozen_providers: Vec<String>,
+    frozen_providers: Vec<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -1925,8 +2291,8 @@ async fn api_routes(
             let snap = state.snapshot();
             Json(RoutesListBody {
                 routes: routes_status_json(&snap),
-                media_pools: media_pools_json(),
-                frozen_providers: state.router.frozen_providers(),
+                media_pools: media_pools_json(&snap, &state),
+                frozen_providers: state.router.frozen_provider_statuses(&snap),
             })
             .into_response()
         }
@@ -2205,7 +2571,7 @@ fn get_config_response(state: &ApiState) -> Response {
         listen_allow_lan: false,
         pending_restart,
         host_os: go_os_name(),
-        host_arch: std::env::consts::ARCH,
+        host_arch: go_arch_name(),
         version: state.version.clone(),
         lan: LanJson {
             allow_lan: cfg_allow_lan,
@@ -2562,7 +2928,9 @@ async fn api_models_paginated(
     let now_rfc = crate::backup::format_rfc3339_utc(now);
     let entries = collect_catalog_entries(&snap, show_all, now, &now_rfc);
 
-    if q.get("format").map(|v| v == "dual").unwrap_or(false) {
+    let has_pagination = q.contains_key("offset") || q.contains_key("limit");
+    let has_filters = q.contains_key("q") || q.contains_key("provider") || q.contains_key("free");
+    if q.get("format").map(|v| v == "dual").unwrap_or(false) || (!has_pagination && !has_filters) {
         // Legacy full dual-shape list (Go handleModels response), ignoring
         // pagination params exactly like Go ignores them.
         let first_id = entries.first().map(|e| e.json.id.clone());
@@ -2661,6 +3029,27 @@ async fn api_models_single(
 use crate::adapter::{self, Protocol};
 use crate::metrics::{AttemptRecord, NewRequestRecord};
 
+fn inference_error_for(inbound: Protocol, status: u16, message: &str, typ: &str, code: &str) -> Response {
+    if inbound == Protocol::Messages {
+        let status_code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        return (
+            status_code,
+            Json(serde_json::json!({
+                "type": "error",
+                "error": {
+                    "type": typ,
+                    "message": message,
+                }
+            })),
+        )
+            .into_response();
+    }
+    if inbound == Protocol::Gemini {
+        return gemini_error(status, adapter::grpc_status_for_http(status), message);
+    }
+    inference_error(status, message, typ, code)
+}
+
 fn inference_error(status: u16, message: &str, typ: &str, code: &str) -> Response {
     let status_code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (
@@ -2753,15 +3142,56 @@ fn affinity_key_from(headers: &HeaderMap, body: &serde_json::Value) -> String {
 }
 
 fn client_name_from(headers: &HeaderMap) -> String {
-    for name in ["x-client", "x-lapwing-client", "user-agent"] {
-        if let Some(v) = header_str(headers, name) {
-            let t = v.trim();
-            if !t.is_empty() {
-                return t.chars().take(64).collect();
-            }
+    let raw_ua = header_str(headers, "user-agent").unwrap_or("").trim();
+    let ua = raw_ua.to_ascii_lowercase();
+    let title = header_str(headers, "x-title").unwrap_or("").trim().to_ascii_lowercase();
+    let x_lapwing_client = header_str(headers, "x-lapwing-client").unwrap_or("").trim();
+    if ua.starts_with("lapwing-check") {
+        return "Lapwing-Check".to_string();
+    }
+    if x_lapwing_client.eq_ignore_ascii_case("mcp") || ua.starts_with("lapwing-mcp") {
+        return "MCP Client".to_string();
+    }
+    if header_str(headers, "x-opencode-session").map(|s| !s.trim().is_empty()).unwrap_or(false)
+        || ua.contains("opencode") || title.contains("opencode")
+    {
+        return "OpenCode".to_string();
+    }
+    if header_str(headers, "x-codex-version").map(|s| !s.trim().is_empty()).unwrap_or(false)
+        || header_str(headers, "originator").map(|s| s.to_ascii_lowercase().contains("codex")).unwrap_or(false)
+        || ua.contains("codex")
+    {
+        return "Codex".to_string();
+    }
+    if ua.contains("claude-desktop") || ua.contains("claude desktop") || title.contains("claude desktop") {
+        return "Claude Desktop".to_string();
+    }
+    if ua.contains("claude") {
+        return "Claude Code".to_string();
+    }
+    if ua.contains("openclaw") || title.contains("openclaw") {
+        return "OpenClaw".to_string();
+    }
+    if ua.contains("hermes") || title.contains("hermes") {
+        return "Hermes Agent".to_string();
+    }
+    if ua.contains("pi-coding-agent") {
+        return "Pi".to_string();
+    }
+    if ua.contains("antigravity") {
+        return "Antigravity CLI".to_string();
+    }
+    if ua.contains("cursor") || title.contains("cursor") {
+        return "Cursor".to_string();
+    }
+    if !raw_ua.is_empty() {
+        let first = raw_ua.split_whitespace().next().unwrap_or(raw_ua);
+        let prod = first.split('/').next().unwrap_or(first).trim();
+        if !prod.is_empty() && prod.len() <= 20 {
+            return prod.to_string();
         }
     }
-    "Unknown".to_string()
+    "OpenAI Client".to_string()
 }
 
 async fn prefetch_public_media(client: &reqwest::Client, value: &mut serde_json::Value) {
@@ -2802,25 +3232,41 @@ async fn prefetch_public_media(client: &reqwest::Client, value: &mut serde_json:
     }
 }
 
-async fn handle_inference(
+async fn handle_inference_with_opts(
     state: ApiState,
     headers: HeaderMap,
     inbound: Protocol,
     body: Bytes,
+    is_playground: bool,
 ) -> Response {
+    if !is_playground && state.paused.load(std::sync::atomic::Ordering::SeqCst) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": {
+                    "message": "Gateway is currently paused. Resume service from dashboard.",
+                    "type": "gateway_paused",
+                    "code": 503
+                }
+            })),
+        )
+            .into_response();
+    }
     let json_body: serde_json::Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
-            return inference_error(
+            return inference_error_for(
+                inbound,
                 400,
-                &format!("invalid JSON request body: {e}"),
+                &format!("Invalid JSON: {e}"),
                 "invalid_request_error",
-                "invalid_request",
+                "invalid_json",
             )
         }
     };
     if !json_body.is_object() {
-        return inference_error(
+        return inference_error_for(
+            inbound,
             400,
             "request body must be a JSON object",
             "invalid_request_error",
@@ -2852,19 +3298,32 @@ async fn handle_inference(
     ) {
         Ok(c) => c,
         Err(e) => {
-            let status = e.status();
-            let typ = if status == 429 { "rate_limit_error" } else { "invalid_request_error" };
-            let code = match e {
-                crate::router::ResolveError::AllFrozen(_) => "rate_limit_frozen",
-                _ => "model_not_found",
+            let msg = e.message();
+            let (status, typ, code, retry_after_secs) = match &e {
+                crate::router::ResolveError::AllFrozen(provs) => {
+                    let secs = state.router.frozen_retry_after(provs).as_secs().max(1);
+                    let (st, t, c) = adapter::classify_upstream_error(&msg);
+                    (st, t, c, Some(secs))
+                }
+                _ => {
+                    let (st, t, c) = adapter::classify_upstream_error(&msg);
+                    (st, t, c, None)
+                }
             };
-            return inference_error(status, &e.message(), typ, code);
+            let mut resp = inference_error_for(inbound, status, &msg, typ, code);
+            if let Some(secs) = retry_after_secs {
+                if let Ok(hv) = HeaderValue::from_str(&secs.to_string()) {
+                    resp.headers_mut().insert("retry-after", hv);
+                }
+            }
+            return resp;
         }
     };
 
     let start_all = std::time::Instant::now();
     let mut attempts: Vec<AttemptRecord> = Vec::new();
     let mut last_error: Option<(u16, String, String)> = None;
+    let mut counted_429: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     for (idx, cand) in candidates.iter().enumerate() {
         let ordinal = (idx + 1) as i64;
@@ -2934,6 +3393,11 @@ async fn handle_inference(
             }
         };
         let attempt_start = std::time::Instant::now();
+        // Go acquireLease: count the dispatched request against the
+        // provider/model quota bucket (RPM window + daily count).
+        state
+            .router
+            .record_request(&snap, &cand.provider, &cand.model);
         let mut rb = state
             .upstream_client
             .post(&prepared.url)
@@ -2946,6 +3410,9 @@ async fn handle_inference(
                 break;
             }
         };
+        let _in_flight_guard = state.router.acquire_in_flight(&cand.provider, &cand.model);
+        let prov_type = snap.arena_str(provider.provider_type).to_string();
+        let prov_base_url = snap.arena_str(provider.base_url).to_string();
         let resp = match rb.send().await {
             Ok(r) => r,
             Err(e) => {
@@ -2954,11 +3421,21 @@ async fn handle_inference(
                     &format!("upstream request failed: {e}"),
                     &provider_secret,
                 );
+                state.router.record_exec_failure(
+                    &cand.provider,
+                    &prov_type,
+                    &prov_base_url,
+                    &cand.model,
+                    0,
+                    &msg,
+                    None,
+                    &mut counted_429,
+                );
                 attempts.push(AttemptRecord {
                     ordinal,
                     provider: cand.provider.clone(),
                     model: cand.model.clone(),
-                    outcome: "upstream_error".to_string(),
+                    outcome: adapter::classify_attempt_outcome(&msg).to_string(),
                     status_code: 502,
                     duration_ms: dur,
                     error_summary: msg.chars().take(200).collect(),
@@ -2972,27 +3449,36 @@ async fn handle_inference(
         };
         let status = resp.status().as_u16();
         if !(200..300).contains(&status) {
+            let retry_after = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(adapter::parse_retry_after_header);
             let text = resp.text().await.unwrap_or_default();
             let err = adapter::classify_upstream_status(status, &text);
             let err_message = adapter::redact_query_secret(&err.message, &provider_secret);
-            if status == 429 {
-                state.router.record_rate_limit(&cand.provider, &cand.model);
-            }
+            state.router.record_exec_failure(
+                &cand.provider,
+                &prov_type,
+                &prov_base_url,
+                &cand.model,
+                status,
+                &err_message,
+                retry_after,
+                &mut counted_429,
+            );
             let dur = attempt_start.elapsed().as_millis() as i64;
             attempts.push(AttemptRecord {
                 ordinal,
                 provider: cand.provider.clone(),
                 model: cand.model.clone(),
-                outcome: err.outcome.clone(),
-                status_code: status as i64,
+                outcome: adapter::classify_attempt_outcome(&err_message).to_string(),
+                status_code: adapter::extract_http_status_code(&err_message) as i64,
                 duration_ms: dur,
                 error_summary: err_message.chars().take(200).collect(),
             });
-            last_error = Some((
-                adapter::adapter_error_status(&err),
-                err_message,
-                err.outcome.clone(),
-            ));
+            let (err_st, _, err_code) = adapter::classify_upstream_error(&err_message);
+            last_error = Some((err_st, err_message, err_code.to_string()));
             let can_failover = err.retryable
                 && idx + 1 < candidates.len()
                 && !no_fallback
@@ -3021,6 +3507,22 @@ async fn handle_inference(
             .record_affinity(&affinity_key, &provider_name, &model_name);
 
         if prepared.stream {
+            if prepared.kind == adapter::UpstreamKind::Anthropic && !adapter::same_protocol(inbound, prepared.kind) {
+                let ct = resp
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if !ct.contains("text/event-stream") {
+                    last_error = Some((
+                        502,
+                        "upstream stream ended before message_stop".to_string(),
+                        "upstream_error".to_string(),
+                    ));
+                    break;
+                }
+            }
             use futures_util::StreamExt;
             let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(16);
             let metrics = Arc::clone(&state.metrics);
@@ -3033,6 +3535,15 @@ async fn handle_inference(
             let start_task = start_all;
             let provider_task = provider_name.clone();
             let model_task = model_name.clone();
+            let snap_task = Arc::clone(&snap);
+            // Cross-protocol streams are translated event by event; same-protocol
+            // streams relay the upstream bytes unchanged.
+            let translate = !adapter::same_protocol(inbound, kind);
+            let mut translator = if translate {
+                Some(crate::stream::Translator::new(inbound, kind, &model_name))
+            } else {
+                None
+            };
             tokio::spawn(async move {
                 let mut stream = resp.bytes_stream();
                 let mut acc: Vec<u8> = Vec::new();
@@ -3046,7 +3557,12 @@ async fn handle_inference(
                             if acc.len() < (1 << 20) {
                                 acc.extend_from_slice(&chunk);
                             }
-                            if tx.send(Ok(chunk)).await.is_err() {
+                            if let Some(tr) = translator.as_mut() {
+                                let out = tr.push(&chunk);
+                                if !out.is_empty() && tx.send(Ok(Bytes::from(out))).await.is_err() {
+                                    break;
+                                }
+                            } else if tx.send(Ok(chunk)).await.is_err() {
                                 break;
                             }
                         }
@@ -3061,10 +3577,23 @@ async fn handle_inference(
                         }
                     }
                 }
+                if let Some(tr) = translator.as_mut() {
+                    let tail = tr.finish();
+                    if !tail.is_empty() {
+                        let _ = tx.send(Ok(Bytes::from(tail))).await;
+                    }
+                }
                 let usage = adapter::extract_stream_usage(kind, &acc);
                 let duration_total = start_task.elapsed().as_millis() as i64;
                 router.record_affinity(&affinity_task, &provider_task, &model_task);
                 router.record_success(&provider_task, &model_task);
+                router.record_tokens(
+                    &snap_task,
+                    &provider_task,
+                    &model_task,
+                    usage.prompt_tokens,
+                    usage.completion_tokens,
+                );
                 metrics.record(NewRequestRecord {
                     timestamp_epoch: crate::metrics::now_epoch(),
                     client: client_task,
@@ -3116,22 +3645,134 @@ async fn handle_inference(
             serde_json::from_slice(&raw).unwrap_or(serde_json::Value::Null);
         let usage = adapter::extract_usage(prepared.kind, &upstream_json);
         state.router.record_success(&provider_name, &model_name);
+        state.router.record_tokens(
+            &snap,
+            &provider_name,
+            &model_name,
+            usage.prompt_tokens,
+            usage.completion_tokens,
+        );
         let same_protocol = adapter::same_protocol(inbound, prepared.kind);
         let out_bytes: Vec<u8> = if same_protocol {
-            raw.to_vec()
+            let mut val: serde_json::Value =
+                serde_json::from_slice(&raw).unwrap_or(serde_json::Value::Null);
+            if let Some(obj) = val.as_object_mut() {
+                match inbound {
+                    Protocol::Chat => {
+                        obj.entry("created".to_string()).or_insert_with(|| serde_json::json!(now_unix()));
+                        obj.insert("provider".to_string(), serde_json::json!(&provider_name));
+                        if !requested_model.is_empty() {
+                            obj.insert("model".to_string(), serde_json::json!(&requested_model));
+                        }
+                        let u = obj.entry("usage".to_string()).or_insert_with(|| serde_json::json!({}));
+                        if let Some(uo) = u.as_object_mut() {
+                            uo.entry("prompt_tokens_details".to_string())
+                                .or_insert_with(|| serde_json::json!({"cached_tokens": usage.cached_tokens}));
+                            uo.entry("completion_tokens_details".to_string())
+                                .or_insert_with(|| serde_json::json!({"reasoning_tokens": usage.reasoning_tokens}));
+                        }
+                    }
+                    Protocol::Responses => {
+                        obj.entry("created_at".to_string()).or_insert_with(|| serde_json::json!(now_unix()));
+                        if !requested_model.is_empty() {
+                            obj.insert("model".to_string(), serde_json::json!(&requested_model));
+                        }
+                        if let Some(items) = obj.get_mut("output").and_then(|v| v.as_array_mut()) {
+                            for (i, item) in items.iter_mut().enumerate() {
+                                if let Some(io) = item.as_object_mut() {
+                                    io.entry("id".to_string())
+                                        .or_insert_with(|| serde_json::json!(format!("msg_{}_{}", now_unix(), i)));
+                                }
+                            }
+                        }
+                    }
+                    Protocol::Messages => {
+                        if !requested_model.is_empty() {
+                            obj.insert("model".to_string(), serde_json::json!(&requested_model));
+                        }
+                        if let Some(u) = obj.get_mut("usage").and_then(|v| v.as_object_mut()) {
+                            let cached = u.get("cache_read_input_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
+                            if let Some(inp) = u.get("input_tokens").and_then(|v| v.as_i64()) {
+                                if cached > 0 && inp >= cached {
+                                    u.insert("input_tokens".to_string(), serde_json::json!(inp - cached));
+                                }
+                            }
+                            if u.get("cache_creation_input_tokens").and_then(|v| v.as_i64()) == Some(0) {
+                                u.remove("cache_creation_input_tokens");
+                            }
+                        }
+                    }
+                    Protocol::Gemini => {
+                        if !requested_model.is_empty() {
+                            obj.insert("modelVersion".to_string(), serde_json::json!(&requested_model));
+                        }
+                    }
+                }
+                serde_json::to_vec(&val).unwrap_or_else(|_| raw.to_vec())
+            } else {
+                raw.to_vec()
+            }
         } else {
             let ctx = adapter::ResponseContext {
                 signatures: Some(&state.signatures),
                 provider: &provider_name,
                 model: &model_name,
             };
-            serde_json::to_vec(&adapter::convert_response_with_ctx(
+            let mut val = adapter::convert_response_with_ctx(
                 prepared.kind,
                 inbound,
                 &upstream_json,
                 Some(&ctx),
-            ))
-            .unwrap_or_else(|_| raw.to_vec())
+            );
+            if let Some(obj) = val.as_object_mut() {
+                match inbound {
+                    Protocol::Chat => {
+                        obj.entry("created".to_string()).or_insert_with(|| serde_json::json!(now_unix()));
+                        obj.insert("provider".to_string(), serde_json::json!(&provider_name));
+                        if !requested_model.is_empty() {
+                            obj.insert("model".to_string(), serde_json::json!(&requested_model));
+                        }
+                    }
+                    Protocol::Responses => {
+                        obj.entry("created_at".to_string()).or_insert_with(|| serde_json::json!(now_unix()));
+                        let id_str = obj.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                        if !id_str.starts_with("resp_") {
+                            obj.insert("id".to_string(), serde_json::json!(format!("resp_{}", now_unix())));
+                        }
+                        if !requested_model.is_empty() {
+                            obj.insert("model".to_string(), serde_json::json!(&requested_model));
+                        }
+                        if let Some(items) = obj.get_mut("output").and_then(|v| v.as_array_mut()) {
+                            for (i, item) in items.iter_mut().enumerate() {
+                                if let Some(io) = item.as_object_mut() {
+                                    io.entry("id".to_string())
+                                        .or_insert_with(|| serde_json::json!(format!("msg_{}_{}", now_unix(), i)));
+                                }
+                            }
+                        }
+                    }
+                    Protocol::Messages => {
+                        let id_str = obj.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                        if !id_str.starts_with("msg_") {
+                            obj.insert("id".to_string(), serde_json::json!(format!("msg_{}", now_unix())));
+                        }
+                        if !requested_model.is_empty() {
+                            obj.insert("model".to_string(), serde_json::json!(&requested_model));
+                        }
+                        if let Some(u) = obj.get_mut("usage").and_then(|v| v.as_object_mut()) {
+                            if u.get("cache_creation_input_tokens").and_then(|v| v.as_i64()) == Some(0) {
+                                u.remove("cache_creation_input_tokens");
+                            }
+                        }
+                    }
+                    Protocol::Gemini => {
+                        if !requested_model.is_empty() {
+                            obj.insert("modelVersion".to_string(), serde_json::json!(&requested_model));
+                        }
+                    }
+                }
+            }
+            serde_json::to_vec(&val).unwrap_or_else(|_| raw.to_vec())
         };
         let duration_total = start_all.elapsed().as_millis() as i64;
         state.metrics.record(NewRequestRecord {
@@ -3168,14 +3809,15 @@ async fn handle_inference(
         });
     }
 
-    // No candidate succeeded: log one failed row and return a structured error.
-    let (status, message, code) = last_error.unwrap_or_else(|| {
+    // No candidate succeeded: log one failed row and return Go-identical classified error.
+    let (_prev_status, message, _prev_code) = last_error.unwrap_or_else(|| {
         (
             502,
             "no upstream candidate succeeded".to_string(),
             "upstream_error".to_string(),
         )
     });
+    let (status, typ, code) = adapter::classify_upstream_error(&message);
     let duration_total = start_all.elapsed().as_millis() as i64;
     let last_provider = attempts.last().map(|a| a.provider.clone()).unwrap_or_default();
     let last_model = attempts.last().map(|a| a.model.clone()).unwrap_or_default();
@@ -3199,14 +3841,32 @@ async fn handle_inference(
         media_count: 0,
         task_id: String::new(),
     });
-    let typ = if status == 429 {
-        "rate_limit_error"
-    } else if status >= 500 {
-        "server_error"
-    } else {
-        "invalid_request_error"
-    };
-    inference_error(status, &message, typ, &code)
+    inference_error_for(inbound, status, &message, typ, code)
+}
+
+async fn handle_inference(
+    state: ApiState,
+    headers: HeaderMap,
+    inbound: Protocol,
+    body: Bytes,
+) -> Response {
+    handle_inference_with_opts(state, headers, inbound, body, false).await
+}
+
+async fn playground_chat(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    handle_inference_with_opts(state, headers, Protocol::Chat, body, true).await
+}
+
+async fn playground_responses(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    handle_inference_with_opts(state, headers, Protocol::Responses, body, true).await
 }
 
 async fn chat_completions(
@@ -3214,7 +3874,7 @@ async fn chat_completions(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    handle_inference(state, headers, Protocol::Chat, body).await
+    handle_inference_with_opts(state, headers, Protocol::Chat, body, false).await
 }
 
 async fn responses_inference(
@@ -3222,7 +3882,7 @@ async fn responses_inference(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    handle_inference(state, headers, Protocol::Responses, body).await
+    handle_inference_with_opts(state, headers, Protocol::Responses, body, false).await
 }
 
 async fn messages_inference(
@@ -3230,7 +3890,7 @@ async fn messages_inference(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    handle_inference(state, headers, Protocol::Messages, body).await
+    handle_inference_with_opts(state, headers, Protocol::Messages, body, false).await
 }
 
 async fn messages_count_tokens(
@@ -3277,10 +3937,10 @@ mod tests {
     }
 
     fn tgt(provider: &str, model: &str) -> RouteTargetData {
-        RouteTargetData { provider: provider.into(), model: model.into(), route: String::new(), enabled: true }
+        RouteTargetData { provider: provider.into(), model: model.into(), free_mode: String::new(), route: String::new(), enabled: true }
     }
     fn tgt_route(r: &str) -> RouteTargetData {
-        RouteTargetData { provider: String::new(), model: String::new(), route: r.into(), enabled: true }
+        RouteTargetData { provider: String::new(), model: String::new(), free_mode: String::new(), route: r.into(), enabled: true }
     }
 
     #[test]

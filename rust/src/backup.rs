@@ -230,6 +230,8 @@ pub struct BackupRouteTarget {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub model: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub free_mode: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub route: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,

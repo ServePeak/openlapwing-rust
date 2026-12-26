@@ -123,6 +123,13 @@ pub fn format_local_slot(epoch: i64) -> String {
     format!("{y:04}-{mo:02}-{d:02} {h:02}:00")
 }
 
+/// `2006-01-02 15:04:05` in UTC for SQLite `timestamp` storage and comparisons
+/// (matches Go `.UTC().Format("2006-01-02 15:04:05")`).
+pub fn format_sqlite_utc(epoch: i64) -> String {
+    let (y, mo, d, h, mi, s) = civil_from_epoch(epoch);
+    format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}")
+}
+
 pub fn local_hour_of(epoch: i64) -> i64 {
     local_parts(epoch).3
 }
@@ -1483,8 +1490,7 @@ pub fn get_chart_data(
         ),
         "3d" => {
             let start = hour_start - 71 * 3600;
-            let from = format_rfc3339_local(start).replace('T', " ");
-            let from = from[..19].to_string();
+            let from = format_sqlite_utc(start);
             let keys: Vec<String> = (0..=71)
                 .rev()
                 .map(|i| {
@@ -1513,8 +1519,7 @@ pub fn get_chart_data(
         }
         "24h" => {
             let start = hour_start - 23 * 3600;
-            let from = format_rfc3339_local(start).replace('T', " ");
-            let from = from[..19].to_string();
+            let from = format_sqlite_utc(start);
             let mut keys = Vec::new();
             let mut labels = Vec::new();
             for i in (0..=23).rev() {
@@ -1814,10 +1819,7 @@ pub fn get_dashboard_data(pool: &StoragePool, snap: &CatalogSnapshot, setup_comp
         let now = now_epoch();
         let hour_start = current_hour_start(now);
         let start24 = hour_start - 23 * 3600;
-        let start_str = {
-            let s = format_rfc3339_local(start24).replace('T', " ");
-            s[..19].to_string()
-        };
+        let start_str = format_sqlite_utc(start24);
         let mut hourly_map: HashMap<String, HourlyPoint> = HashMap::new();
         for i in (0..=23).rev() {
             let t = hour_start - i * 3600;
@@ -1952,18 +1954,17 @@ pub struct NewRequestRecord {
     pub task_id: String,
 }
 
-fn sqlite_local_datetime(epoch: i64) -> (String, String, String) {
-    let offset = local_offset(epoch);
-    let (y, mo, d, h, mi, s) = civil_from_epoch(epoch + offset);
+fn sqlite_request_datetime(epoch: i64) -> (String, String, String) {
+    let (y, mo, d, h, _, _, _) = local_parts(epoch);
     (
-        format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}"),
+        format_sqlite_utc(epoch),
         format!("{y:04}-{mo:02}-{d:02}"),
         format!("{h:02}:00"),
     )
 }
 
 fn insert_one_request(conn: &Connection, rec: &NewRequestRecord) -> rusqlite::Result<()> {
-    let (ts, date, hour) = sqlite_local_datetime(rec.timestamp_epoch);
+    let (ts, date, hour) = sqlite_request_datetime(rec.timestamp_epoch);
     let total = rec.prompt_tokens + rec.completion_tokens;
     let cache_hit = if rec.cached_tokens > 0 { 1 } else { 0 };
     let status = if rec.status_code == 0 {
@@ -2256,6 +2257,62 @@ mod tests {
             "shutdown must flush queued and overflow records"
         );
         drop(writer);
+        drop(pool);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chart_data_uses_utc_timestamp_bounds_like_go() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "lapwingd-metrics-chart-{}-{nanos}",
+            std::process::id()
+        ));
+        let pool = StoragePool::open(&dir).expect("open pool");
+        let now = now_epoch();
+        let hour_start = current_hour_start(now);
+        pool.with_writer(|conn| {
+            // Seed one UTC row per hour going back 80 hours so any local-vs-UTC
+            // bound mismatch pulls in extra hourly buckets (e.g. 29 instead of 24 in EST).
+            for h in 0..80 {
+                let rec = NewRequestRecord {
+                    timestamp_epoch: hour_start - h * 3600 + 60,
+                    client: "c".into(),
+                    requested_model: "m".into(),
+                    provider: "p".into(),
+                    model: "m".into(),
+                    prompt_tokens: 1,
+                    completion_tokens: 1,
+                    cached_tokens: 0,
+                    reasoning_tokens: 0,
+                    duration_ms: 10,
+                    ttft_ms: 0,
+                    status_code: 200,
+                    success: true,
+                    error_msg: String::new(),
+                    attempts: Vec::new(),
+                    modality: "chat".into(),
+                    media_count: 0,
+                    task_id: String::new(),
+                };
+                insert_one_request(conn, &rec)?;
+            }
+            Ok(())
+        })
+        .expect("seed requests");
+
+        let chart24 = get_chart_data(&pool, "24h", "all", "all", &[], false);
+        assert_eq!(chart24.points.len(), 24, "24h chart must have 24 hourly buckets");
+        assert!(
+            chart24.points.iter().all(|p| p.total_calls == 1),
+            "every 24h bucket should match its single UTC-stored row"
+        );
+        let chart3d = get_chart_data(&pool, "3d", "all", "all", &[], false);
+        assert_eq!(chart3d.points.len(), 72, "3d chart must have 72 hourly buckets");
+
         drop(pool);
         let _ = std::fs::remove_dir_all(&dir);
     }
