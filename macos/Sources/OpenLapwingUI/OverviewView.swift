@@ -272,6 +272,16 @@ struct OverviewView: View {
                 }
             }
         }
+        .task {
+            // Keep Overview stats & chart fresh every 60s (local gateway SQLite reads only; auto-cancelled on disappear).
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 60_000_000_000)
+                if Task.isCancelled { break }
+                async let s: Void = model.fetchStats()
+                async let c: Void = model.fetchChart(range: model.chartRange)
+                _ = await (s, c)
+            }
+        }
     }
 
     // MARK: - 1. Header

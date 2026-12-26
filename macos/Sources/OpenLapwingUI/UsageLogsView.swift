@@ -220,6 +220,14 @@ struct UsageLogsView: View {
             }
             Task { await refreshData(page: 1) }
         }
+        .task {
+            // Keep Usage Analytics & Logs fresh every 60s while preserving active filters & page (auto-cancelled on disappear).
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 60_000_000_000)
+                if Task.isCancelled { break }
+                await refreshData(page: max(1, model.logsPage))
+            }
+        }
         .onChange(of: model.pendingLogsProvider) { _, newVal in
             if let pending = newVal, !pending.isEmpty {
                 selectedProvider = pending
