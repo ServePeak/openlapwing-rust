@@ -1,0 +1,28 @@
+# nfpm configuration for the OpenLapwing Linux package (.deb) using the Rust
+# lapwingd daemon with embedded React 19 dashboard (zero WebKit/GTK runtime deps).
+name: lapwing
+arch: amd64
+platform: linux
+version: ${VERSION}
+maintainer: OpenLapwing Contributors
+vendor: openlapwing
+homepage: https://github.com/ServePeak/openlapwing-rust
+license: MIT
+description: |
+  OpenLapwing — Local Multi-Protocol AI Gateway & Unified Manager for Coding Agents.
+  Single-binary Rust daemon (lapwingd) with embedded 13-language dashboard, zero
+  WebKit/Electron dependencies, cross-protocol translation, custom routing chains,
+  and automatic failover.
+contents:
+  - src: dist/linux-rust/lapwingd
+    dst: /usr/bin/lapwingd
+    file_info:
+      mode: 0755
+  - src: build/app_icon_linux_512.png
+    dst: /usr/share/icons/hicolor/512x512/apps/lapwing.png
+    file_info:
+      mode: 0644
+  - src: packaging/lapwing-rust.desktop
+    dst: /usr/share/applications/lapwing.desktop
+    file_info:
+      mode: 0644

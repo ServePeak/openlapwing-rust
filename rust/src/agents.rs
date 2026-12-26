@@ -15,6 +15,7 @@
 //! - `POST /api/agents/mcp/remove`
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(unix)]
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -592,6 +593,7 @@ fn write_file_atomic(path: &Path, data: &[u8], default_mode: u32) -> Result<(), 
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut mode = default_mode;
     #[cfg(unix)]
     {
@@ -3050,6 +3052,141 @@ fn ensure_claude_onboarding_flag(onboarding_path: &Path) -> Result<bool, String>
 // CLI Discovery & Running Process Detection
 // ---------------------------------------------------------------------------
 
+#[cfg(windows)]
+fn windows_registry_path_dirs() -> Vec<PathBuf> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+        KEY_READ, REG_EXPAND_SZ, REG_SZ,
+    };
+
+    if let Ok(v) = std::env::var("GATEWAY_DISABLE_SHELL_PATH_PROBE") {
+        let t = v.trim();
+        if t == "1" || t.eq_ignore_ascii_case("true") {
+            return Vec::new();
+        }
+    }
+
+    static CACHE: OnceLock<Mutex<Option<(Instant, Vec<PathBuf>)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((exp, ref dirs)) = *guard {
+            if Instant::now() < exp {
+                return dirs.clone();
+            }
+        }
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn read_reg_string(root: HKEY, subkey: &str, name: &str) -> Option<String> {
+        let sub_w = to_wide(subkey);
+        let name_w = to_wide(name);
+        let mut hkey: HKEY = std::ptr::null_mut();
+        let rc = unsafe { RegOpenKeyExW(root, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) };
+        if rc != 0 {
+            return None;
+        }
+        let mut kind: u32 = 0;
+        let mut size: u32 = 0;
+        let rc1 = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name_w.as_ptr(),
+                std::ptr::null_mut(),
+                &mut kind,
+                std::ptr::null_mut(),
+                &mut size,
+            )
+        };
+        if rc1 != 0 || (kind != REG_SZ && kind != REG_EXPAND_SZ) || size == 0 {
+            unsafe { RegCloseKey(hkey) };
+            return None;
+        }
+        let mut buf = vec![0u16; (size as usize + 1) / 2];
+        let mut size2 = (buf.len() * 2) as u32;
+        let rc2 = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name_w.as_ptr(),
+                std::ptr::null_mut(),
+                &mut kind,
+                buf.as_mut_ptr() as *mut u8,
+                &mut size2,
+            )
+        };
+        unsafe { RegCloseKey(hkey) };
+        if rc2 != 0 {
+            return None;
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..len]))
+    }
+
+    fn expand_win_env(raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len());
+        let mut chars = raw.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '%' {
+                let mut var = String::new();
+                let mut closed = false;
+                for c in chars.by_ref() {
+                    if c == '%' {
+                        closed = true;
+                        break;
+                    }
+                    var.push(c);
+                }
+                if closed && !var.is_empty() {
+                    if let Some((_, val)) = std::env::vars().find(|(k, _)| k.eq_ignore_ascii_case(&var)) {
+                        out.push_str(&val);
+                        continue;
+                    }
+                }
+                out.push('%');
+                out.push_str(&var);
+                if closed {
+                    out.push('%');
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    let mut dirs = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (root, subkey) in [
+        (HKEY_CURRENT_USER, "Environment"),
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        ),
+    ] {
+        if let Some(raw) = read_reg_string(root, subkey, "Path") {
+            let expanded = expand_win_env(&raw);
+            for p in std::env::split_paths(&expanded) {
+                let s = p.to_string_lossy().trim().to_string();
+                if s.is_empty() || s == "." {
+                    continue;
+                }
+                if seen.insert(s.to_ascii_lowercase()) {
+                    dirs.push(PathBuf::from(s));
+                }
+            }
+        }
+    }
+
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now() + Duration::from_secs(30), dirs.clone()));
+    }
+    dirs
+}
+
 pub fn find_cli(name: &str) -> Option<String> {
     let home = get_home_dir();
     let mut dirs: Vec<PathBuf> = Vec::new();
@@ -3058,6 +3195,20 @@ pub fn find_cli(name: &str) -> Option<String> {
             if !p.as_os_str().is_empty() {
                 dirs.push(p);
             }
+        }
+    }
+    #[cfg(windows)]
+    {
+        dirs.extend(windows_registry_path_dirs());
+        if let Some(appdata) = env_nonempty("APPDATA") {
+            dirs.push(PathBuf::from(appdata).join("npm"));
+        }
+        if let Some(local) = env_nonempty("LOCALAPPDATA") {
+            dirs.push(PathBuf::from(&local).join("Programs"));
+            dirs.push(PathBuf::from(local).join("Microsoft").join("WinGet").join("Links"));
+        }
+        if !home.as_os_str().is_empty() {
+            dirs.push(home.join("scoop").join("shims"));
         }
     }
     for rel in [
@@ -3071,14 +3222,36 @@ pub fn find_cli(name: &str) -> Option<String> {
             dirs.push(home.join(rel));
         }
     }
+    #[cfg(unix)]
     for sys in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
         dirs.push(PathBuf::from(sys));
     }
 
+    #[cfg(windows)]
+    let exts: Vec<String> = {
+        let mut list = vec![String::new()];
+        let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+        for ext in pathext.split(';') {
+            let e = ext.trim();
+            if !e.is_empty() && !list.iter().any(|x| x.eq_ignore_ascii_case(e)) {
+                list.push(e.to_ascii_lowercase());
+            }
+        }
+        list
+    };
+    #[cfg(not(windows))]
+    let exts: [&str; 1] = [""];
+
     for dir in dirs {
-        let cand = dir.join(name);
-        if is_executable_file(&cand) {
-            return Some(cand.to_string_lossy().into_owned());
+        for ext in &exts {
+            let cand = if ext.is_empty() {
+                dir.join(name)
+            } else {
+                dir.join(format!("{name}{ext}"))
+            };
+            if is_executable_file(&cand) {
+                return Some(cand.to_string_lossy().into_owned());
+            }
         }
     }
     None
@@ -3159,6 +3332,71 @@ fn get_install_guide_for_os(agent_id: &str, goos: &str) -> (&'static str, &'stat
     }
 }
 
+/// Parse one CSV line from `tasklist /FO CSV /NH` (handles quoted fields and `""` escapes).
+fn parse_csv_row(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut cur = String::new();
+    let mut chars = line.chars().peekable();
+    let mut in_quotes = false;
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                cur.push(c);
+            }
+        } else if c == '"' && cur.is_empty() {
+            in_quotes = true;
+        } else if c == ',' {
+            fields.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(c);
+        }
+    }
+    fields.push(cur);
+    fields
+}
+
+/// Mirror Go `parseWindowsTasklistRunningAgents` (`internal/agent/running_windows.go`).
+pub fn parse_windows_tasklist_running_agents(output: &str, self_pid: u32) -> HashMap<String, usize> {
+    let mut counts = HashMap::new();
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let rec = parse_csv_row(line);
+        if rec.len() < 2 {
+            continue;
+        }
+        let Ok(pid) = rec[1].trim().parse::<u32>() else {
+            continue;
+        };
+        if pid == 0 || (self_pid > 0 && pid == self_pid) {
+            continue;
+        }
+        let agent_id = match rec[0].trim().to_ascii_lowercase().as_str() {
+            "codex.exe" => Some("codex"),
+            "claude.exe" => Some("claude"),
+            "opencode.exe" => Some("opencode"),
+            "agy.exe" | "antigravity-cli.exe" => Some("agy"),
+            "openclaw.exe" => Some("openclaw"),
+            "hermes.exe" => Some("hermes"),
+            "pi.exe" => Some("pi"),
+            _ => None,
+        };
+        if let Some(id) = agent_id {
+            *counts.entry(id.to_string()).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
 fn detect_running_agent_sessions() -> HashMap<String, usize> {
     let mut counts = HashMap::new();
     if let Ok(v) = std::env::var("GATEWAY_DISABLE_RUNNING_PROCESS_PROBE") {
@@ -3206,9 +3444,29 @@ fn detect_running_agent_sessions() -> HashMap<String, usize> {
             }
         }
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let Ok(out) = Command::new("tasklist")
+            .args(["/FO", "CSV", "/NH"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            return counts;
+        };
+        if !out.status.success() {
+            return counts;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        counts = parse_windows_tasklist_running_agents(&text, std::process::id());
+    }
     counts
 }
 
+#[cfg(unix)]
 fn match_running_agent_process(comm: &str, args: &str) -> Option<&'static str> {
     let lower_joined = format!("{} {}", comm.to_ascii_lowercase(), args.to_ascii_lowercase());
     for excl in [
@@ -3270,6 +3528,7 @@ fn match_running_agent_process(comm: &str, args: &str) -> Option<&'static str> {
     None
 }
 
+#[cfg(unix)]
 fn proc_basename(token: &str) -> String {
     let t = token
         .trim()
@@ -3281,6 +3540,7 @@ fn proc_basename(token: &str) -> String {
     base.strip_suffix(".exe").unwrap_or(base).to_string()
 }
 
+#[cfg(unix)]
 fn is_excluded_tool_or_shell(base: &str) -> bool {
     matches!(
         base,
@@ -3305,6 +3565,7 @@ fn is_excluded_tool_or_shell(base: &str) -> bool {
     )
 }
 
+#[cfg(unix)]
 fn match_agent_bin_name(base: &str) -> Option<&'static str> {
     match base {
         "codex" => Some("codex"),
@@ -5398,8 +5659,32 @@ pub fn launch_terminal(agent_id: &str) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let _ = launcher_cmd;
-        Err("terminal launch is not supported on this platform build".to_string())
+        let dir = agent_managed_creds_dir();
+        let script_path = dir.join(format!("launch_{cli_name}.cmd"));
+        let mut script = String::from("@echo off\r\n");
+        if let Some(parent) = Path::new(&cli_path).parent() {
+            let p = parent.to_string_lossy().replace('%', "%%");
+            script.push_str(&format!("set \"PATH={p};%PATH%\"\r\n"));
+        }
+        let escaped_cli = cli_path.replace('%', "%%").replace('"', "\"\"");
+        script.push_str(&format!("call \"{escaped_cli}\"\r\n"));
+        std::fs::write(&script_path, script.as_bytes()).map_err(|e| e.to_string())?;
+        let mut child = Command::new("cmd.exe")
+            .args(["/C", "start", "", "cmd.exe", "/K"])
+            .arg(&script_path)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        return Ok(());
     }
 }
 
@@ -6558,5 +6843,30 @@ mod tests {
             ids,
             vec!["codex", "claude", "opencode", "agy", "openclaw", "hermes", "pi"]
         );
+    }
+
+    #[test]
+    fn parse_windows_tasklist_matches_go_parity() {
+        let sample = "\
+\"System Idle Process\",\"0\",\"Services\",\"0\",\"8 K\"\r\n\
+\"codex.exe\",\"1010\",\"Console\",\"1\",\"42,000 K\"\r\n\
+\"CLAUDE.EXE\",\"2020\",\"Console\",\"1\",\"55,000 K\"\r\n\
+\"opencode.exe\",\"3030\",\"Console\",\"1\",\"18,000 K\"\r\n\
+\"agy.exe\",\"4040\",\"Console\",\"1\",\"12,000 K\"\r\n\
+\"antigravity-cli.exe\",\"4041\",\"Console\",\"1\",\"12,000 K\"\r\n\
+\"openclaw.exe\",\"5050\",\"Console\",\"1\",\"20,000 K\"\r\n\
+\"hermes.exe\",\"6060\",\"Console\",\"1\",\"20,000 K\"\r\n\
+\"pi.exe\",\"7070\",\"Console\",\"1\",\"20,000 K\"\r\n\
+\"codex.exe\",\"9999\",\"Console\",\"1\",\"10,000 K\"\r\n\
+\"lapwingd.exe\",\"8080\",\"Console\",\"1\",\"6,000 K\"\r\n";
+        let counts = parse_windows_tasklist_running_agents(sample, 9999);
+        assert_eq!(counts.get("codex").copied(), Some(1), "self PID 9999 must be skipped");
+        assert_eq!(counts.get("claude").copied(), Some(1));
+        assert_eq!(counts.get("opencode").copied(), Some(1));
+        assert_eq!(counts.get("agy").copied(), Some(2));
+        assert_eq!(counts.get("openclaw").copied(), Some(1));
+        assert_eq!(counts.get("hermes").copied(), Some(1));
+        assert_eq!(counts.get("pi").copied(), Some(1));
+        assert!(!counts.contains_key("lapwingd"));
     }
 }

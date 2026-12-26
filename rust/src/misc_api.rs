@@ -11,8 +11,10 @@
 //!   zero shell invocation.
 
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -556,34 +558,54 @@ pub fn validate_external_http_url(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-fn spawn_open_external(safe_url: &str) -> Result<(), String> {
+pub fn spawn_open_external(safe_url: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let mut c = Command::new("open");
-        c.arg(safe_url);
-        c
-    };
+    {
+        let mut cmd = Command::new("open");
+        cmd.arg(safe_url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        return Ok(());
+    }
     #[cfg(all(unix, not(target_os = "macos")))]
-    let mut cmd = {
-        let mut c = Command::new("xdg-open");
-        c.arg(safe_url);
-        c
-    };
+    {
+        let mut cmd = Command::new("xdg-open");
+        cmd.arg(safe_url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        return Ok(());
+    }
     #[cfg(windows)]
-    let mut cmd = {
-        let mut c = Command::new("rundll32");
-        c.args(["url.dll,FileProtocolHandler", safe_url]);
-        c
-    };
-
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
+    {
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let verb: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+        let url_w: Vec<u16> = safe_url.encode_utf16().chain(std::iter::once(0)).collect();
+        let ret = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                url_w.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        } as isize;
+        if ret <= 32 {
+            return Err(format!("ShellExecuteW failed (code {ret})"));
+        }
+        return Ok(());
+    }
 }
 
 #[derive(Deserialize)]
@@ -673,7 +695,49 @@ fn write_clipboard_native(text: &str) -> Result<(), (u16, String)> {
         }
         return Err((501, "Native clipboard bridge is unavailable".to_string()));
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::GlobalFree;
+        use windows_sys::Win32::System::DataExchange::{
+            CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+        };
+        use windows_sys::Win32::System::Memory::{
+            GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+        };
+        const CF_UNICODETEXT: u32 = 13;
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes = wide.len() * std::mem::size_of::<u16>();
+        unsafe {
+            if OpenClipboard(std::ptr::null_mut()) == 0 {
+                return Err((500, "Failed to open clipboard".to_string()));
+            }
+            if EmptyClipboard() == 0 {
+                CloseClipboard();
+                return Err((500, "Failed to clear clipboard".to_string()));
+            }
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if hmem.is_null() {
+                CloseClipboard();
+                return Err((500, "Failed to allocate clipboard memory".to_string()));
+            }
+            let dst = GlobalLock(hmem) as *mut u16;
+            if dst.is_null() {
+                GlobalFree(hmem);
+                CloseClipboard();
+                return Err((500, "Failed to lock clipboard memory".to_string()));
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+            GlobalUnlock(hmem);
+            if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
+                GlobalFree(hmem);
+                CloseClipboard();
+                return Err((500, "Failed to write clipboard".to_string()));
+            }
+            CloseClipboard();
+        }
+        return Ok(());
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = text;
         Err((501, "Native clipboard bridge is unavailable".to_string()))
@@ -841,6 +905,7 @@ mod tests {
                 ("GOOGLE_APPLICATION_CREDENTIALS", None),
                 ("CLOUDSDK_CONFIG", None),
                 ("HOME", None),
+                ("USERPROFILE", None),
             ],
         );
         let gcloud_dir = g.dir.join(".config").join("gcloud");
@@ -857,13 +922,18 @@ mod tests {
         )
         .unwrap();
         std::env::set_var("HOME", &g.dir);
+        std::env::set_var("USERPROFILE", &g.dir);
         std::env::set_var("CLOUDSDK_CONFIG", &gcloud_dir);
 
         let info = discover_local_gcp_credentials();
         assert!(info.found);
         assert_eq!(info.cred_type, "authorized_user");
         assert_eq!(info.project_id, "demo-project-123");
-        assert!(info.display_path.starts_with("~/"));
+        assert!(
+            info.display_path.starts_with("~/") || info.display_path.starts_with("~\\"),
+            "unexpected display_path: {}",
+            info.display_path
+        );
         assert!(!info.credentials_json.is_empty());
 
         let json_val = serde_json::to_value(&info).unwrap();

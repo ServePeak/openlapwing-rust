@@ -29,3 +29,4 @@ pub mod skills;
 pub mod storage;
 pub mod stream;
 pub mod version;
+pub mod web_ui;

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=OpenLapwing
+Comment=Local Multi-Protocol AI Gateway for Coding Agents
+Exec=/usr/bin/lapwingd --open
+Icon=lapwing
+Terminal=false
+Categories=Development;Utility;
+StartupNotify=true
+StartupWMClass=OpenLapwing

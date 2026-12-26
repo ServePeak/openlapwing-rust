@@ -172,5 +172,8 @@ fn ctl_without_daemon_fails_cleanly() {
     let area = TempArea::new("ctl-none");
     let (ok, out) = run_ctl(&area, "ping");
     assert!(!ok, "ctl ping with no daemon must fail, got: {out}");
-    assert!(out.contains("control socket"), "ctl error should name the socket: {out}");
+    assert!(
+        out.contains("control socket") || out.contains("control pipe"),
+        "ctl error should name the control endpoint: {out}"
+    );
 }

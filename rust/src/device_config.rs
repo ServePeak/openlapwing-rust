@@ -10,6 +10,7 @@
 //!   (Go server.go maskSecretKey/isMaskedSecret, config/custom_request.go).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(unix)]
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -812,6 +813,19 @@ fn local_backup_timestamp() -> String {
             );
         }
     }
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::Foundation::SYSTEMTIME;
+        use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+        let mut st: SYSTEMTIME = std::mem::zeroed();
+        GetLocalTime(&mut st);
+        if st.wYear >= 1970 {
+            return format!(
+                "{:04}{:02}{:02}-{:02}{:02}{:02}",
+                st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+            );
+        }
+    }
     let digits: String = crate::backup::format_rfc3339_utc(secs)
         .chars()
         .filter(|c| c.is_ascii_digit())
@@ -892,6 +906,210 @@ pub(crate) fn create_config_snapshot_backup(db_path: &Path, cfg: &DeviceConfig, 
         }
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// OS Launch-at-Login sync (mirrors internal/config/config.go + launch_windows.go)
+// ---------------------------------------------------------------------------
+
+#[cfg(any(target_os = "macos", test))]
+pub const MAC_LAUNCH_AGENT_LABEL: &str = "net.openlapwing.lapwing";
+
+#[cfg(any(target_os = "macos", test))]
+pub fn build_darwin_launch_agent_plist(exe: &str) -> String {
+    let esc = exe
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;");
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n\
+         <dict>\n\
+             <key>Label</key>\n\
+             <string>{MAC_LAUNCH_AGENT_LABEL}</string>\n\
+             <key>ProgramArguments</key>\n\
+             <array>\n\
+                 <string>{esc}</string>\n\
+             </array>\n\
+             <key>RunAtLoad</key>\n\
+             <true/>\n\
+         </dict>\n\
+         </plist>\n"
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn build_linux_autostart_desktop_entry(exe: &str) -> String {
+    let escaped = exe
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%");
+    format!(
+        "[Desktop Entry]\nType=Application\nName=Lapwing\nExec=\"{escaped}\"\nX-GNOME-Autostart-enabled=true\n"
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn sync_linux_launch_at_login(
+    home: &Path,
+    xdg_config_home: Option<&str>,
+    exe: &str,
+    enabled: bool,
+) -> Result<(), String> {
+    let autostart_dir = match xdg_config_home.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(xdg) => PathBuf::from(xdg).join("autostart"),
+        None => home.join(".config").join("autostart"),
+    };
+    let desktop_path = autostart_dir.join("lapwing.desktop");
+    if !enabled {
+        match std::fs::remove_file(&desktop_path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    let desired = build_linux_autostart_desktop_entry(exe);
+    if std::fs::read_to_string(&desktop_path).ok().as_deref() == Some(desired.as_str()) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&autostart_dir).map_err(|e| e.to_string())?;
+    std::fs::write(&desktop_path, desired).map_err(|e| e.to_string())?;
+    let _ = crate::paths::chmod(&desktop_path, 0o644);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn sync_darwin_launch_at_login(home: &Path, exe: &str, enabled: bool) -> Result<(), String> {
+    let plist_dir = home.join("Library").join("LaunchAgents");
+    let plist_path = plist_dir.join(format!("{MAC_LAUNCH_AGENT_LABEL}.plist"));
+    if !enabled {
+        match std::fs::remove_file(&plist_path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    let desired = build_darwin_launch_agent_plist(exe);
+    if std::fs::read_to_string(&plist_path).ok().as_deref() == Some(desired.as_str()) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&plist_dir).map_err(|e| e.to_string())?;
+    std::fs::write(&plist_path, desired).map_err(|e| e.to_string())?;
+    let _ = crate::paths::chmod(&plist_path, 0o644);
+    Ok(())
+}
+
+#[cfg(windows)]
+fn sync_windows_launch_at_login(exe: &str, enabled: bool) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
+        HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    };
+    const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    const VALUE_NAME: &str = "Lapwing";
+    let key_w: Vec<u16> = RUN_KEY.encode_utf16().chain(std::iter::once(0)).collect();
+    let name_w: Vec<u16> = VALUE_NAME.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut hkey: HKEY = std::ptr::null_mut();
+    if !enabled {
+        let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, key_w.as_ptr(), 0, KEY_SET_VALUE, &mut hkey) };
+        if rc == ERROR_FILE_NOT_FOUND {
+            return Ok(());
+        }
+        if rc != 0 {
+            return Err(format!("RegOpenKeyExW failed: {rc}"));
+        }
+        let del = unsafe { RegDeleteValueW(hkey, name_w.as_ptr()) };
+        unsafe { RegCloseKey(hkey) };
+        if del != 0 && del != ERROR_FILE_NOT_FOUND {
+            return Err(format!("RegDeleteValueW failed: {del}"));
+        }
+        return Ok(());
+    }
+    let desired = format!("\"{exe}\"");
+    let val_w: Vec<u16> = desired.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut disp: u32 = 0;
+    let rc = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            key_w.as_ptr(),
+            0,
+            std::ptr::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            std::ptr::null(),
+            &mut hkey,
+            &mut disp,
+        )
+    };
+    if rc != 0 {
+        return Err(format!("RegCreateKeyExW failed: {rc}"));
+    }
+    let set_rc = unsafe {
+        RegSetValueExW(
+            hkey,
+            name_w.as_ptr(),
+            0,
+            REG_SZ,
+            val_w.as_ptr() as *const u8,
+            (val_w.len() * std::mem::size_of::<u16>()) as u32,
+        )
+    };
+    unsafe { RegCloseKey(hkey) };
+    if set_rc != 0 {
+        return Err(format!("RegSetValueExW failed: {set_rc}"));
+    }
+    Ok(())
+}
+
+/// Update OS auto-start configuration (macOS LaunchAgents, Windows Run registry,
+/// or Linux XDG autostart). Skips test binaries and when
+/// `GATEWAY_DISABLE_LAUNCH_AT_LOGIN_SYNC=1`.
+pub fn sync_launch_at_login(enabled: bool) -> Result<(), String> {
+    if let Ok(v) = std::env::var("GATEWAY_DISABLE_LAUNCH_AT_LOGIN_SYNC") {
+        let t = v.trim();
+        if t == "1" || t.eq_ignore_ascii_case("true") {
+            return Ok(());
+        }
+    }
+    let exe_path = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe_str = exe_path.to_string_lossy().into_owned();
+    if exe_str.contains(".test") || exe_str.contains("/deps/") || exe_str.contains("\\deps\\") {
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+        if home.as_os_str().is_empty() {
+            return Ok(());
+        }
+        return sync_darwin_launch_at_login(&home, &exe_str, enabled);
+    }
+    #[cfg(windows)]
+    {
+        return sync_windows_launch_at_login(&exe_str, enabled);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+        if home.as_os_str().is_empty() {
+            return Ok(());
+        }
+        let target_exe = match std::env::var("APPIMAGE") {
+            Ok(v) if !v.trim().is_empty() && Path::new(v.trim()).is_absolute() => v.trim().to_string(),
+            _ => exe_str,
+        };
+        let xdg = std::env::var("XDG_CONFIG_HOME").ok();
+        return sync_linux_launch_at_login(&home, xdg.as_deref(), &target_exe, enabled);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        let _ = enabled;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1017,5 +1235,25 @@ mod tests {
         ];
         assert!(sanitize_active_providers(&mut cfg, &providers));
         assert_eq!(cfg.active_providers, Some(vec!["p1".to_string()]));
+    }
+
+    #[test]
+    fn launch_at_login_builders_and_linux_sync() {
+        let plist = build_darwin_launch_agent_plist("/Applications/OpenLapwing.app/Contents/MacOS/OpenLapwing");
+        assert!(plist.contains("<string>net.openlapwing.lapwing</string>"));
+        assert!(plist.contains("<true/>"));
+
+        let desktop = build_linux_autostart_desktop_entry("/opt/app/lapwingd%1");
+        assert!(desktop.contains("Exec=\"/opt/app/lapwingd%%1\""));
+        assert!(desktop.contains("X-GNOME-Autostart-enabled=true"));
+
+        let dir = tmpdir("autostart");
+        let xdg = dir.join("xdg");
+        sync_linux_launch_at_login(&dir, Some(&xdg.to_string_lossy()), "/usr/bin/lapwingd", true).unwrap();
+        let entry = xdg.join("autostart").join("lapwing.desktop");
+        assert!(entry.is_file());
+        sync_linux_launch_at_login(&dir, Some(&xdg.to_string_lossy()), "/usr/bin/lapwingd", false).unwrap();
+        assert!(!entry.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

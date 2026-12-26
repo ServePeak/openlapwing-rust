@@ -792,6 +792,27 @@ fn copy_skill_dir_recursive(
     Ok(())
 }
 
+fn remove_symlink(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(path)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink_dir() {
+            std::fs::remove_dir(path)
+        } else {
+            std::fs::remove_file(path)
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        std::fs::remove_file(path)
+    }
+}
+
 fn copy_skill_dir(src: &Path, dst: &Path) -> Result<(), String> {
     let mut files = 0usize;
     let mut bytes = 0usize;
@@ -803,8 +824,32 @@ fn create_symlink(src: &Path, dst: &Path) -> std::io::Result<()> {
     {
         std::os::unix::fs::symlink(src, dst)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
+        let is_dir = src.is_dir();
+        let res = if is_dir {
+            std::os::windows::fs::symlink_dir(src, dst)
+        } else {
+            std::os::windows::fs::symlink_file(src, dst)
+        };
+        match res {
+            Ok(()) => Ok(()),
+            // ERROR_PRIVILEGE_NOT_HELD (1314): Developer Mode / elevation is off.
+            // Fall back to copying the skill so enabling skills still works on Windows.
+            Err(e) if e.raw_os_error() == Some(1314) => {
+                if is_dir {
+                    copy_skill_dir(src, dst)
+                        .map_err(|msg| std::io::Error::new(std::io::ErrorKind::Other, msg))
+                } else {
+                    std::fs::copy(src, dst).map(|_| ())
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (src, dst);
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "symlinks not supported on this platform",
@@ -877,7 +922,7 @@ fn disable_skill(name: &str, agent_id: &str, confirm: bool) -> Result<(), SkillE
         Err(e) => return Err(SkillError::BadRequest(e.to_string())),
     };
     if meta.file_type().is_symlink() {
-        return std::fs::remove_file(&dest).map_err(|e| SkillError::BadRequest(e.to_string()));
+        return remove_symlink(&dest).map_err(|e| SkillError::BadRequest(e.to_string()));
     }
     if !confirm {
         return Err(SkillError::IsRealDir);
@@ -938,7 +983,7 @@ fn relink_skill(name: &str, agent_id: &str) -> Result<(), SkillError> {
     let src_path = Path::new(&info.source);
     if meta.file_type().is_symlink() {
         let old_target = std::fs::read_link(&dest).ok();
-        std::fs::remove_file(&dest).map_err(|e| SkillError::BadRequest(e.to_string()))?;
+        remove_symlink(&dest).map_err(|e| SkillError::BadRequest(e.to_string()))?;
         if let Err(e) = create_symlink(src_path, &dest) {
             if let Some(old) = old_target {
                 let _ = create_symlink(&old, &dest);
@@ -2206,7 +2251,7 @@ pub fn uninstall_lapwing_skill(name: &str) -> Result<(), String> {
         }
         if let (Ok(r), Some(ref dr)) = (std::fs::canonicalize(&link), &dst_real) {
             if &r == dr {
-                let _ = std::fs::remove_file(&link);
+                let _ = remove_symlink(&link);
             }
         }
     }
@@ -2856,11 +2901,13 @@ mod tests {
         let _eg = crate::mcp::test_env_lock().lock().unwrap_or_else(|e| e.into_inner());
         let root = temp_dir("lifecycle");
         let prev_home = std::env::var("HOME").ok();
+        let prev_userprofile = std::env::var("USERPROFILE").ok();
         let prev_xdg = std::env::var("XDG_CONFIG_HOME").ok();
         let prev_gw_home = std::env::var("GATEWAY_HOME").ok();
         let prev_data = std::env::var("GATEWAY_DATA_DIR").ok();
         let prev_codex = std::env::var("CODEX_HOME").ok();
         std::env::set_var("HOME", &root);
+        std::env::set_var("USERPROFILE", &root);
         std::env::set_var("XDG_CONFIG_HOME", root.join(".config"));
         std::env::remove_var("GATEWAY_HOME");
         std::env::set_var("GATEWAY_DATA_DIR", root.join(".lapwing"));
@@ -2905,6 +2952,7 @@ mod tests {
 
         for (k, v) in [
             ("HOME", prev_home),
+            ("USERPROFILE", prev_userprofile),
             ("XDG_CONFIG_HOME", prev_xdg),
             ("GATEWAY_HOME", prev_gw_home),
             ("GATEWAY_DATA_DIR", prev_data),

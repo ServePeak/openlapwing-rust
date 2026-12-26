@@ -4,7 +4,7 @@
 //! helpers' own guards).
 #![allow(dead_code)]
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -21,9 +21,9 @@ pub fn go_bin() -> PathBuf {
             return PathBuf::from(v);
         }
     }
-    if let Ok(v) = std::env::var("PATH") {
-        for dir in v.split(':') {
-            let candidate = Path::new(dir).join("go");
+    if let Some(v) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&v) {
+            let candidate = dir.join(if cfg!(windows) { "go.exe" } else { "go" });
             if candidate.is_file() {
                 return candidate;
             }
@@ -85,6 +85,7 @@ impl TempArea {
         vec![
             ("GATEWAY_DATA_DIR".into(), self.data.to_string_lossy().into_owned()),
             ("HOME".into(), self.home.to_string_lossy().into_owned()),
+            ("USERPROFILE".into(), self.home.to_string_lossy().into_owned()),
             ("XDG_CONFIG_HOME".into(), self.xdg.to_string_lossy().into_owned()),
             ("NO_PROXY".into(), "127.0.0.1,localhost".into()),
             ("no_proxy".into(), "127.0.0.1,localhost".into()),

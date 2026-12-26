@@ -1,4 +1,6 @@
-//! Unix control socket (`$DATA/control.sock`, mode 0600) + client.
+//! Local control IPC channel + client.
+//! - Unix (macOS / Linux): Unix domain socket (`$DATA/control.sock`, mode 0600).
+//! - Windows: Named Pipe (`\\.\pipe\openlapwing-<sha256-16>` derived from `data_dir`).
 //!
 //! Tiny line/JSON protocol, one request per connection:
 //!   `{"cmd":"ping"}` / `ping\n`      -> health/status/version/counts
@@ -15,12 +17,47 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+#[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 
 use crate::catalog::{self, CatalogSnapshot};
 use crate::storage::StoragePool;
+
+/// Derive a deterministic Windows Named Pipe path from a control socket path
+/// (or data directory) so multiple isolated `GATEWAY_DATA_DIR` instances never collide.
+pub fn control_pipe_name(sock_path: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let dir = sock_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(sock_path);
+    let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let norm = canonical
+        .to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    let digest = Sha256::digest(norm.as_bytes());
+    let mut hex = String::with_capacity(16);
+    for b in &digest[..8] {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    format!(r"\\.\pipe\openlapwing-{hex}")
+}
+
+/// Human-readable control endpoint label for logs and CLI errors.
+pub fn control_endpoint_display(sock_path: &Path) -> String {
+    #[cfg(unix)]
+    {
+        sock_path.display().to_string()
+    }
+    #[cfg(windows)]
+    {
+        control_pipe_name(sock_path)
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ControlRequest {
@@ -140,7 +177,10 @@ impl ControlState {
     }
 }
 
-async fn handle_connection(stream: UnixStream, state: ControlState) {
+async fn handle_connection<S>(stream: S, state: ControlState)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
     let mut line = String::new();
@@ -168,9 +208,9 @@ async fn handle_connection(stream: UnixStream, state: ControlState) {
     }
 }
 
-/// Bind `control.sock` (0600) and serve until the listener errors or the
-/// process exits. A stale socket file (previous process crashed) is
-/// removed when no live peer answers; a live peer is a hard error.
+/// Bind the control endpoint (`control.sock` mode 0600 on Unix, Named Pipe on Windows)
+/// and serve until the listener errors or the process exits.
+#[cfg(unix)]
 pub async fn serve_control_socket(path: &Path, state: ControlState) -> std::io::Result<()> {
     if path.exists() {
         match tokio::time::timeout(Duration::from_millis(300), UnixStream::connect(path)).await {
@@ -194,7 +234,27 @@ pub async fn serve_control_socket(path: &Path, state: ControlState) -> std::io::
     }
 }
 
+#[cfg(windows)]
+pub async fn serve_control_socket(path: &Path, state: ControlState) -> std::io::Result<()> {
+    use tokio::net::windows::named_pipe::ServerOptions;
+    let pipe_name = control_pipe_name(path);
+    let mut server = ServerOptions::new()
+        .first_pipe_instance(true)
+        .reject_remote_clients(true)
+        .create(&pipe_name)?;
+    loop {
+        server.connect().await?;
+        let connected = server;
+        server = ServerOptions::new()
+            .reject_remote_clients(true)
+            .create(&pipe_name)?;
+        let state2 = state.clone();
+        tokio::spawn(handle_connection(connected, state2));
+    }
+}
+
 /// Async client used by `lapwingd ctl` and by ListenOrReclaim.
+#[cfg(unix)]
 pub async fn request_control(path: &Path, cmd: &str) -> Result<ControlResponse, Box<dyn std::error::Error + Send + Sync>> {
     let mut stream = tokio::time::timeout(Duration::from_secs(3), UnixStream::connect(path))
         .await
@@ -216,6 +276,41 @@ pub async fn request_control(path: &Path, cmd: &str) -> Result<ControlResponse, 
     Ok(serde_json::from_str(&line)?)
 }
 
+#[cfg(windows)]
+pub async fn request_control(path: &Path, cmd: &str) -> Result<ControlResponse, Box<dyn std::error::Error + Send + Sync>> {
+    use tokio::net::windows::named_pipe::ClientOptions;
+    use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
+    let pipe_name = control_pipe_name(path);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut stream = loop {
+        match ClientOptions::new().open(&pipe_name) {
+            Ok(client) => break client,
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err("connect to control pipe timed out (busy)".into());
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Err(e) => return Err(Box::new(e)),
+        }
+    };
+    let mut req = serde_json::to_string(&ControlRequest {
+        cmd: cmd.to_string(),
+    })?;
+    req.push('\n');
+    stream.write_all(req.as_bytes()).await?;
+    stream.flush().await?;
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut line))
+        .await
+        .map_err(|_| "control pipe reply timed out")??;
+    if line.trim().is_empty() {
+        return Err("empty reply from control pipe".into());
+    }
+    Ok(serde_json::from_str(&line)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,5 +321,15 @@ mod tests {
         assert_eq!(parse_request_line("reload\n").cmd, "reload");
         assert_eq!(parse_request_line("  shutdown  ").cmd, "shutdown");
         assert_eq!(parse_request_line("{\"bogus\":true}").cmd, "{\"bogus\":true}");
+    }
+
+    #[test]
+    fn pipe_name_is_deterministic_and_isolated() {
+        let p1 = control_pipe_name(Path::new("/tmp/lapwing-a/control.sock"));
+        let p2 = control_pipe_name(Path::new("/tmp/lapwing-a/control.sock"));
+        let p3 = control_pipe_name(Path::new("/tmp/lapwing-b/control.sock"));
+        assert!(p1.starts_with(r"\\.\pipe\openlapwing-"));
+        assert_eq!(p1, p2);
+        assert_ne!(p1, p3);
     }
 }

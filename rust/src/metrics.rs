@@ -46,6 +46,38 @@ pub fn local_parts(epoch: i64) -> (i64, i64, i64, i64, i64, i64, i64) {
             );
         }
     }
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+        use windows_sys::Win32::System::Time::{
+            FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime,
+        };
+        const WINDOWS_TICK_EPOCH_DIFF_SECS: i64 = 11_644_473_600;
+        let unix_plus = epoch.saturating_add(WINDOWS_TICK_EPOCH_DIFF_SECS);
+        if unix_plus >= 0 {
+            let ticks = (unix_plus as u64).saturating_mul(10_000_000);
+            let ft = FILETIME {
+                dwLowDateTime: (ticks & 0xFFFF_FFFF) as u32,
+                dwHighDateTime: (ticks >> 32) as u32,
+            };
+            let mut utc_st: SYSTEMTIME = std::mem::zeroed();
+            let mut loc_st: SYSTEMTIME = std::mem::zeroed();
+            if FileTimeToSystemTime(&ft, &mut utc_st) != 0
+                && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc_st, &mut loc_st) != 0
+            {
+                let (y, mo, d, h, mi, s) = (
+                    loc_st.wYear as i64,
+                    loc_st.wMonth as i64,
+                    loc_st.wDay as i64,
+                    loc_st.wHour as i64,
+                    loc_st.wMinute as i64,
+                    loc_st.wSecond as i64,
+                );
+                let loc_epoch = epoch_from_civil_utc(y, mo, d, h, mi, s);
+                return (y, mo, d, h, mi, s, loc_epoch - epoch);
+            }
+        }
+    }
     let (y, mo, d, h, mi, s) = civil_from_epoch(epoch);
     (y, mo, d, h, mi, s, 0)
 }

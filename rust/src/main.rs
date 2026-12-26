@@ -94,7 +94,14 @@ fn run_ctl(cmd: &str, data_dir: &std::path::Path) -> ! {
             std::process::exit(if resp.ok { 0 } else { 1 });
         }
         Err(e) => {
-            eprintln!("lapwingd ctl {cmd_norm}: control socket {}: {e:#}", sock.display());
+            #[cfg(unix)]
+            let label = "control socket";
+            #[cfg(windows)]
+            let label = "control pipe";
+            eprintln!(
+                "lapwingd ctl {cmd_norm}: {label} {}: {e:#}",
+                control::control_endpoint_display(&sock)
+            );
             std::process::exit(1);
         }
     }
@@ -113,12 +120,13 @@ fn main() {
     }
     if args.iter().any(|a| a == "--help" || a == "-h" || a == "help") {
         println!(
-            "lapwingd — OpenLapwing gateway daemon (M1)\n\
-             Usage:\n  lapwingd [--config <path>]\n  lapwingd ctl <ping|health|reload|shutdown>\n  lapwingd --version"
+            "lapwingd — OpenLapwing gateway daemon\n\
+             Usage:\n  lapwingd [--config <path>] [--open]\n  lapwingd ctl <ping|health|reload|shutdown>\n  lapwingd --version"
         );
         return;
     }
 
+    let open_dashboard = args.iter().any(|a| a == "--open");
     let config_arg = parse_config_arg(&args);
     let data_dir = paths::resolve_data_dir(config_arg.as_deref());
 
@@ -167,8 +175,8 @@ fn main() {
     let exit_code = rt.block_on(async move {
         // 1) Port first (reclaim-aware): a same-data-dir older instance must
         //    be asked to shut down before we contend for its flock.
-        let listener = match reclaim::listen_or_reclaim(addr, &data_dir, &version, &client).await {
-            Ok(l) => l,
+        let (listener, reclaimed) = match reclaim::listen_or_reclaim_with_status(addr, &data_dir, &version, &client).await {
+            Ok(res) => res,
             Err(e) => {
                 eprintln!("[lapwingd] fatal (listen): {e}");
                 return 1;
@@ -176,13 +184,23 @@ fn main() {
         };
 
         // 2) flock for the process lifetime (dropped at the end of this
-        //    block, i.e. after serving stops). A second instance on a
-        //    different port but the same data dir dies here.
-        let _lock = match lapwingd::flock::try_acquire(&paths::lock_path(&data_dir)) {
-            Ok(l) => l,
-            Err(e) => {
-                eprintln!("[lapwingd] fatal (flock): {e}");
-                return 1;
+        //    block, i.e. after serving stops and metrics flush). A second
+        //    instance on a different port but the same data dir fails fast;
+        //    after reclaiming a port from an older instance, wait briefly for
+        //    the exiting instance's final flush to release lapwing.lock.
+        let lock_path = paths::lock_path(&data_dir);
+        let lock_deadline = std::time::Instant::now()
+            + if reclaimed { Duration::from_secs(5) } else { Duration::ZERO };
+        let _lock = loop {
+            match lapwingd::flock::try_acquire(&lock_path) {
+                Ok(l) => break l,
+                Err(e) if reclaimed && e.kind() == std::io::ErrorKind::AlreadyExists && std::time::Instant::now() < lock_deadline => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(e) => {
+                    eprintln!("[lapwingd] fatal (flock): {e}");
+                    return 1;
+                }
             }
         };
 
@@ -259,7 +277,16 @@ fn main() {
             }
         };
 
-        eprintln!("[lapwingd] listening on {addr} (control.sock {})", paths::control_socket_path(&data_dir).display());
+        let control_display = control::control_endpoint_display(&paths::control_socket_path(&data_dir));
+        eprintln!("[lapwingd] listening on {addr} (control {control_display})");
+        if open_dashboard {
+            let url = format!("http://{addr}/");
+            if let Err(e) = lapwingd::misc_api::spawn_open_external(&url) {
+                eprintln!("[lapwingd] warn: could not open dashboard {url}: {e}");
+            }
+        } else if lapwingd::web_ui::has_web_ui() {
+            eprintln!("[lapwingd] dashboard available at http://{addr}/");
+        }
         let serve_result = axum::serve(
             listener,
             app.into_make_service_with_connect_info::<std::net::SocketAddr>(),

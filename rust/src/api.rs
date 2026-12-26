@@ -454,6 +454,9 @@ async fn normalized_proxy_fallback(
     let orig_path = req.uri().path().to_string();
     let normalized = normalize_proxy_path(&orig_path);
     if normalized == orig_path {
+        if let Some(resp) = crate::web_ui::try_serve(&req, state.port) {
+            return resp;
+        }
         return (StatusCode::NOT_FOUND, "404 page not found\n").into_response();
     }
     match normalized.as_str() {
@@ -2529,6 +2532,20 @@ fn get_local_ip() -> String {
 
 #[cfg(not(unix))]
 fn get_local_ip() -> String {
+    // Pure routing-table lookup (no packets sent) to find the preferred private IPv4.
+    if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+        if sock.connect("192.0.2.1:80").is_ok() {
+            if let Ok(std::net::SocketAddr::V4(addr)) = sock.local_addr() {
+                let octets = addr.ip().octets();
+                let is_private = octets[0] == 10
+                    || (octets[0] == 192 && octets[1] == 168)
+                    || (octets[0] == 172 && (16..=31).contains(&octets[1]));
+                if is_private {
+                    return addr.ip().to_string();
+                }
+            }
+        }
+    }
     String::new()
 }
 
@@ -2873,6 +2890,13 @@ fn post_config_response(state: &ApiState, body: &Bytes) -> Response {
     }
     state.set_master_key(load_master_key(&state.pool));
     drop(_guard);
+
+    if raw_fields.contains("launch_at_login") {
+        let enabled = new_device.is_launch_at_login_enabled();
+        if let Err(e) = crate::device_config::sync_launch_at_login(enabled) {
+            eprintln!("[lapwingd] warn: launch_at_login sync failed: {e}");
+        }
+    }
 
     let new_listen_lan = new_device.cfg_allow_lan();
     let restart_required = new_device.port != state.port_str() || new_listen_lan != false;

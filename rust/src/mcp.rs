@@ -3139,10 +3139,13 @@ fn is_allowed_local_audio_ext(ext: &str) -> bool {
 }
 
 fn is_forbidden_local_transcribe_path(real_path: &Path) -> bool {
-    let raw = real_path
+    let raw_norm = real_path
         .to_string_lossy()
         .replace('\\', "/")
         .to_ascii_lowercase();
+    let raw = raw_norm
+        .strip_prefix("//?/")
+        .unwrap_or(&raw_norm);
     for sys_pref in [
         "/etc/",
         "/private/etc/",
@@ -3155,6 +3158,9 @@ fn is_forbidden_local_transcribe_path(real_path: &Path) -> bool {
         if raw.starts_with(sys_pref) {
             return true;
         }
+    }
+    if raw.contains(":/windows/") || raw.contains("/appdata/roaming/gcloud/") || raw.contains("/appdata/roaming/gh/") {
+        return true;
     }
     for seg in raw.split('/') {
         if matches!(
@@ -6079,20 +6085,41 @@ fn find_in_path(bin: &str) -> bool {
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
     };
+    #[cfg(windows)]
+    let exts: Vec<String> = {
+        let mut list = vec![String::new()];
+        let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+        for ext in pathext.split(';') {
+            let e = ext.trim();
+            if !e.is_empty() && !list.iter().any(|x| x.eq_ignore_ascii_case(e)) {
+                list.push(e.to_ascii_lowercase());
+            }
+        }
+        list
+    };
+    #[cfg(not(windows))]
+    let exts: [&str; 1] = [""];
+
     for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(bin);
-        if candidate.is_file() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if let Ok(meta) = candidate.metadata() {
-                    if meta.permissions().mode() & 0o111 != 0 {
-                        return true;
+        for ext in &exts {
+            let candidate = if ext.is_empty() {
+                dir.join(bin)
+            } else {
+                dir.join(format!("{bin}{ext}"))
+            };
+            if candidate.is_file() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if let Ok(meta) = candidate.metadata() {
+                        if meta.permissions().mode() & 0o111 != 0 {
+                            return true;
+                        }
                     }
                 }
+                #[cfg(not(unix))]
+                return true;
             }
-            #[cfg(not(unix))]
-            return true;
         }
     }
     false

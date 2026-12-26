@@ -64,8 +64,19 @@ pub fn write_admin_token(path: &Path, token: &str) -> io::Result<()> {
     }
     #[cfg(not(unix))]
     {
-        let _ = path;
-        let _ = token;
+        use std::io::Write;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(path)?;
+        f.write_all(token.as_bytes())?;
+        f.write_all(b"\n")?;
         Ok(())
     }
 }

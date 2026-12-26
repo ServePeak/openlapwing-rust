@@ -92,8 +92,22 @@ pub async fn listen_or_reclaim(
     current_version: &str,
     client: &reqwest::Client,
 ) -> std::io::Result<tokio::net::TcpListener> {
+    listen_or_reclaim_with_status(addr, data_dir, current_version, client)
+        .await
+        .map(|(listener, _)| listener)
+}
+
+/// Same as [`listen_or_reclaim`], also returning `true` when the port was
+/// reclaimed from a strictly-older running instance (so the caller can wait
+/// briefly for the exiting instance's final metrics flush to release `lapwing.lock`).
+pub async fn listen_or_reclaim_with_status(
+    addr: std::net::SocketAddr,
+    data_dir: &Path,
+    current_version: &str,
+    client: &reqwest::Client,
+) -> std::io::Result<(tokio::net::TcpListener, bool)> {
     match tokio::net::TcpListener::bind(addr).await {
-        Ok(listener) => return Ok(listener),
+        Ok(listener) => return Ok((listener, false)),
         Err(e) if !addr_in_use(&e) => return Err(e),
         Err(e) => {
             eprintln!("[lapwingd] port {addr} is already in use, inspecting listener: {e}");
@@ -146,7 +160,7 @@ pub async fn listen_or_reclaim(
         match tokio::net::TcpListener::bind(addr).await {
             Ok(listener) => {
                 eprintln!("[lapwingd] older lapwingd ({}) exited cleanly, reclaimed {addr}", info.version);
-                return Ok(listener);
+                return Ok((listener, true));
             }
             Err(e) if !addr_in_use(&e) => return Err(e),
             Err(_) => {}
