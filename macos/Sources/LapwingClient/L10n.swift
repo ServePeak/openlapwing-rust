@@ -105,6 +105,9 @@ public final class L10n {
     }
 
     public func format(_ key: String, _ arguments: CVarArg..., fallback: String? = nil) -> String {
-        String(format: t(key, fallback: fallback), arguments: arguments)
+        // Locale templates use Go-style `%s` placeholders; Swift's
+        // String(format:) needs `%@` for Swift Strings.
+        let template = t(key, fallback: fallback).replacingOccurrences(of: "%s", with: "%@")
+        return String(format: template, arguments: arguments)
     }
 }

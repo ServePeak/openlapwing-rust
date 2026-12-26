@@ -19,6 +19,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let control = ControlClient()
     private var running = false
     private var currentPort: UInt16 = LapwingPaths.port()
+    private var openedDashboardOnLaunch = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -38,7 +39,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func buildStatusItem() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = statusItem.button {
-            if let image = NSImage(systemSymbolName: "bird", accessibilityDescription: "OpenLapwing") {
+            // Prefer the app's own menu-bar mark (template PNG bundled at
+            // Contents/Resources/tray_icon.png); fall back to an SF Symbol.
+            if let icon = Self.loadTrayIcon() {
+                icon.isTemplate = true
+                icon.size = NSSize(width: 18, height: 18)
+                button.image = icon
+            } else if let image = NSImage(systemSymbolName: "bird", accessibilityDescription: "OpenLapwing") {
                 image.isTemplate = true
                 button.image = image
             } else {
@@ -49,6 +56,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu = NSMenu()
         menu.delegate = self
         statusItem.menu = menu
+    }
+
+    /// Load the bundled menu-bar template icon, if present.
+    private static func loadTrayIcon() -> NSImage? {
+        let candidates: [URL] = [
+            Bundle.main.resourceURL?.appendingPathComponent("tray_icon.png"),
+            Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/tray_icon.png"),
+        ].compactMap { $0 }
+        for url in candidates where FileManager.default.fileExists(atPath: url.path) {
+            if let image = NSImage(contentsOf: url) {
+                return image
+            }
+        }
+        return nil
     }
 
     private func buildMenu() {
@@ -146,6 +167,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self else { return }
             if (try? self.control.send(.ping)) != nil {
                 self.refreshStatus()
+                self.openDashboardOnLaunchIfNeeded()
                 return
             }
             if self.launchDaemon() {
@@ -155,6 +177,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
             self.refreshStatus()
+            self.openDashboardOnLaunchIfNeeded()
+        }
+    }
+
+    /// The tray is LSUIElement (menu-bar only): without a window on launch,
+    /// double-clicking the app in Finder looks like nothing happened. Match
+    /// the Go desktop app, which shows its window on launch.
+    private func openDashboardOnLaunchIfNeeded() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.openedDashboardOnLaunch else { return }
+            self.openedDashboardOnLaunch = true
+            self.openDashboard(nil)
         }
     }
 
@@ -258,6 +292,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             alert.runModal()
             return
         }
+        let targetPath = URL(fileURLWithPath: path).standardizedFileURL.path
+        if let runningUI = NSWorkspace.shared.runningApplications.first(where: {
+            $0.executableURL?.standardizedFileURL.path == targetPath
+        }) {
+            runningUI.activate()
+            return
+        }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: path)
         process.environment = ProcessInfo.processInfo.environment
@@ -284,6 +325,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         UserDefaults.standard.set(code, forKey: "LAPWING_LOCALE")
         loadL10n()
         buildMenu()
+        if running {
+            let port = currentPort
+            Task.detached {
+                _ = try? await AdminClient(port: port).saveUISettings(language: code)
+            }
+        }
     }
 
     @objc private func toggleLaunchAtLogin(_ sender: Any?) {
@@ -346,7 +393,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func format(_ key: String, fallback: String, _ arg: String) -> String {
-        let template = t(key, fallback: fallback)
+        // Locale templates come from the Go desktop strings and use Go-style
+        // `%s` placeholders. Swift's String(format:) needs `%@` for a Swift
+        // String; passing a String to `%s` is undefined behavior and crashes.
+        let template = t(key, fallback: fallback).replacingOccurrences(of: "%s", with: "%@")
         return String(format: template, arg)
     }
 
