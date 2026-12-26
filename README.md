@@ -6,24 +6,67 @@
   <img src="assets/brand/logo-light.png" width="460" alt="OpenLapwing — One Gateway. Every Model. Your Keys." />
 </picture>
 
-### The Local Multi-Protocol AI Gateway & Unified Manager for Coding Agents
+### Rust + SwiftUI Multi-Protocol AI Gateway & Native macOS Manager for Coding Agents
 
 **Run Claude Code, Codex, OpenCode, Pi, Antigravity CLI, Hermes Agent, and OpenClaw on any model**<br>
-with lossless cross-protocol translation, custom routing chains, prompt-cache sticky affinity, automatic failover, and one-click takeover & safe restore.
+with a **7.6 MiB Rust daemon (`lapwingd`)**, **pure native SwiftUI dashboard (`OpenLapwingUI`)**, and **AppKit menu-bar tray (`OpenLapwing`)** — **zero WebKit/Electron**, **−62% idle daemon footprint**, **−95.8% desktop resident RAM**, and **exact Go parity**.
 
-[![Website](https://img.shields.io/badge/website-openlapwing.org-0071e3)](https://openlapwing.org)
-[![Release](https://img.shields.io/github/v/release/openlapwing/openlapwing?color=165bf8&label=release)](https://github.com/openlapwing/openlapwing/releases)
-[![Downloads](https://img.shields.io/github/downloads/openlapwing/openlapwing/total?color=10b981&label=downloads)](https://github.com/openlapwing/openlapwing/releases)
-[![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-111111)](https://github.com/openlapwing/openlapwing/releases)
-[![Go](https://img.shields.io/badge/Go-1.27+-00ADD8?logo=go&logoColor=white)](go.mod)
-[![React](https://img.shields.io/badge/React%2019-TypeScript-61DAFB?logo=react&logoColor=black)](web/package.json)
+[![Rust](https://img.shields.io/badge/Rust-lapwingd-000000?logo=rust&logoColor=white)](rust/Cargo.toml)
+[![SwiftUI](https://img.shields.io/badge/macOS-SwiftUI%20%2B%20AppKit-0071e3?logo=apple&logoColor=white)](macos/Package.swift)
+[![Platform](https://img.shields.io/badge/platform-macOS%2014%2B-111111)](macos/Package.swift)
+[![Upstream](https://img.shields.io/badge/upstream-openlapwing%20v0.1.19-165bf8)](https://github.com/open-free-llm-api/openlapwing)
+[![Parity](https://img.shields.io/badge/Go%20parity-275%2F275%20diff%20%7C%2052%2F52%20oracle-10b981)](scripts/verify_parity_matrix.py)
 [![License](https://img.shields.io/badge/license-MIT-111111)](LICENSE)
 
-**English** · [简体中文](README_ZH.md) · [繁體中文](docs/i18n/README.zh-TW.md) · [Русский](docs/i18n/README.ru.md) · [Français](docs/i18n/README.fr.md) · [Português](docs/i18n/README.pt.md) · [Español](docs/i18n/README.es.md) · [日本語](docs/i18n/README.ja.md) · [Türkçe](docs/i18n/README.tr.md) · [Deutsch](docs/i18n/README.de.md) · [Nederlands](docs/i18n/README.nl.md) · [Bahasa Indonesia](docs/i18n/README.id.md) · [Suomi](docs/i18n/README.fi.md)
-
-**[Website](https://openlapwing.org) · [Why OpenLapwing?](#why-openlapwing) · [Screenshots](#screenshots) · [Providers](#supported-providers) · [Download](#download--installation) · [Compare](#how-openlapwing-compares) · [FAQ](#faq)**
+**[What Changed](#whats-new-vs-upstream-v0119--35c2f1f) · [Benchmarks](#ram-cpu--size-comparison-darwinamd64-x86_64) · [Repository Structure](#repository-structure) · [Build from Source](#build-from-source) · [Supported Providers](#supported-providers) · [MCP Guide](#multimodal-generation--mcp-guide) · [FAQ](#faq)**
 
 </div>
+
+---
+
+## What's New vs. Upstream (`v0.1.19` / `35c2f1f`)
+
+This repository ([`ServePeak/openlapwing-rust`](https://github.com/ServePeak/openlapwing-rust)) is a **Rust + native SwiftUI rewrite** of [OpenLapwing](https://github.com/open-free-llm-api/openlapwing), verified side-by-side against the original Go gateway.
+
+- **Native Rust + SwiftUI stack (0 WebKit / 0 Electron)**: `lapwingd` (Rust `axum` + `tokio` + `reqwest` + `rusqlite`) + pure AppKit tray (`OpenLapwing`) + ephemeral native SwiftUI dashboard (`OpenLapwingUI`) that frees 100% of its memory when closed. All 63/63 API paths and 13 UI locales are wired natively.
+- **Exact error, failover, cooldown & auth parity**: immediate `402` balance failover + 24h freeze, Go-matching failover on plain `404`/`400`/`413`/`422`, `classifyUpstreamError` with word-boundary status guards (no false positives on IDs like `request_id=429001`), `classifyAttemptOutcome`, `ExtractHTTPStatusCode`, exact Gemini/Anthropic error envelopes, P0 master-key auth enforcement on `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, and `/v1/messages/count_tokens`, `/v1/v1` + trailing-slash path normalization, `detectClient` precedence, dual `/v1beta/models` list + `200` placeholder, and cross-protocol echoed `model`/`modelVersion`, ID prefixes, and usage fields.
+- **Restored per-harness Usage Analytics + 60s auto-refresh**: `Agent` (per-harness/client) tab toggle alongside `Providers` and `Models` (`clients[]`, `filters.clients`, and `client=` filtering including `Other`, gateway-only `source != 'session_log'`), plus 60-second auto-refresh loops on `Overview` and `Usage Analytics` (auto-cancelled on disappear, preserving active filters and page).
+- **Additional features over upstream**: per-provider custom outbound headers/body fields, model pricing & context metadata, tri-state `free` / `model_free` overrides, `quota_mode`, key expiry & PAYG/monthly display fields, nested routes with cycle detection, and best-effort TPM/TPD `quota_usage` snapshots.
+- **Removed legacy subsystems**: dropped cloud account sync, telemetry (including `v0.1.19` `a088576`), local CLI session-log scraping, and self-updater.
+- **Verified exactness**: `cargo test` **127/127**, live Go-vs-Rust differential suites **275/275** ([matrix](scripts/verify_parity_matrix.py) 108/108, [deep](scripts/verify_parity_deep.py) 55/55, [admin/auth](scripts/verify_parity_admin_and_auth.py) 77/77, [errors/media](scripts/verify_parity_errors_and_media.py) 35/35), and [contract oracle](scripts/verify_contracts.sh) **52/52 PASS**.
+
+### RAM, CPU & Size Comparison (`darwin/amd64`, `x86_64`)
+
+Measured on the same `x86_64` host against identical isolated temp directories (`go build -ldflags="-s -w"` vs. `cargo build --release` stripped; desktop baseline from [`docs/RAM_OPTIMIZATION_HANDOFF.md`](docs/RAM_OPTIMIZATION_HANDOFF.md) and M7 `N=5` medians from [`GOAL_CHECKLIST.md`](GOAL_CHECKLIST.md)):
+
+| Metric | Go (`lapwing`) | Rust + SwiftUI (`lapwingd`) | Delta |
+| :--- | ---: | ---: | ---: |
+| **Headless daemon binary** | 19.13 MiB (`20,061,904` B) | 7.57 MiB (`7,937,016` B) | **−60.4%** |
+| **macOS `.app` bundle** | 42 MB (universal) + WebKit runtime | 31 MB (`x86_64`, **0 WebKit**) | **−26.2%** |
+| ↳ `lapwingd` (signed helper) | — | 7.65 MiB (`8,017,312` B) | — |
+| ↳ `OpenLapwingUI` (ephemeral SwiftUI) | — | 19.44 MiB (`20,382,048` B) | — |
+| ↳ `OpenLapwing` (AppKit tray) | — | 1.98 MiB (`2,076,176` B) | — |
+| **Daemon idle RSS** (empty config) | 13.95 MiB | 5.59 MiB | **−59.9%** |
+| **Daemon idle `phys_footprint`** | 7.24 MiB | 2.73 MiB | **−62.3%** |
+| **Daemon idle CPU** | 0.0% (`0:00.07` total) | 0.0% (`0:00.04` total) | **−42.9% CPU time** |
+| **200-req burst elapsed** (100× health + 100× models) | 0.117 s | 0.093 s | **−20.5% faster** |
+| **200-req burst CPU** | 15.7% (`0:00.13` total) | 9.8% (`0:00.07` total) | **−37.6% CPU%** |
+| **200-req burst RSS / footprint** | 14.68 / 7.85 MiB | 5.75 / 2.81 MiB | **−60.8% / −64.2%** |
+| **Resident desktop RAM (UI closed / baseline)** | ~206 MiB (79.5 MiB Go + WebKit helpers) | **8.73 MiB** (`4.82 MiB` daemon + `3.09 MiB` tray, 17-provider / 3,652-model M7 `N=5` median) | **−95.8%** |
+
+---
+
+## Repository Structure
+
+| Path | Description |
+| :--- | :--- |
+| **`rust/`** | **`lapwingd` daemon** — `axum`/`tokio`/`reqwest`/`rusqlite` multi-protocol gateway, router, cooldown/freeze ladders, media relay, MCP server, skills manager, agent config patcher, backup crypto, control socket (`control.sock`), and 127 unit/integration tests. |
+| **`macos/`** | **Native macOS client & UI** (SwiftPM, macOS 14+) — `LapwingClient` (HTTP admin + Unix-socket control + `L10n`), `OpenLapwingTray` (pure AppKit menu-bar host, zero SwiftUI/WebKit), and `OpenLapwingUI` (10-tab ephemeral native SwiftUI dashboard, zero WebKit). |
+| **`scripts/bundle_rust_swift_app.sh`** | Builds release `lapwingd` + `OpenLapwingTray` + `OpenLapwingUI`, copies 13 locale JSONs, and stages + ad-hoc signs `dist/OpenLapwing.app`. |
+| **`scripts/verify_parity_*.py`** | Four live Go-vs-Rust differential parity suites (`275/275` exact matches) comparing freshly built Go and Rust gateways against separate loopback fault-injecting stubs. |
+| **`scripts/verify_contracts.sh`** | Golden contract oracle (`52/52 PASS`) verifying catalog, protocols, `thoughtSignature`, SSRF, DNS-rebinding, backup crypto, and SQLite WAL compatibility. |
+| **`docs/rust-swiftui/`** | Architecture spec (`SPEC.md`), handoff (`HANDOFF.md`), and living operational log (`RUNNING.md`). |
+| **`cmd/`, `internal/`, `web/`** | Original Go gateway and React 19 UI kept in-tree as the differential parity reference/oracle (and shared 13-language locale JSON source under `web/src/i18n/locales/`). |
 
 ---
 
@@ -31,14 +74,14 @@ with lossless cross-protocol translation, custom routing chains, prompt-cache st
 
 Every coding agent stores its models, API keys, and base URLs in its own format (JSON, JSONC, TOML, YAML) and speaks its own wire protocol (OpenAI Chat, OpenAI Responses, Anthropic Messages, or Gemini Native). Switching providers, using Gemini or DeepSeek inside Claude Code, or recovering from `429` rate limits usually means hand-editing config files across every CLI.
 
-**OpenLapwing** puts a lightweight, single-binary local AI proxy (`127.0.0.1:8399`), bring-your-own-key (BYOK) multi-provider LLM router, and native Go desktop dashboard between your coding agents and your model providers—a zero-CGO LiteLLM alternative that works as a local Claude Code proxy, Codex proxy, OpenCode proxy, and OpenAI proxy:
+**OpenLapwing** puts a lightweight local gateway (`127.0.0.1:8399`) and native desktop dashboard between your coding agents and your model providers:
 
 - **One App, Seven Coding Agents** — Manage **Claude Code, Codex, OpenCode, Pi, Antigravity CLI (`agy`), Hermes Agent, and OpenClaw** from one place. Non-destructive patching preserves your plugins, hooks, MCP servers, and comments, archives originals before the first write, and restores cleanly on exit.
 - **Gateway Routing or Direct Mode — Your Choice** — Route cross-protocol models (e.g., Gemini or DeepSeek in Claude Code, Claude in Codex) through the local gateway, or switch to **Protocol-Matched Direct Mode** to bypass the proxy whenever an upstream natively speaks the agent's protocol.
 - **Lossless Cross-Protocol Translation** — Bidirectional translation across OpenAI Chat, OpenAI Responses, Anthropic Messages, and Gemini Native—preserving multi-turn tool calls, Gemini `thoughtSignature` caches, reasoning/thinking streams, and JSON schemas.
-- **Custom Routing Chains & Smart Auto Pool** — Use it as a local model router and API router: define virtual model IDs (like `coding-primary` or `fast-free`) for model routing across paid and free-tier models with ordered priority failover or round-robin balancing. Enabled routes appear directly in `/v1/models` so any IDE or CLI can select them.
-- **Prompt-Cache Sticky Affinity & Smart LLM Fallback** — Fingerprints sessions (system prompt + first user message) to keep prompt caches warm on the same upstream, and triggers automatic LLM fallback on `429` or upstream errors.
-- **Native Desktop + Official Headless CLI** — Pure-Go, zero-CGO single binary with an embedded React dashboard. Ships both a native desktop window + system tray (`lapwing-desktop`) and an official headless CLI server (`lapwing`) for Linux servers, SSH, and containers.
+- **Custom Routing Chains & Smart Auto Pool** — Define virtual model IDs (like `coding-primary` or `fast-free`) with ordered priority failover or round-robin balancing. Enabled routes appear directly in `/v1/models` so any IDE or CLI can select them.
+- **Prompt-Cache Sticky Affinity & Smart Failover** — Fingerprints sessions (system prompt + first user message) to keep prompt caches warm on the same upstream, and fails over cleanly on `429`, `402` balance errors, or upstream errors.
+- **Native Rust + SwiftUI Desktop & Headless Daemon** — Ships a compact Rust daemon (`lapwingd`), pure AppKit menu-bar tray (`OpenLapwing`), and ephemeral native SwiftUI dashboard (`OpenLapwingUI`) with zero WebKit/Electron overhead.
 - **Official APIs Only — No Subscription-Proxying Ban Risk** — OpenLapwing strictly uses your own official/third-party API keys (and official GCP ADC / Service Account auth) over documented API endpoints. It **never** hijacks or reverse-proxies consumer subscriptions (Claude Pro/Max, ChatGPT Plus/Pro, Copilot), routes all traffic directly from your own machine with no shared-IP relay, and runs **zero background health polling** that could trigger vendor anti-bot bans.
 - **Local-First Security & Privacy** — All API keys live strictly in your local SQLite database (`~/.lapwing/gateway.db`, zero plaintext secrets in `config.toml`), with password-encrypted `.lapwing-backup` exports (PBKDF2-SHA256 + AES-256-GCM).
 
@@ -73,15 +116,15 @@ Every coding agent stores its models, API keys, and base URLs in its own format 
 
 ## Supported Agents
 
-| Agent | Native Protocol | Config Takeover & Restore | Protocol-Matched Direct | Local Session Sync |
-| :--- | :--- | :---: | :---: | :---: |
-| **Claude Code** | Anthropic Messages (`/v1/messages`) | Yes | Yes | Yes |
-| **Codex** | OpenAI Responses (`/v1/responses`) | Yes | Yes | Yes |
-| **OpenCode** | OpenAI Compatible (`/v1/chat/completions`) | Yes | Yes | Yes |
-| **Pi** | OpenAI / Responses / Anthropic | Yes | Yes | Yes |
-| **Antigravity CLI (`agy`)** | Gemini / Vertex AI (`/v1beta/models`) | Official OAuth / Key Config | Yes | Yes |
-| **Hermes Agent** | OpenAI / Anthropic | Yes | Yes | — |
-| **OpenClaw** | OpenAI / Anthropic | Yes | Yes | — |
+| Agent | Native Protocol | Config Takeover & Restore | Protocol-Matched Direct |
+| :--- | :--- | :---: | :---: |
+| **Claude Code** | Anthropic Messages (`/v1/messages`) | Yes | Yes |
+| **Codex** | OpenAI Responses (`/v1/responses`) | Yes | Yes |
+| **OpenCode** | OpenAI Compatible (`/v1/chat/completions`) | Yes | Yes |
+| **Pi** | OpenAI / Responses / Anthropic | Yes | Yes |
+| **Antigravity CLI (`agy`)** | Gemini / Vertex AI (`/v1beta/models`) | Official OAuth / Key Config | Yes |
+| **Hermes Agent** | OpenAI / Anthropic | Yes | Yes |
+| **OpenClaw** | OpenAI / Anthropic | Yes | Yes |
 
 ---
 
@@ -119,7 +162,9 @@ OpenLapwing supports 9 upstream adapter types, letting you combine official pay-
 
 ## Download & Installation
 
-### One-Line Installers (Recommended)
+> **Note:** `ServePeak/openlapwing-rust` currently builds from source on macOS (`bash scripts/bundle_rust_swift_app.sh` → `dist/OpenLapwing.app`). The prebuilt cross-platform installers below are published by the upstream Go project ([`openlapwing/openlapwing`](https://github.com/openlapwing/openlapwing/releases/latest)).
+
+### One-Line Installers (Upstream Go)
 
 Every script downloads directly from GitHub Releases and verifies official `checksums.sha256`:
 
@@ -222,26 +267,33 @@ sha256sum -c checksums.sha256 --ignore-missing
 
 ### Build from Source
 
-**Prerequisites**: [Go](go.mod) (`1.27+`, matching `go.mod`) and [Node.js](https://nodejs.org/) (`20+`).
+**Prerequisites**: Rust stable (`cargo`), Swift 5.10+ / macOS 14+ Command Line Tools (for the native tray & SwiftUI dashboard), and Node.js `20+` (for `check:i18n` and running the legacy Go oracle).
 
 ```bash
-# 1. Clone and install frontend dependencies
-git clone https://github.com/openlapwing/openlapwing.git
-cd openlapwing
-cd web && npm ci && cd ..
+# 1. Clone ServePeak/openlapwing-rust
+git clone https://github.com/ServePeak/openlapwing-rust.git
+cd openlapwing-rust
 
-# 2. Desktop App (builds frontend + native desktop binary -> bin/lapwing-desktop)
-make desktop
-make run-desktop
+# 2. Build & ad-hoc sign the native macOS app bundle (dist/OpenLapwing.app)
+bash scripts/bundle_rust_swift_app.sh
+codesign --verify --deep --strict dist/OpenLapwing.app
 
-# 3. Headless CLI Server (builds frontend + CLI binary -> bin/lapwing)
-make build
-make run
+# 3. Run the Rust daemon standalone
+cargo run --release --manifest-path rust/Cargo.toml
 
-# 4. Dev Mode (Vite HMR on :5173 proxied to :8399) & Tests
-make dev
-go test -race ./internal/...
+# 4. Run full verification (Rust tests + contract oracle + 4 live Go-vs-Rust differential suites)
+cargo test --manifest-path rust/Cargo.toml
+bash scripts/verify_contracts.sh --target rust
+python3 scripts/verify_parity_matrix.py
+python3 scripts/verify_parity_deep.py
+python3 scripts/verify_parity_admin_and_auth.py
+python3 scripts/verify_parity_errors_and_media.py
+
+# 5. Optional: run the i18n parity check across all 13 locales
+cd web && npm run check:i18n && cd ..
 ```
+
+> **Cross-platform / upstream Go builds**: Prebuilt Windows/Linux installers and the original Go gateway live in upstream [`open-free-llm-api/openlapwing`](https://github.com/open-free-llm-api/openlapwing). In this repo, `go-legacy` preserves the Go snapshot locally and `cmd/`, `internal/`, and `web/` remain in-tree as the differential parity reference.
 
 ---
 
@@ -272,12 +324,12 @@ go test -race ./internal/...
 - **Running Session Awareness**: Detects active CLI sessions and reminds you when an agent needs a restart to pick up config changes.
 
 ### Observability & Usage Analytics
-- **Unified Local Metrics**: Tracks requests, input/output tokens, cached tokens & cache hit rate, TTFT, generation speed (tok/s), and success rate per agent, provider, and model.
-- **Local Session Log Sync**: Reads local session logs from supported CLIs in read-only mode so your dashboard reflects full usage even when agents run in Direct Mode.
+- **Unified Local Metrics**: Tracks requests, input/output tokens, cached tokens & cache hit rate, TTFT, generation speed (tok/s), and success rate across **`Agent` (per-harness)**, **`Providers`**, and **`Models`** tabs — sourced strictly from gateway traffic (`source != 'session_log'`).
+- **Auto-Refresh**: `Overview` and `Usage Analytics` refresh every 60s via local gateway SQLite reads (auto-cancelled when hidden/closed, preserving active filters and pagination).
 - **Built-in Playground & Probe**: Test chat/responses endpoints, inspect streaming output, and verify provider model health without leaving the app.
 
 ### Security, Encrypted Backups & Integrations
-- **Two-Tier Local Storage**: Non-sensitive device preferences stay in `config.toml`; provider credentials and gateway keys are isolated in `~/.lapwing/gateway.db` (pure-Go SQLite, WAL mode, `0600` permissions).
+- **Two-Tier Local Storage**: Non-sensitive device preferences stay in `config.toml`; provider credentials and gateway keys are isolated in `~/.lapwing/gateway.db` (SQLite, WAL mode, `0600` permissions).
 - **Encrypted Backup & Restore**: Export and migrate your full setup as a password-protected `.lapwing-backup` archive (PBKDF2-SHA256 + AES-256-GCM) with pre-import preview.
 
 ---
@@ -354,7 +406,7 @@ OpenLapwing shares the same coding-agent ecosystem as [CC Switch](https://github
 | :--- | :--- | :--- |
 | **[CC Switch](https://github.com/farion1231/cc-switch)** | All-in-one Agent config & ecosystem manager | Centralized management for **MCP servers, Skills, Prompts, session reading view, and subscription balance tracking** across 12+ tools. |
 | **[Magpie](https://github.com/yetone/magpie)** | Multi-subscription account pool & privacy gateway | Pooling multiple paid subscriptions (**ChatGPT Pro, Claude Max, Copilot, Coding Plans**) across agents, plus built-in **local prompt secret masking**. |
-| **[OpenLapwing](https://github.com/openlapwing/openlapwing)** | Lightweight pure-Go multi-protocol & multimodal API gateway | A fast, single-binary (**zero-CGO**) gateway built strictly for **official & free-tier API keys**—focusing on lossless 4-protocol chat translation (including Gemini `thoughtSignature`), unified **image / audio / music / video generation relay** (OpenAI, Gemini/Vertex, `SeeAPI`, `fal.ai`, `kie.ai`, `Replicate`), a **built-in MCP server & multimodal Skill**, **prompt-cache sticky affinity**, custom **failover routing chains**, and a **native desktop app + official headless CLI**. |
+| **[OpenLapwing (Rust + SwiftUI)](https://github.com/ServePeak/openlapwing-rust)** | Ultra-lightweight native multi-protocol & multimodal API gateway | A low-memory **Rust daemon (`lapwingd`) + pure native SwiftUI dashboard + AppKit tray** (zero WebKit/Electron) built strictly for **official & free-tier API keys**—delivering exact Go parity for 4-protocol chat translation (including Gemini `thoughtSignature`), unified **image / audio / music / video generation relay** (OpenAI, Gemini/Vertex, `SeeAPI`, `fal.ai`, `kie.ai`, `Replicate`), a **built-in MCP server & multimodal Skill**, **prompt-cache sticky affinity**, custom **failover routing chains**, and per-harness usage analytics. |
 
 ---
 
@@ -446,7 +498,7 @@ OpenLapwing defaults to **Sticky Affinity** (`affinity_policy = "sticky"`), whic
 <details>
 <summary><strong>Can I run OpenLapwing on a headless Linux server or over SSH?</strong></summary>
 
-Yes. Alongside the native desktop app (`lapwing-desktop`), OpenLapwing ships an official single-binary headless CLI server (`lapwing`) for macOS, Linux, and Windows. It embeds the exact same web dashboard, API gateway, and agent tooling without requiring a desktop GUI—see the [Headless CLI Configuration Guide](docs/cli-guide.md) for setup details.
+Yes. Run `cargo run --release --manifest-path rust/Cargo.toml` to start `lapwingd` headless (with `control.sock` IPC and full HTTP API), or use the upstream Go `lapwing` single-binary CLI if you also want the embedded web dashboard over SSH — see [Headless CLI Configuration Guide](docs/cli-guide.md).
 
 </details>
 
@@ -456,11 +508,12 @@ Yes. Alongside the native desktop app (`lapwing-desktop`), OpenLapwing ships an 
 
 | Layer | Technology |
 | :--- | :--- |
-| **Gateway & CLI** | Go 1.27+ (`net/http`, zero-CGO single binary, `embed.FS`) |
-| **Native Desktop & Tray** | [`mygo`](https://github.com/egoist/mygo) (native OS WebView + system tray, no Electron) |
-| **Storage & Metrics** | Pure-Go SQLite ([`modernc.org/sqlite`](https://pkg.go.dev/modernc.org/sqlite), WAL mode) · TOML |
-| **Web Dashboard** | React 19 · TypeScript · Tailwind CSS 4 · Vite 8 · i18next |
-| **Backup Security** | PBKDF2-SHA256 + AES-256-GCM (`.lapwing-backup`) |
+| **Gateway Daemon (`rust/`)** | Rust (`lapwingd`) · `axum` 0.8 · `tokio` · `reqwest` 0.13 (`rustls`, HTTP/2) · `arc-swap` · `lru` · `ring` |
+| **Native Desktop & Tray (`macos/`)** | SwiftPM (macOS 14+) · pure AppKit `NSStatusItem` tray (`OpenLapwing`) · ephemeral native SwiftUI dashboard (`OpenLapwingUI`, zero WebKit) |
+| **Storage & Metrics** | SQLite (`rusqlite`, WAL mode, system `libsqlite3.dylib`) · TOML · `0600` credentials DB |
+| **Localization** | 13 locales loaded on demand from `web/src/i18n/locales/*.json` (`npm run check:i18n`) |
+| **Backup Security** | PBKDF2-SHA256 + AES-256-GCM (`.lapwing-backup`, bidirectional Go parity) |
+| **Parity Reference / Oracle** | Original Go gateway (`cmd/`, `internal/`) + React 19 UI (`web/`) + 4 live Python differential suites + Go contract oracle |
 
 ---
 
