@@ -814,3 +814,288 @@ BENCH_RAM: PASS
   cross-protocol SSE event translation, exact live-upstream behavior for the
   admin probe endpoints, and rebuilding `dist/OpenLapwing.app` with the parity
   binary.
+
+## Post-M7 parity pass (completed 2026-12-25)
+
+- **Router quota counters** (`rust/src/router.rs`): `RouterState` now keeps
+  best-effort RPM/RPD/TPM/TPD counters mirroring Go `poolState`
+  (`rpmWindow`/`dailyCounts`/`tpmWindow`/`dailyTokens`), plus
+  `quota_usage_snapshot` emitting Go-shaped rows (used/limit values and reset
+  hints). Four new unit tests mirror Go `internal/router/pool_quota_test.go`:
+  `quota_snapshot_provider_mode_counts_tokens`,
+  `quota_snapshot_model_mode_per_model_rows`,
+  `quota_snapshot_counts_dispatched_requests`, `quota_snapshot_honors_pool_key`.
+- **`/api/stats` live quota_usage** (`rust/src/admin.rs`): replaced the
+  zero-baseline snapshot with `state.router.quota_usage_snapshot(&snap)`.
+  Verified live against a stub upstream: one dispatched request produced
+  `rpm_used: 1, rpd_used: 1, rpm_reset_ms: 59982`; a completed reply recorded
+  `tpm_used: 150, tpd_used: 150`; a streamed reply added 50 more tokens
+  (`tpm_used: 200`).
+- **Cross-protocol SSE translation** (`rust/src/stream.rs`, new): parses
+  upstream SSE events and re-emits them in the inbound protocol's shape for
+  Chat, Anthropic Messages, Responses and Gemini. Text and reasoning deltas
+  stream through; tool calls accumulate and emit at finish. Five unit tests.
+  Verified live: Anthropic Messages inbound against an OpenAI upstream emitted
+  `message_start` → `content_block_start` → `content_block_delta` →
+  `content_block_stop` → `message_delta` → `message_stop`; Gemini inbound
+  emitted `candidates` chunks with `finishReason: STOP` and `usageMetadata`;
+  same-protocol Chat still relays raw upstream bytes.
+- **Embedded model-scores catalog** (`rust/src/scores.rs` + copied
+  `rust/src/baseline_model_scores.json`): mirrors Go
+  `internal/catalog/scores.go` — `normalize_score_key`, alias index,
+  conservative date/revision suffix stripping, `lookup`, `resolve_map`, `meta`.
+  Eight unit tests including Go's exact cross-provider cases
+  (`openrouter/google/gemini-helium:free` → S, `models/gemini-2.5-flash` → C,
+  `@cf/meta/llama-3.3-70b-instruct-fp8-fast` → C, …) and Go's
+  anti-false-positive guards (distilled/smaller variants must miss).
+  `/api/models/scores` verified live: `version 2026-12-20`,
+  `source "Artificial Analysis v3 + models.dev"`, `model_count 357`, and
+  `?models=agnes-2-5-flash,gpt-4.1,nope-xyz` returned the two known models and
+  omitted the miss.
+- **App bundle**: `bash scripts/bundle_rust_swift_app.sh` rebuilt
+  `dist/OpenLapwing.app` with the parity daemon
+  (`Contents/Helpers/lapwingd` 6,179,152 B);
+  `codesign --verify --deep --strict` exit 0 (`VERIFY_OK`);
+  `plutil -extract LSUIElement raw` → `true`; `otool -L` on the tray shows no
+  SwiftUI/WebKit linkage.
+- **Test gate**: `cargo test --lib` → **65 passed; 0 failed** (was 48 at the
+  start of this pass; +4 quota, +5 stream, +8 scores).
+- **Not runnable in this sandbox**: Go oracle and Go-seeded integration tests
+  (`~/go/pkg/mod` unreadable), SwiftPM `swift build` (denied; direct `swiftc`
+  fallback used). Last recorded oracle result remains M4 52/52 both targets.
+- **Still outstanding**: live-upstream validation of the admin probe endpoints
+  against real providers (needs real credentials).
+
+### Admin probe response-shape parity (2026-12-25, follow-up)
+
+- `/api/check-health` (`rust/src/admin.rs`): was returning `{"provider":"ok"|"frozen"}`;
+  now mirrors Go `metrics.TriggerHealthCheck` — probes one enabled chat model
+  per active provider (8s timeout, concurrent), returns
+  `HEALTHY (<ms>ms, cached=<n>)` / `FAILED: ...` / `SKIPPED (...)` strings.
+  Verified live against a stub upstream: `{"p1":"HEALTHY (2ms, cached=0)"}`.
+- `/api/providers/test` and `/api/models/test`: were returning
+  `success`/`ok`/`message`; now emit Go's `status` (`healthy`|`error`|`skipped`),
+  `error`, `latency_ms`, `updated_at`, `provider_disabled`, `provider`, `model`
+  — the shape `web/src/api/index.ts` actually reads. Media-only providers
+  return `skipped`; a healthy probe unfreezes the provider. Verified live:
+  `{"status":"healthy","provider":"p1","model":"m1","latency_ms":0,
+  "error":"","updated_at":...,"provider_disabled":false}`.
+- `cargo test --lib` still 65/65; `dist/OpenLapwing.app` rebuilt and signed
+  (`codesign --verify --deep --strict` exit 0).
+
+### frozen_providers object shape (2026-12-25, follow-up)
+
+- `frozen_providers` was returning plain strings (`["p1"]`); Go returns
+  `[]router.FrozenProviderStatus` objects (`provider`, `label`, `remaining_ms`,
+  `until_unix_ms`, `reason`, `level`), and `web/src/components/FrozenProvidersBanner.tsx`
+  reads `fp.provider` / `fp.remaining_ms`. Fixed in `rust/src/router.rs`
+  (`frozen_provider_statuses`) and wired into `/api/stats`, `/api/routes` and
+  `/api/providers/unfreeze`; `FrozenEntry` now carries the ladder `level`
+  (persisted and restored). Inactive providers are omitted, matching Go.
+- Two new unit tests: `frozen_provider_statuses_are_go_shaped`,
+  `frozen_provider_statuses_skip_inactive_providers`.
+- Verified live with a seeded freeze row (restart to load):
+  `/api/routes` → `[{"level":1,"provider":"p1","reason":"rate_limit",
+  "remaining_ms":292731,"until_unix_ms":1798192635331}]`; `/api/stats` the same.
+- `cargo test --lib`: **67 passed; 0 failed**.
+- `dist/OpenLapwing.app` rebuilt and signed again (`codesign --verify --deep
+  --strict` exit 0; `LSUIElement` true; 0 SwiftUI/WebKit refs in the tray).
+
+### /api/gateway/protocol-check full shape (2026-12-25, follow-up)
+
+- Was a single `{success, model, protocol, message}` health ping; now mirrors
+  Go `handleAPIGatewayProtocolCheck` (`internal/server/protocol_check.go`):
+  probes `/v1/chat/completions`, `/v1/responses`, `/v1/messages` and
+  `/v1beta/models/<model>:generateContent` against the gateway itself and
+  returns `{ok, passed, total, model, paused, auth_enabled, total_tokens,
+  duration_ms, results[]}` with per-protocol `status_code`, `latency_ms`,
+  `provider`, `resolved_model`, `input_tokens`, `output_tokens`, `error`.
+  Supports the `protocol` filter, the paused fast-fail (503, 0 tokens), master
+  key auth headers, and Go's error-message extraction/redaction/truncation.
+- Verified live against a 4-protocol stub upstream: `ok: true, passed: 4,
+  total: 4, total_tokens: 28`, with `provider: "p1"` and `resolved_model: "m1"`
+  on each of the four results.
+- `cargo test --lib`: 67/67. `dist/OpenLapwing.app` rebuilt and signed
+  (`codesign --verify --deep --strict` exit 0).
+
+### fetch-models + proxy/test response shapes (2026-12-25, follow-up)
+
+- `/api/providers/fetch-models`: was returning `{success, models, fetched_at}`;
+  now returns Go's `{models, count, fetched_at}` (`count` is what
+  `web/src/api/index.ts` reads).
+- `/api/proxy/test`: message strings aligned with Go —
+  `Local proxy port unreachable (<host:port>): <err>` (dial error and timeout
+  distinguished) and `Outbound network connection failed: <err>`.
+- `cargo test --lib`: 67/67. `dist/OpenLapwing.app` rebuilt and signed
+  (`codesign --verify --deep --strict` exit 0).
+
+### RAM gate re-check after parity work (2026-12-25)
+
+- `BENCH_N=1 BENCH_COLD_TIMES=0 BENCH_LOAD_SECS=5 BENCH_DECAY_SECS=5 bash scripts/bench_ram.sh`
+  → `BENCH_RAM: PASS` (embedded fixture seeder; Go oracle build unavailable in
+  this sandbox).
+- cold-0s 6,615,040 B (limit 10,485,760); load-max 7,323,648 B; decay delta
+  +708,608 B (limit 3,145,728); tray idle 3,244,032 B; daemon+tray 9,494,528 B
+  (limit 26,214,400); OpenLapwing WebKit helpers: 0.
+- The embedded 357-model score catalog and the stream translator did not push
+  the daemon near the limit.
+
+### App bundle: icon + launch fixes (2026-12-25)
+
+- **Missing logo**: `scripts/bundle_rust_swift_app.sh` never copied the app
+  icon or set `CFBundleIconFile`, so `dist/OpenLapwing.app` had an empty
+  `iconDict` and showed the generic document icon. Now copies
+  `build/AppIcon.icns` → `Contents/Resources/AppIcon.icns` and sets
+  `CFBundleIconFile=AppIcon` (same asset the Go bundle uses). Also copies
+  `cmd/desktop/assets/tray_icon_32.png` → `Contents/Resources/tray_icon.png`
+  and the tray prefers that template PNG over the SF Symbol fallback.
+- **Bundle version**: `CFBundleShortVersionString` was `0.1.0`; now `0.1.18`
+  to match `VERSION` and the daemon.
+- **"Fails to open"**: the tray is `LSUIElement=true` (menu-bar only) and
+  showed no window on launch, so double-clicking the app looked like nothing
+  happened. The tray now opens the dashboard once on launch (matching the Go
+  desktop app, which shows its window on launch). `OpenLapwingUI` also calls
+  `setActivationPolicy(.regular)` + `activate(ignoringOtherApps: true)` in
+  `applicationDidFinishLaunching`, since it is spawned as a bare executable
+  rather than via LaunchServices and otherwise never comes to the front.
+- Rebuilt: `bash scripts/bundle_rust_swift_app.sh` → `codesign --verify
+  --deep --strict` exit 0; `AppIcon.icns` (560,751 B) and `tray_icon.png`
+  (639 B) present; tray still 0 SwiftUI/WebKit refs; tray binary stays alive.
+- Note: GUI launch cannot be exercised in this sandbox (`open -a Calculator`
+  fails identically, and a minimal Swift app's `applicationDidFinishLaunching`
+  never fires), so the launch fix is verified by build + code inspection, not
+  by a live window.
+
+### App bundle crash on launch: `%s` format placeholders (2026-12-25)
+
+- **Root cause**: the tray's `format()` helper passed a Swift `String` to
+  `String(format:)` with a Go-style `%s` placeholder taken from the bundled
+  locale JSON (`cmd/desktop/locales.json` → `Contents/Resources/locales/*.json`:
+  `status_running`, `copy_address`, `tooltip`). `%s` expects a C string, so
+  this is undefined behavior and segfaults. Reproduced standalone:
+  `String(format: "Status: Running (:%s)", "8399")` → exit 139 (SIGSEGV).
+  `buildMenu()` → `updateMenuState()` runs during `applicationDidFinishLaunching`,
+  so the app died immediately on launch ("The application is not open anymore").
+- **Fix**: both `format` helpers now convert `%s` → `%@` before calling
+  `String(format:)`:
+  - `macos/Sources/OpenLapwingTray/main.swift` (`format(_:fallback:_:)`)
+  - `macos/Sources/LapwingClient/L10n.swift` (`format(_:_:fallback:)`)
+- Verified the corrected helper standalone: all four templates
+  (`Status: Running (:%s)`, `Copy Gateway URL (%s)`, `OpenLapwing is running (%s)`,
+  `Status: Läuft (:%s)`) format correctly and the process exits 0.
+- Rebuilt `dist/OpenLapwing.app`; `codesign --verify --deep --strict` exit 0.
+- Note: GUI launch still cannot be exercised in this sandbox (a minimal Swift
+  app's `applicationDidFinishLaunching` never fires here), so this is verified
+  by the standalone reproduction plus the build.
+
+### Full 10-tab native SwiftUI rebuild & Rust backend parity pass (2026-12-26)
+
+- **Fixed orphaned LaunchServices `-600` blocker**: terminated 7 leftover
+  sandboxed `dist/OpenLapwing.app` test processes (`86308`, `86344`, `92620`,
+  `92621`, `50984`, `52142`, `52222`); verified `open` launches all three
+  binaries cleanly with zero `-600 procNotFound` errors.
+- **Fixed fatal `LapwingClient` / `OpenLapwingUI` bugs found via vision diff**:
+  - `RouteTargetStatus.model` made optional (`String?`) so nested route targets
+    no longer abort `/api/config` and `/api/routes` decoding.
+  - `FrozenProviderStatus` updated to Go's object shape on `StatsResponse`,
+    `RoutesResponse`, and `UnfreezeResponse` (tolerating legacy string arrays).
+  - Fixed `OverviewView` success rate (was multiplying `91.24` by 100 → `9124.0%`).
+  - Isolated per-endpoint loading in `DashboardModel.reloadAll()` so one error
+    never blanks the entire dashboard.
+  - Top-aligned `ProvidersView`, added `app_icon.png` copy to
+    `scripts/bundle_rust_swift_app.sh`, and added path-scoped single-instance
+    `OpenLapwingUI` activation to `OpenLapwingTray/main.swift`.
+- **Rust backend parity modules wired into `rust/src/lib.rs` and `rust/src/api.rs`**:
+  - `rust/src/agents.rs` (all 7 agents, fail-closed JSONC/TOML/YAML patching,
+    `live-first-write` backup, direct mode, restore, test, launch-terminal, MCP
+    agent apply/remove)
+  - `rust/src/misc_api.rs` (`/api/providers/secret`, `/api/providers/gcp-local-adc`,
+    `/api/ui/settings`, `/api/open-external`, `/api/clipboard`)
+  - `rust/src/mcp.rs` (`/mcp`, `/mcp/lapwing`, `/api/mcp/rpc`, `/mcp/hub`,
+    library CRUD/toggle/sync/resolve/import/add-hub, 12 templates, SSRF-safe
+    registry search, real `/api/agents/mcp/status` tool definitions)
+  - `rust/src/skills.rs` (built-in `lapwing-multimodal`, search, preview,
+    install, update, uninstall, toggle, relink, pure-Rust ZIP+DEFLATE reader)
+  - `rust/src/media.rs` (image/TTS/STT/music/video relay, local `MediaStore`
+    with traversal guards & byte ranges, `media_tasks` SQLite store, manual
+    multipart parser, `/api/playground/*`)
+- **Native SwiftUI 10-tab dashboard** (`macos/Sources/OpenLapwingUI/`):
+  - `Theme.swift` (exact Go dark/light palette `#151920` / `#1D222B` / `#7C3AED`),
+    `ContentView.swift` (collapsible branded sidebar, app icon, version pill,
+    10 tabs), `OverviewView.swift` (Swift Charts area curve, 6 KPI cards,
+    frozen-provider banner, Connected Agents, Recent Requests),
+    `ProvidersView.swift` (search, multi-select, toggles, Add/Edit/Delete sheet,
+    Fetch Models, Test, Unfreeze), `ModelsView.swift` (filters, AA Score badges,
+    pagination, Set Default, Test), `RoutesView.swift` (visual chains, nested
+    route pills, Create/Edit/Delete/Toggle), `AgentsView.swift`, `MCPView.swift`,
+    `SkillsView.swift`, `UsageLogsView.swift` (Swift Charts analytics + detail
+    sheet), `PlaygroundView.swift` (Chat + Image + Media Tasks),
+    `SettingsView.swift` (General/Network & Security/Data & Backup/About, live
+    13-locale switcher, 4-protocol self-check, backup Export/Preview/Import).
+- **Verification**:
+  - `cargo test --manifest-path rust/Cargo.toml --lib`: **91 passed; 0 failed**
+  - `bash scripts/bundle_rust_swift_app.sh`: `codesign --verify --deep --strict`
+    exit 0; `otool -L` confirms **0 SwiftUI/WebKit** in tray and **0 WebKit** in UI.
+  - All 6 new endpoint groups returned **HTTP 200** live on isolated `:18602`.
+  - Vision-diff v3 captured at exact `1320×860` matching Go with seeded
+    `provider_freezes` row (`oracle-openai-429`): amber Frozen banner and pill
+    rendered cleanly with zero error banners across all verified tabs.
+
+### 1:1 native SwiftUI pixel-parity rebuild across all 10 tabs & drawers (2026-12-26)
+
+- Rebuilt shared design primitives (`Theme.swift`, `SharedComponents.swift`,
+  `ContentView.swift`, `LapwingUIApp.swift`) with exact `web/src/index.css`
+  light/dark palette (`#151920` / `#1D222B` / `#7C3AED`), custom pill
+  `LapwingSwitch` & `LapwingCheckbox`, branded provider/agent glyphs,
+  `SlideOverDrawer`, `CenteredModal`, `ConfirmDialogView`, `ToastPillView`,
+  `FrozenProvidersBannerView`, `ModelScoreBadgeView` (with popover),
+  `ModelPickerModalView`, and all 17 `ProviderPreset` presets + Custom.
+- Rebuilt all 10 views in parallel to match Go's exact screens, buttons,
+  drawers, modals, and confirmation dialogs:
+  - `OverviewView.swift` (status/copy pill, Reload/Pause, MCP quick strip,
+    setup & nudge cards, 6 KPI cards, Swift Charts traffic curve w/ floating
+    `Peak` tooltip, Connected Agents w/ switches & Direct→Gateway confirm,
+    Upstream routes w/ `P1`/`P2+`, Recent Requests 5-col table w/ expandable
+    error pill).
+  - `ProvidersView.swift` (7-col table, `All`/`Enabled`/`Disabled`/`Needs retry`
+    bar, bulk select/test/delete, `•••` menu, **Add Upstream 2-col split
+    slide-over drawer** w/ 17 presets + Custom, **Provider Detail slide-over
+    drawer** w/ `Overview` + `Logs` tabs & inline `Edit config` form).
+  - `ModelsView.swift` (read-only Default pill, `Available`/`All`/`Disabled`,
+    top-4 provider chips + searchable `More (+N)` popover, modality/price/AA
+    category filters, 9-col sortable table, pinned `auto` row, inline `+N`
+    provider expansion, `•••` menu w/ Copy cURL, `+100 more` pagination).
+  - `RoutesView.swift` (4-tab modality bar, `auto` pool card, custom route
+    cards, empty starters, collapsible Global routing policy w/
+    `ModelPickerModalView`, **New/Edit/Auto Configure slide-over drawer** w/
+    `Scene Route`/`Model Redirect`, 3 strategy cards, target chain editor &
+    cycle error banner).
+  - `AgentsView.swift` (Multimodal Extensions strip, `Gateway | Direct` toggle,
+    model picker pill, `agy` Credentials modal, collapsible 2-col uninstalled
+    grid, `Custom AI Agent Setup` w/ live 4-protocol check & Preview drawer).
+  - `MCPView.swift` (7-agent MCP server matrix, pinned `lapwing Built-in` row
+    w/ `Details` drawer & 10 client config snippet tabs, `Paste config` modal,
+    Add/Edit drawer w/ `Manual / Templates` & `Search Official Registry`).
+  - `SkillsView.swift` (7-agent symlink matrix, pinned `lapwing-multimodal
+    Built-in` row w/ `SKILL.md` preview modal, `Install Skill` drawer w/
+    `Registry`/`GitHub`/`Local`).
+  - `UsageLogsView.swift` (range/provider/model filters, 4 KPI tabs w/ info
+    popovers, collapsible Swift Charts curve, 10-col logs + sortable 7-col
+    Providers/Models tables, Request Details slide-over drawer w/ failover
+    attempts timeline).
+  - `PlaygroundView.swift` (7-tab segmented bar: `Chat`, `Responses`,
+    `Image`, `Audio` [TTS/STT/Music], `Video`, `MCP`, `Models`, collapsible
+    Parameters, `Copy cURL`, Recent Tasks).
+  - `SettingsView.swift` (`General`, `Network & Security`, `Data & Backup`,
+    `About` w/ version badge, `Rust / SwiftUI` runtime, live 13-language
+    switcher, Proxy presets & Test, Master Key generate/reveal/copy, LAN
+    endpoints, Backup export/preview/merge-or-replace import, dismissible Star
+    banner).
+- Fixed final vision-diff nits (`Upstream routes` single-line header,
+  Playground `Available (3678)` & untruncated `All Providers` chip, About
+  runtime string `Rust / SwiftUI`).
+- Verified: `bash scripts/bundle_rust_swift_app.sh` exit 0,
+  `codesign --verify --deep --strict dist/OpenLapwing.app` exit 0,
+  `TRAY: 0 SwiftUI/WebKit`, `UI: 0 WebKit`; side-by-side vision diff verified
+  across all 10 tabs, `Add Upstream Provider` drawer, `New Custom Route`
+  drawer, and all 4 `Settings` sub-tabs (`1320×860`).

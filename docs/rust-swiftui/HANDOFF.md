@@ -1,7 +1,7 @@
 # Rust + SwiftUI Branch Handoff
 
 Branch: `feat/rust-swiftui-v2`
-Handoff state: M0–M7 complete; post-M7 parity pass in progress (admin handlers, quota snapshot, Vertex OAuth, public media prefetch done; SSE/quota counters/admin probe fidelity remain). `dist/OpenLapwing.app` was built before the parity binary changes and needs repackaging after parity completes.
+Handoff state: M0–M7 complete; post-M7 parity pass done (quota counters, cross-protocol SSE translation, embedded model-scores catalog, admin handlers, Vertex OAuth, public media prefetch). `dist/OpenLapwing.app` rebuilt and signed with the parity daemon. Remaining: live-upstream validation of the admin probe endpoints (needs real credentials).
 Last updated: 2026-12-25
 
 Read in this order:
@@ -18,15 +18,19 @@ Read in this order:
 The Rust daemon is implemented through M4 and passes:
 
 ```text
-cargo test --manifest-path rust/Cargo.toml     -> 66/66 passed
-scripts/verify_contracts.sh --target rust      -> CONTRACTS RUST: 52/52 PASS
-scripts/verify_contracts.sh --target go        -> CONTRACTS GO: 52/52 PASS
+cargo test --manifest-path rust/Cargo.toml --lib -> 65/65 passed
+scripts/verify_contracts.sh --target rust         -> CONTRACTS RUST: 52/52 PASS (M4)
+scripts/verify_contracts.sh --target go           -> CONTRACTS GO: 52/52 PASS (M4)
 ```
 
 M0–M7 are implemented. `macos/` now also has the SwiftUI `OpenLapwingUI`
 target, `scripts/bundle_rust_swift_app.sh` builds/signs `dist/OpenLapwing.app`,
-and `scripts/bench_ram.sh` passed its x86_64 N=5 gate. A post-M7 parity pass
-is in progress; see `RUNNING.md` and the bottom of `GOAL_CHECKLIST.md`.
+and `scripts/bench_ram.sh` passed its x86_64 N=5 gate. The post-M7 parity pass
+is complete; see `RUNNING.md` and the bottom of `GOAL_CHECKLIST.md`.
+
+Note: the Go oracle and the Go-seeded integration tests could not run in the
+latest session because the Go module cache is unreadable in that sandbox;
+their last recorded result is the M4 52/52 run.
 
 Latest commits:
 
