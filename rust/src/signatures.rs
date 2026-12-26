@@ -1,5 +1,5 @@
-//! M4 thoughtSignature store: 256-entry in-memory LRU backed by SQLite,
-//! with zero boot preload (DESIGN §4). Mirrors the storage schema and
+//! Thought-signature store: 256-entry in-memory LRU backed by SQLite,
+//! with zero boot preload. Mirrors the storage schema and call_id model of
 //! call_id model of Go `internal/adapter/signatures.go`, while replacing
 //! Go's 5000-entry eager map with the bounded lazy LRU required by the
 //! memory budget.

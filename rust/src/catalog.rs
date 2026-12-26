@@ -239,7 +239,7 @@ pub struct ProviderEntry {
     pub auth_type: StrRef,
     pub source: StrRef,
     /// Secrets interned like every other string; accessors below. Kept for
-    /// the M3 router. Never derive-printed (ranges only).
+    /// the router. Never derive-printed (ranges only).
     pub api_key: StrRef,
     pub credentials_json: StrRef,
     pub enabled: bool,
@@ -272,7 +272,7 @@ pub struct ModelEntry {
     /// Effective free flag precomputed at load (model > provider > None).
     pub free: Option<bool>,
     /// Per-model `model_free` entry only (None = inherit provider level).
-    /// Added in M2 so GET /api/config can reconstruct the original map.
+    /// Stored so GET /api/config can reconstruct the original map.
     pub model_free: Option<bool>,
     pub quota: Option<QuotaSpec>,
     pub available: bool,
@@ -281,7 +281,7 @@ pub struct ModelEntry {
     pub error: StrRef,
     pub updated_at: i64,
     pub supports_vision: Option<bool>,
-    /// Whether a `model_status` entry existed at load (M2: distinguishes
+    /// Whether a `model_status` entry existed at load (distinguishes
     /// "no health record" from a zero-valued record, like Go map lookup).
     pub has_health: bool,
     /// Whether a `model_pricing` entry existed at load.
@@ -289,7 +289,7 @@ pub struct ModelEntry {
 }
 
 /// One provider's contribution to an aggregated (cross-provider) model.
-/// Precomputed at snapshot build (M2) so catalog listing streams from the
+/// Precomputed at snapshot build so catalog listing streams from the
 /// index with no per-request HashMap grouping.
 #[derive(Clone)]
 pub struct AggContrib {
@@ -341,7 +341,7 @@ pub struct CatalogSnapshot {
     active_providers: Vec<StrRef>,
     /// True when ActiveProviders was nil in Go terms (all providers active).
     active_implicit_all: bool,
-    /// Cross-provider aggregated models in first-appearance order (M2).
+    /// Cross-provider aggregated models in first-appearance order.
     aggregated: Vec<AggregatedModel>,
     index: CatalogIndex,
 }
@@ -662,7 +662,7 @@ impl CatalogSnapshot {
             self.arena_str(p.credentials_json),
         )
     }
-    /// Cross-provider aggregated models in first-appearance order (M2).
+    /// Cross-provider aggregated models in first-appearance order.
     pub fn aggregated_models(&self) -> &[AggregatedModel] {
         &self.aggregated
     }

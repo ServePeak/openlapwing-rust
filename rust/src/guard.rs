@@ -1,4 +1,4 @@
-//! Admin-API security guards (DESIGN §3.4, M2 task 1).
+//! Admin-API security guards.
 //!
 //! Go reference behavior (`internal/server/server.go`):
 //! - Loopback peer restriction for dashboard/admin routes: `isLocalRequest`
@@ -7,7 +7,7 @@
 //! - DNS-rebinding `Host` check (server.go:592-596) -> 403
 //!   "forbidden host header (DNS rebinding protection)".
 //!   Go `isAllowedHostHeader` (server.go:215) is name-based (any loopback IP,
-//!   `example.com`, any/no port). DESIGN §3.4 + the M2 task mandate the
+//!   `example.com`, any/no port). This module enforces the
 //!   stricter exact-match allowlist, so Rust uses exact string match on
 //!   `127.0.0.1:<port>` / `localhost:<port>` / `[::1]:<port>` instead
 //!   (documented deviation; a Go-mirror helper is kept only for the
@@ -25,7 +25,7 @@
 //!   token is a hard 403 (credentials were offered and rejected).
 //! - Sec-Fetch-Site: Go does not consult it; DESIGN/task require it for
 //!   write methods, so Rust rejects `Sec-Fetch-Site: cross-site` writes
-//!   (stricter deviation, documented in GOAL_CHECKLIST M2).
+//!   (stricter than Go; documented in GOAL_CHECKLIST.md).
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};

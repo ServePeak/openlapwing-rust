@@ -1,9 +1,7 @@
-//! HTTP API (M2): guard middleware, streaming catalog, health.
-//! Admin config/routes/stats/logs/backup handlers land in later M2 stages
-//! in this same module. Catalog listing streams per-entry JSON chunks
-//! from the precomputed `CatalogSnapshot` aggregation (`aggregated`) and
-//! typed entry structs — no `serde_json::Value` trees, no per-request
-//! HashMap grouping (DESIGN §4).
+//! HTTP API: guard middleware, streaming catalog, admin, media, MCP, skills,
+//! and multi-protocol inference endpoints. Catalog listing streams per-entry
+//! JSON chunks from the precomputed `CatalogSnapshot` aggregation and typed
+//! entry structs (no `serde_json::Value` trees or per-request HashMap grouping).
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -301,8 +299,8 @@ fn is_catalog_path(path: &str) -> bool {
         || path == "/messages/count_tokens"
 }
 
-/// Guard middleware mirroring Go outer handler (server.go:533-618) plus the
-/// M2 admin token:
+/// Guard middleware mirroring Go's outer handler (`server.go:533-618`) plus the
+/// per-boot admin token:
 /// - admin paths: token OR loopback+exact Host; Origin guard for all
 ///   methods; Sec-Fetch-Site guard for writes (see crate::guard).
 /// - catalog paths: proxy Origin guard + master-key auth (loopback may
@@ -1945,7 +1943,7 @@ async fn single_gemini(
 }
 
 // ---------------------------------------------------------------------------
-// /api/models: server-paginated (M2; closes M0 TODO #1) + dual fallback
+// /api/models: server-paginated + dual-shape fallback
 // /api/config, /api/routes: admin config parity (Go server.go/routes_api.go)
 // ---------------------------------------------------------------------------
 

@@ -2,7 +2,7 @@
 name = "lapwingd"
 version = "0.1.18"
 edition = "2021"
-description = "OpenLapwing Rust gateway daemon (M1: core, SQLite WAL, backup parity)"
+description = "OpenLapwing Rust local multi-protocol AI gateway daemon"
 license = "MIT"
 
 [workspace]

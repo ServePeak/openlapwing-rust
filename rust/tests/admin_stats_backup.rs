@@ -300,7 +300,7 @@ fn backup_export_preview_import_round_trip() {
 }
 
 #[test]
-fn gateway_toggle_reload_and_m3_stubs() {
+fn gateway_toggle_reload_and_admin_endpoints() {
     let _serial = serial();
     run_seeded("gatewayctl", |_area| {
         // Toggle pause on/off, reflected in health.

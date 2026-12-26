@@ -5,7 +5,7 @@
 //! shutdown — via our control socket first (Rust-to-Rust upgrade path),
 //! then the Go-compatible `POST /api/gateway/stop` fallback — and retry
 //! the bind for a bounded grace period. Same/newer (or unparseable)
-//! versions fail closed with a clear error. M1 minimalism: unlike Go we
+//! versions fail closed with a clear error. Unlike Go, we
 //! do NOT escalate to SIGTERM/SIGKILL on foreign listener PIDs (no lsof
 //! PID discovery); a non-cooperative older instance yields a clear
 //! "quit it manually" error instead of being killed.

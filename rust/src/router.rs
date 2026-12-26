@@ -1,7 +1,7 @@
-//! Router (M3): route resolution, nested route expansion, sticky affinity,
-//! round-robin/priority ordering, vendor-prefix pins and 429 cooldown/freeze.
-//! Mirrors the execution-relevant subset of Go `internal/router/routes.go`
-//! and `internal/router/router.go` without the media relay.
+//! Router: route resolution, nested route expansion, sticky affinity,
+//! round-robin/priority ordering, vendor-prefix pins, `free_mode` filters,
+//! smart `auto` pool scoring, and 429/402 cooldown & freeze ladders.
+//! Mirrors Go `internal/router/routes.go`, `router.go`, and `pool.go`.
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;

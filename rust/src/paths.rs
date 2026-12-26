@@ -40,7 +40,7 @@ pub fn default_data_dir() -> PathBuf {
 
 /// Resolve the data dir honoring an explicit `--config`/`-c` parent when no
 /// env override is present (compatibility with the Go `-c` flag). Kept
-/// minimal for M1: env always wins, matching Go's `ResolveConfigPath` spirit
+/// Env vars always win, matching Go's `ResolveConfigPath` spirit
 /// for the daemon case.
 pub fn resolve_data_dir(config_arg: Option<&Path>) -> PathBuf {
     for key in ["GATEWAY_HOME", "GATEWAY_DATA_DIR"] {

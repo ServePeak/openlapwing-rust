@@ -1,4 +1,4 @@
-//! lapwingd binary entrypoint (M1 complete wiring).
+//! `lapwingd` binary entrypoint.
 //!
 //! Modes:
 //!   `lapwingd`                      daemon: ListenOrReclaim bind ->

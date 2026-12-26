@@ -1,7 +1,6 @@
-//! Outbound inference adapters (M3): OpenAI Chat Completions, OpenAI
-//! Responses and Anthropic Messages, plus protocol translation for the
-//! OpenAI/Anthropic inbound surfaces. Gemini/Vertex adapters and
-//! thoughtSignature handling land in M4.
+//! Outbound inference adapters for OpenAI Chat Completions, OpenAI Responses,
+//! Anthropic Messages, Google AI Studio, and Vertex AI, plus bidirectional
+//! protocol translation and thought-signature handling.
 //!
 //! Security invariants carried from Go `internal/adapter`:
 //! - Client headers are allowlisted/sanitized (`forward_headers.go`): only a
@@ -280,7 +279,7 @@ pub fn is_private_media_url(raw: &str) -> bool {
 }
 
 /// Replace private remote media URLs in a JSON request tree with the Go
-/// `[Remote Media: <url>]` placeholder (used by Gemini/Vertex payloads M4
+/// `[Remote Media: <url>]` placeholder (used when sanitizing media URLs).
 /// and shared media translation helpers).
 pub fn replace_private_media_urls(value: &mut Value) -> usize {
     let mut replaced = 0usize;

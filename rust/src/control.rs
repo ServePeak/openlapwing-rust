@@ -6,7 +6,7 @@
 //!   `{"cmd":"reload"}`               -> reload CatalogSnapshot from DB
 //!   `{"cmd":"shutdown"}`             -> reply ok, then graceful shutdown
 //! Responses are single-line JSON: `{"ok":true,...}` /
-//! `{"ok":false,"error":"..."}`. The tray uses this in M5; `lapwingd ctl`
+//! `{"ok":false,"error":"..."}`. Used by the native tray app and `lapwingd ctl`
 //! exercises it today (and tests use both).
 
 use std::path::Path;

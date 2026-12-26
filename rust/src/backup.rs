@@ -125,7 +125,7 @@ pub struct BackupPayload {
     pub providers: Vec<BackupProvider>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<BackupRoute>,
-    /// Go `[]model.MCPServer`; preserved verbatim as raw JSON (M1 scope:
+    /// Go `[]model.MCPServer`; preserved verbatim as raw JSON (
     /// MCP is dropped from the Rust daemon per DESIGN §3, but backups
     /// round-tripping through Rust must not silently lose the field).
     #[serde(default, skip_serializing_if = "Option::is_none")]
