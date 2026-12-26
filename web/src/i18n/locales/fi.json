@@ -1169,7 +1169,11 @@
     "reasoning_tokens": "Päättely",
     "pagination_summary": "Näytetään {{start}}–{{end}} / {{total}}",
     "btn_prev_page": "Edellinen",
-    "btn_next_page": "Seuraava"
+    "btn_next_page": "Seuraava",
+    "tab_clients": "Agentti",
+    "col_client": "Agentti",
+    "tip_click_filter_client": "Suodata asiakkaan {{name}} lokit",
+    "filter_all_clients": "Kaikki asiakkaat"
   },
   "playground": {
     "title": "Playground",

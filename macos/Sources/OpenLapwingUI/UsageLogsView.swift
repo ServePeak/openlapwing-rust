@@ -28,7 +28,7 @@ struct UsageLogsView: View {
     }
 
     private enum ListTab: String, CaseIterable, Identifiable {
-        case logs, providers, models
+        case logs, clients, providers, models
         var id: String { rawValue }
     }
 
@@ -38,6 +38,7 @@ struct UsageLogsView: View {
 
     // Filters
     @State private var range = "today"
+    @State private var selectedClient = "all"
     @State private var selectedProvider = "all"
     @State private var selectedModel = "all"
     @State private var selectedStatus = "all"
@@ -55,6 +56,8 @@ struct UsageLogsView: View {
 
     // Lower table state
     @State private var listTab: ListTab = .logs
+    @State private var clientSortField: SortField = .requests
+    @State private var clientSortDesc = true
     @State private var providerSortField: SortField = .requests
     @State private var providerSortDesc = true
     @State private var modelSortField: SortField = .requests
@@ -84,6 +87,10 @@ struct UsageLogsView: View {
         return trimmed
     }
 
+    private var filterClients: [String] {
+        model.logsAnalytics?.filters?.clients ?? []
+    }
+
     private var filterProviders: [String] {
         model.logsAnalytics?.filters?.providers ?? providerRecords.map(\.name)
     }
@@ -93,7 +100,7 @@ struct UsageLogsView: View {
     }
 
     private var hasActiveFilters: Bool {
-        selectedProvider != "all" || selectedModel != "all" || selectedStatus != "all" || selectedModality != "all" || !debouncedSearch.isEmpty || range != "today"
+        selectedClient != "all" || selectedProvider != "all" || selectedModel != "all" || selectedStatus != "all" || selectedModality != "all" || !debouncedSearch.isEmpty || range != "today"
     }
 
     private var displayedLogs: [RequestMetric] {
@@ -101,6 +108,23 @@ struct UsageLogsView: View {
         return model.logs.filter { r in
             let mod = (r.modality ?? "chat").lowercased()
             return mod == selectedModality
+        }
+    }
+
+    private var sortedClients: [ClientUsageStat] {
+        let list = model.logsAnalytics?.clients ?? []
+        return list.sorted { a, b in
+            let res: Bool
+            switch clientSortField {
+            case .name: res = a.client.localizedCaseInsensitiveCompare(b.client) == .orderedAscending
+            case .requests: res = (a.requests ?? 0) < (b.requests ?? 0)
+            case .totalTokens: res = (a.totalTokens ?? 0) < (b.totalTokens ?? 0)
+            case .cacheHitRate: res = (a.cacheHitRate ?? 0) < (b.cacheHitRate ?? 0)
+            case .successRate: res = (a.successRate ?? 0) < (b.successRate ?? 0)
+            case .avgTPS: res = (a.avgTPS ?? 0) < (b.avgTPS ?? 0)
+            case .avgTTFT: res = (a.avgTTFTMS ?? 0) < (b.avgTTFTMS ?? 0)
+            }
+            return clientSortDesc ? !res : res
         }
     }
 
@@ -250,6 +274,7 @@ struct UsageLogsView: View {
                     if hasActiveFilters {
                         Button {
                             range = "today"
+                            selectedClient = "all"
                             selectedProvider = "all"
                             selectedModel = "all"
                             selectedStatus = "all"
@@ -274,8 +299,20 @@ struct UsageLogsView: View {
                     }
                 }
 
-                // Provider & Model dropdowns
+                // Client (Agent/harness), Provider & Model dropdowns
                 HStack(spacing: 10) {
+                    Picker("", selection: $selectedClient) {
+                        Text(model.t("logs.filter_all_clients", fallback: "All Clients")).tag("all")
+                        ForEach(filterClients, id: \.self) { cid in
+                            Text(cid).tag(cid)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 180)
+                    .onChange(of: selectedClient) { _, _ in
+                        Task { await refreshData(page: 1) }
+                    }
+
                     Picker("", selection: $selectedProvider) {
                         Text(model.t("logs.all_providers", fallback: "All Providers")).tag("all")
                         ForEach(filterProviders, id: \.self) { pid in
@@ -661,6 +698,7 @@ struct UsageLogsView: View {
                 HStack(spacing: 10) {
                     HStack(spacing: 2) {
                         subTab(.logs, model.t("logs.tab_requests", fallback: "Request Logs"), model.logsTotal)
+                        subTab(.clients, model.t("logs.tab_clients", fallback: "Agent"), model.logsAnalytics?.clients?.count ?? 0)
                         subTab(.providers, model.t("logs.tab_providers", fallback: "Providers"), model.logsAnalytics?.providers?.count ?? 0)
                         subTab(.models, model.t("logs.tab_models", fallback: "Models"), model.logsAnalytics?.models?.count ?? 0)
                     }
@@ -743,6 +781,8 @@ struct UsageLogsView: View {
                 case .logs:
                     logsTable
                     logsPaginationFooter
+                case .clients:
+                    clientsTable
                 case .providers:
                     providersTable
                 case .models:
@@ -937,7 +977,79 @@ struct UsageLogsView: View {
         }
     }
 
-    // MARK: - Sortable 7-Column Providers & Models Tables
+    // MARK: - Sortable 7-Column Clients (Agent/Harness), Providers & Models Tables
+
+    private var clientsTable: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                sortHeaderFor(.clients, model.t("logs.col_client", fallback: "Agent"), field: .name, flex: true, alignment: .leading)
+                sortHeaderFor(.clients, model.t("overview.tab_requests", fallback: "Requests"), field: .requests, width: 84, alignment: .trailing)
+                sortHeaderFor(.clients, model.t("overview.tab_tokens", fallback: "Total Tokens"), field: .totalTokens, width: 96, alignment: .trailing)
+                sortHeaderFor(.clients, model.t("logs.col_cached_hit", fallback: "Cache Hit"), field: .cacheHitRate, width: 80, alignment: .trailing)
+                sortHeaderFor(.clients, model.t("logs.kpi_success_rate", fallback: "Success Rate"), field: .successRate, width: 94, alignment: .trailing)
+                sortHeaderFor(.clients, model.t("logs.col_speed", fallback: "Avg Speed"), field: .avgTPS, width: 94, alignment: .trailing)
+                sortHeaderFor(.clients, model.t("logs.col_ttft", fallback: "Avg TTFT"), field: .avgTTFT, width: 80, alignment: .trailing)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .background(LapwingTheme.surface(scheme).opacity(0.65))
+            Divider().background(LapwingTheme.borderSubtle(scheme))
+
+            if sortedClients.isEmpty {
+                Text("No client metrics yet.").font(.system(size: 12.5)).foregroundStyle(LapwingTheme.mutedText(scheme)).frame(maxWidth: .infinity, minHeight: 150)
+            } else {
+                LazyVStack(spacing: 0) {
+                    ForEach(sortedClients) { c in
+                        Button {
+                            selectedClient = c.client
+                            listTab = .logs
+                            Task { await refreshData(page: 1) }
+                        } label: {
+                            HStack(spacing: 10) {
+                                HStack(spacing: 7) {
+                                    Image(systemName: clientSymbol(for: c.client))
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(LapwingTheme.violet500)
+                                        .frame(width: 18, height: 18)
+                                    Text(c.client.isEmpty ? "Other" : c.client)
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(LapwingTheme.text900(scheme))
+                                        .lineLimit(1)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                statRowCells(
+                                    requests: c.requests ?? 0,
+                                    tokens: c.totalTokens ?? 0,
+                                    cacheHit: c.cacheHitRate ?? 0,
+                                    successRate: c.successRate ?? 0,
+                                    avgTPS: c.avgTPS ?? 0,
+                                    avgTTFT: c.avgTTFTMS ?? 0
+                                )
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help(model.t("logs.tip_click_filter_client", fallback: "Filter logs for client {{name}}").replacingOccurrences(of: "{{name}}", with: c.client))
+                        Divider().background(LapwingTheme.border(scheme).opacity(0.4))
+                    }
+                }
+            }
+        }
+    }
+
+    private func clientSymbol(for name: String) -> String {
+        let lower = name.lowercased()
+        if lower.contains("claude") { return "sparkles" }
+        if lower.contains("codex") { return "terminal" }
+        if lower.contains("opencode") { return "chevron.left.forwardslash.chevron.right" }
+        if lower.contains("antigravity") || lower.contains("agy") { return "paperplane" }
+        if lower.contains("hermes") { return "wind" }
+        if lower.contains("openclaw") { return "pawprint" }
+        if lower.contains("pi") { return "function" }
+        return "app"
+    }
 
     private var providersTable: some View {
         VStack(spacing: 0) {
@@ -1080,13 +1192,33 @@ struct UsageLogsView: View {
     }
 
     private func sortHeader(_ title: String, field: SortField, isProvider: Bool, flex: Bool = false, width: CGFloat = 80, alignment: Alignment) -> some View {
-        let active = isProvider ? (providerSortField == field) : (modelSortField == field)
-        let desc = isProvider ? providerSortDesc : modelSortDesc
+        sortHeaderFor(isProvider ? .providers : .models, title, field: field, flex: flex, width: width, alignment: alignment)
+    }
+
+    private func sortHeaderFor(_ tab: ListTab, _ title: String, field: SortField, flex: Bool = false, width: CGFloat = 80, alignment: Alignment) -> some View {
+        let active: Bool = {
+            switch tab {
+            case .clients: return clientSortField == field
+            case .providers: return providerSortField == field
+            default: return modelSortField == field
+            }
+        }()
+        let desc: Bool = {
+            switch tab {
+            case .clients: return clientSortDesc
+            case .providers: return providerSortDesc
+            default: return modelSortDesc
+            }
+        }()
         return Button {
-            if isProvider {
+            switch tab {
+            case .clients:
+                if clientSortField == field { clientSortDesc.toggle() }
+                else { clientSortField = field; clientSortDesc = true }
+            case .providers:
                 if providerSortField == field { providerSortDesc.toggle() }
                 else { providerSortField = field; providerSortDesc = true }
-            } else {
+            default:
                 if modelSortField == field { modelSortDesc.toggle() }
                 else { modelSortField = field; modelSortDesc = true }
             }
@@ -1312,21 +1444,23 @@ struct UsageLogsView: View {
     // MARK: - Actions
 
     private func refreshData(page: Int) async {
+        let cFilter = selectedClient == "all" ? nil : selectedClient
         let pFilter = selectedProvider == "all" ? nil : selectedProvider
         let mFilter = selectedModel == "all" ? nil : selectedModel
         let sFilter = selectedStatus == "all" ? nil : selectedStatus
         let kw = debouncedSearch.trimmingCharacters(in: .whitespacesAndNewlines)
-        async let a: Void = model.fetchLogsAnalytics(range: range, provider: pFilter, model: mFilter)
-        async let l: Void = model.loadLogs(page: page, provider: pFilter, model: mFilter, status: sFilter, range: range, keyword: kw.isEmpty ? nil : kw)
+        async let a: Void = model.fetchLogsAnalytics(range: range, client: cFilter, provider: pFilter, model: mFilter)
+        async let l: Void = model.loadLogs(page: page, client: cFilter, provider: pFilter, model: mFilter, status: sFilter, range: range, keyword: kw.isEmpty ? nil : kw)
         _ = await (a, l)
     }
 
     private func loadLogsOnly(page: Int) async {
+        let cFilter = selectedClient == "all" ? nil : selectedClient
         let pFilter = selectedProvider == "all" ? nil : selectedProvider
         let mFilter = selectedModel == "all" ? nil : selectedModel
         let sFilter = selectedStatus == "all" ? nil : selectedStatus
         let kw = debouncedSearch.trimmingCharacters(in: .whitespacesAndNewlines)
-        await model.loadLogs(page: page, provider: pFilter, model: mFilter, status: sFilter, range: range, keyword: kw.isEmpty ? nil : kw)
+        await model.loadLogs(page: page, client: cFilter, provider: pFilter, model: mFilter, status: sFilter, range: range, keyword: kw.isEmpty ? nil : kw)
     }
 
     private func confirmClearLogs() async {

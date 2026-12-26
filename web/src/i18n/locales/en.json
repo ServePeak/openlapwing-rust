@@ -1169,7 +1169,11 @@
     "reasoning_tokens": "Reasoning",
     "pagination_summary": "Showing {{start}}–{{end}} of {{total}}",
     "btn_prev_page": "Previous",
-    "btn_next_page": "Next"
+    "btn_next_page": "Next",
+    "tab_clients": "Agent",
+    "col_client": "Agent",
+    "tip_click_filter_client": "Filter logs for client {{name}}",
+    "filter_all_clients": "All Clients"
   },
   "playground": {
     "title": "Playground",

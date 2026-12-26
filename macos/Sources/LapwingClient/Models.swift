@@ -753,9 +753,10 @@ public struct LogsResponse: Codable, Equatable, Sendable {
     public let page: Int
     public let pageSize: Int
     public let items: [RequestMetric]
+    public let clients: [String]?
 
     enum CodingKeys: String, CodingKey {
-        case total, page, items
+        case total, page, items, clients
         case pageSize = "page_size"
     }
 }
@@ -808,6 +809,32 @@ public struct UsageSeriesPoint: Codable, Equatable, Sendable, Identifiable {
         case promptTokens = "prompt_tokens"
         case cachedTokens = "cached_tokens"
         case cacheHitRate = "cache_hit_rate"
+    }
+}
+
+public struct ClientUsageStat: Codable, Equatable, Sendable, Identifiable {
+    public var id: String { client }
+    public let client: String
+    public let requests: Int?
+    public let successRequests: Int?
+    public let successRate: Double?
+    public let totalTokens: Int?
+    public let promptTokens: Int?
+    public let cachedTokens: Int?
+    public let cacheHitRate: Double?
+    public let avgTPS: Double?
+    public let avgTTFTMS: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case client, requests
+        case successRequests = "success_requests"
+        case successRate = "success_rate"
+        case totalTokens = "total_tokens"
+        case promptTokens = "prompt_tokens"
+        case cachedTokens = "cached_tokens"
+        case cacheHitRate = "cache_hit_rate"
+        case avgTPS = "avg_tps"
+        case avgTTFTMS = "avg_ttft_ms"
     }
 }
 
@@ -864,12 +891,13 @@ public struct ModelUsageStat: Codable, Equatable, Sendable, Identifiable {
 }
 
 public struct LogsAnalyticsFilters: Codable, Equatable, Sendable {
+    public let clients: [String]?
     public let providers: [String]?
     public let models: [String]?
     public let statusCodes: [Int]?
 
     enum CodingKeys: String, CodingKey {
-        case providers, models
+        case clients, providers, models
         case statusCodes = "status_codes"
     }
 }
@@ -877,6 +905,7 @@ public struct LogsAnalyticsFilters: Codable, Equatable, Sendable {
 public struct LogsAnalyticsResponse: Codable, Equatable, Sendable {
     public let summary: UsageSummary?
     public let series: [UsageSeriesPoint]?
+    public let clients: [ClientUsageStat]?
     public let providers: [ProviderUsageStat]?
     public let models: [ModelUsageStat]?
     public let filters: LogsAnalyticsFilters?

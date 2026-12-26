@@ -1169,7 +1169,11 @@
     "reasoning_tokens": "Reasoning",
     "pagination_summary": "Zeige {{start}}–{{end}} von {{total}}",
     "btn_prev_page": "Zurück",
-    "btn_next_page": "Weiter"
+    "btn_next_page": "Weiter",
+    "tab_clients": "Agent",
+    "col_client": "Agent",
+    "tip_click_filter_client": "Protokolle nach Client {{name}} filtern",
+    "filter_all_clients": "Alle Clients"
   },
   "playground": {
     "title": "Playground",

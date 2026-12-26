@@ -1169,7 +1169,11 @@
     "reasoning_tokens": "Akıl Yürütme",
     "pagination_summary": "{{total}} kayıttan {{start}}–{{end}} arası gösteriliyor",
     "btn_prev_page": "Önceki",
-    "btn_next_page": "Sonraki"
+    "btn_next_page": "Sonraki",
+    "tab_clients": "Ajan",
+    "col_client": "Ajan",
+    "tip_click_filter_client": "{{name}} istemcisinin günlüklerini filtrele",
+    "filter_all_clients": "Tüm İstemciler"
   },
   "playground": {
     "title": "Playground",

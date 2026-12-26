@@ -1169,7 +1169,11 @@
     "reasoning_tokens": "推論",
     "pagination_summary": "{{total}} 件中 {{start}}–{{end}} 件を表示",
     "btn_prev_page": "前へ",
-    "btn_next_page": "次へ"
+    "btn_next_page": "次へ",
+    "tab_clients": "エージェント",
+    "col_client": "エージェント",
+    "tip_click_filter_client": "クライアント {{name}} のログで絞り込む",
+    "filter_all_clients": "すべてのクライアント"
   },
   "playground": {
     "title": "プレイグラウンド",

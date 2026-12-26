@@ -1169,7 +1169,11 @@
     "reasoning_tokens": "Raisonnement",
     "pagination_summary": "Affichage de {{start}}–{{end}} sur {{total}}",
     "btn_prev_page": "Précédent",
-    "btn_next_page": "Suivant"
+    "btn_next_page": "Suivant",
+    "tab_clients": "Agents",
+    "col_client": "Agent",
+    "tip_click_filter_client": "Filtrer les journaux pour le client {{name}}",
+    "filter_all_clients": "Tous les clients"
   },
   "playground": {
     "title": "Playground",

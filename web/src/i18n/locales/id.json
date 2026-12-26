@@ -1169,7 +1169,11 @@
     "reasoning_tokens": "Penalaran",
     "pagination_summary": "Menampilkan {{start}}–{{end}} dari {{total}}",
     "btn_prev_page": "Sebelumnya",
-    "btn_next_page": "Berikutnya"
+    "btn_next_page": "Berikutnya",
+    "tab_clients": "Agen",
+    "col_client": "Agen",
+    "tip_click_filter_client": "Filter log untuk klien {{name}}",
+    "filter_all_clients": "Semua Klien"
   },
   "playground": {
     "title": "Playground",

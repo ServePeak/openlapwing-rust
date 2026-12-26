@@ -441,6 +441,7 @@ pub struct LogsQueryResult {
     pub page: i64,
     pub page_size: i64,
     pub items: Vec<RequestMetric>,
+    pub clients: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -469,6 +470,20 @@ pub struct UsageSeriesPoint {
     pub prompt_tokens: i64,
     pub cached_tokens: i64,
     pub cache_hit_rate: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ClientUsageStat {
+    pub client: String,
+    pub requests: i64,
+    pub success_requests: i64,
+    pub success_rate: f64,
+    pub total_tokens: i64,
+    pub prompt_tokens: i64,
+    pub cached_tokens: i64,
+    pub cache_hit_rate: f64,
+    pub avg_tps: f64,
+    pub avg_ttft_ms: i64,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -501,6 +516,7 @@ pub struct ModelUsageStat {
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct LogsAnalyticsFilters {
+    pub clients: Vec<String>,
     pub providers: Vec<String>,
     pub models: Vec<String>,
     pub status_codes: Vec<i64>,
@@ -510,6 +526,7 @@ pub struct LogsAnalyticsFilters {
 pub struct LogsAnalyticsResult {
     pub summary: UsageSummary,
     pub series: Vec<UsageSeriesPoint>,
+    pub clients: Vec<ClientUsageStat>,
     pub providers: Vec<ProviderUsageStat>,
     pub models: Vec<ModelUsageStat>,
     pub filters: LogsAnalyticsFilters,
@@ -912,7 +929,50 @@ fn append_where(base: &str, cond: &str) -> String {
     }
 }
 
+/// Exact mirror of upstream `f5b3305` `knownAgentClients` (`internal/metrics/metrics.go:912`).
+pub const KNOWN_AGENT_CLIENTS: &[&str] = &[
+    "Claude Code",
+    "Codex",
+    "Antigravity",
+    "OpenCode",
+    "OpenClaw",
+    "Hermes Agent",
+    "Pi",
+];
+
+fn canonical_agent_client(client: &str) -> Option<&'static str> {
+    let trimmed = client.trim();
+    KNOWN_AGENT_CLIENTS
+        .iter()
+        .copied()
+        .find(|known| trimmed.eq_ignore_ascii_case(known))
+}
+
+fn normalize_client_filter_list(raw: &[String]) -> Vec<String> {
+    let mut seen: HashSet<&'static str> = HashSet::with_capacity(KNOWN_AGENT_CLIENTS.len());
+    let mut out: Vec<String> = Vec::with_capacity(KNOWN_AGENT_CLIENTS.len() + 1);
+    let mut has_other = false;
+    for c in raw {
+        let trimmed = c.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(canonical) = canonical_agent_client(trimmed) {
+            if seen.insert(canonical) {
+                out.push(canonical.to_string());
+            }
+            continue;
+        }
+        has_other = true;
+    }
+    if has_other {
+        out.push("Other".to_string());
+    }
+    out
+}
+
 pub struct LogFilters<'a> {
+    pub client: &'a str,
     pub provider: &'a str,
     pub model: &'a str,
     pub status: &'a str,
@@ -932,6 +992,20 @@ fn build_where(f: &LogFilters<'_>) -> (String, Vec<Value>) {
         "7d" => clauses.push("timestamp >= datetime('now', '-7 days')".to_string()),
         "30d" => clauses.push("timestamp >= datetime('now', '-30 days')".to_string()),
         _ => {}
+    }
+    if !f.client.is_empty() && f.client != "all" {
+        if f.client.trim().eq_ignore_ascii_case("other") {
+            let placeholders = vec!["?"; KNOWN_AGENT_CLIENTS.len()].join(", ");
+            for known in KNOWN_AGENT_CLIENTS {
+                args.push(Value::Text(known.to_ascii_lowercase()));
+            }
+            clauses.push(format!(
+                "LOWER(COALESCE(client, '')) NOT IN ({placeholders})"
+            ));
+        } else {
+            clauses.push("client = ?".to_string());
+            args.push(Value::Text(f.client.to_string()));
+        }
     }
     if !f.provider.is_empty() && f.provider != "all" {
         clauses.push("provider = ?".to_string());
@@ -1009,14 +1083,46 @@ pub fn query_logs(pool: &StoragePool, page_in: i64, page_size_in: i64, f: &LogFi
     } else if page_size > 100 {
         page_size = 100;
     }
-    let mut res = LogsQueryResult { total: 0, page, page_size, items: Vec::new() };
+    let mut res = LogsQueryResult {
+        total: 0,
+        page,
+        page_size,
+        items: Vec::new(),
+        clients: Vec::new(),
+    };
     let (where_sql, args) = build_where(f);
+    let time_only = LogFilters {
+        client: "",
+        provider: "",
+        model: "",
+        status: "",
+        status_code: "",
+        modality: "",
+        time_range: f.time_range,
+        keyword: "",
+    };
+    let (time_where, time_args) = build_where(&time_only);
     let offset = (page - 1) * page_size;
     let _ = pool.with_reader(|conn| {
         let count_sql = format!("SELECT COUNT(*) FROM requests{where_sql}");
         if let Ok(total) = conn.query_row(&count_sql, params_from_iter(args.iter().cloned()), |r| r.get::<_, i64>(0)) {
             res.total = total;
         }
+        let client_sql = format!(
+            "SELECT DISTINCT client FROM requests{} ORDER BY client ASC",
+            append_where(&time_where, "client IS NOT NULL AND client != ''")
+        );
+        let mut raw_clients: Vec<String> = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(&client_sql) {
+            if let Ok(rows) = stmt.query_map(params_from_iter(time_args.iter().cloned()), |r| r.get::<_, String>(0)) {
+                for v in rows.flatten() {
+                    if !v.is_empty() {
+                        raw_clients.push(v);
+                    }
+                }
+            }
+        }
+        res.clients = normalize_client_filter_list(&raw_clients);
         let query_sql = format!(
             "SELECT id, timestamp, date, hour, COALESCE(client, 'Unknown'), COALESCE(requested_model, ''), provider, model, prompt_tokens, completion_tokens, cached_tokens, cache_hit, reasoning_tokens, duration_ms, success, COALESCE(error_msg, ''), COALESCE(ttft_ms, 0), COALESCE(status_code, 0), COALESCE(NULLIF(source, ''), 'gateway'), COALESCE(attempts_json, ''), COALESCE(NULLIF(modality, ''), 'chat'), COALESCE(media_count, 0), COALESCE(task_id, '') \
              FROM requests {where_sql} ORDER BY timestamp DESC, id DESC LIMIT ? OFFSET ?"
@@ -1062,12 +1168,19 @@ pub fn query_logs_analytics(pool: &StoragePool, f: &LogFilters<'_>) -> LogsAnaly
     let mut res = LogsAnalyticsResult {
         summary: UsageSummary::default(),
         series: Vec::new(),
+        clients: Vec::new(),
         providers: Vec::new(),
         models: Vec::new(),
-        filters: LogsAnalyticsFilters { providers: Vec::new(), models: Vec::new(), status_codes: Vec::new() },
+        filters: LogsAnalyticsFilters {
+            clients: Vec::new(),
+            providers: Vec::new(),
+            models: Vec::new(),
+            status_codes: Vec::new(),
+        },
     };
     // Time-range-only filters (Go step 1).
     let time_only = LogFilters {
+        client: "",
         provider: "",
         model: "",
         status: "",
@@ -1094,6 +1207,21 @@ pub fn query_logs_analytics(pool: &StoragePool, f: &LogFilters<'_>) -> LogsAnaly
             }
             vals
         };
+        let mut raw_clients: Vec<String> = Vec::new();
+        for v in distinct(
+            &format!(
+                "SELECT DISTINCT client FROM requests{} ORDER BY client ASC",
+                append_where(&time_where, "client IS NOT NULL AND client != ''")
+            ),
+            &time_args,
+        ) {
+            if let Value::Text(s) = v {
+                if !s.is_empty() {
+                    raw_clients.push(s);
+                }
+            }
+        }
+        res.filters.clients = normalize_client_filter_list(&raw_clients);
         for v in distinct(
             &format!(
                 "SELECT DISTINCT provider FROM requests{} ORDER BY provider ASC",
@@ -1307,6 +1435,59 @@ pub fn query_logs_analytics(pool: &StoragePool, f: &LogFilters<'_>) -> LogsAnaly
                     pt.cache_hit_rate = pt.cached_tokens as f64 * 100.0 / pt.prompt_tokens as f64;
                 }
                 res.series.push(pt);
+            }
+        }
+
+        // Client (Agent/harness) rollups — exact mirror of upstream `f5b3305`.
+        {
+            let sql = format!(
+                "SELECT COALESCE(NULLIF(client, ''), 'Other'), COUNT(*), COALESCE(SUM(CASE WHEN success=1 THEN 1 ELSE 0 END), 0), \
+                        COALESCE(SUM(total_tokens), 0), COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(cached_tokens), 0), \
+                        COALESCE(SUM(CASE WHEN completion_tokens > 0 AND ttft_ms > 0 AND (duration_ms - ttft_ms) >= 200 THEN completion_tokens ELSE 0 END), 0), \
+                        COALESCE(SUM(CASE WHEN completion_tokens > 0 AND ttft_ms > 0 AND (duration_ms - ttft_ms) >= 200 THEN (duration_ms - ttft_ms) ELSE 0 END), 0), \
+                        COALESCE(AVG(CASE WHEN ttft_ms > 0 THEN ttft_ms END), 0.0) \
+                 FROM requests {where_sql} \
+                 GROUP BY COALESCE(NULLIF(client, ''), 'Other') \
+                 ORDER BY COUNT(*) DESC, COALESCE(SUM(total_tokens), 0) DESC"
+            );
+            if let Ok(mut stmt) = conn.prepare(&sql) {
+                if let Ok(rows) = stmt.query_map(params_from_iter(args.iter().cloned()), |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, f64>(8)?,
+                    ))
+                }) {
+                    for row in rows.flatten() {
+                        let (client, reqs, succ, toks, prompt, cached, valid_out, valid_gen, avg_ttft) = row;
+                        let mut st = ClientUsageStat {
+                            client,
+                            requests: reqs,
+                            success_requests: succ,
+                            total_tokens: toks,
+                            prompt_tokens: prompt,
+                            cached_tokens: cached,
+                            ..Default::default()
+                        };
+                        if st.requests > 0 {
+                            st.success_rate = st.success_requests as f64 * 100.0 / st.requests as f64;
+                        }
+                        if st.prompt_tokens > 0 {
+                            st.cache_hit_rate = st.cached_tokens as f64 * 100.0 / st.prompt_tokens as f64;
+                        }
+                        if valid_out > 0 && valid_gen > 0 {
+                            st.avg_tps = valid_out as f64 * 1000.0 / valid_gen as f64;
+                        }
+                        st.avg_ttft_ms = avg_ttft.round() as i64;
+                        res.clients.push(st);
+                    }
+                }
             }
         }
 
@@ -2257,6 +2438,82 @@ mod tests {
             "shutdown must flush queued and overflow records"
         );
         drop(writer);
+        drop(pool);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn client_usage_analytics_matches_upstream_v018() {
+        let raw = vec![
+            "codex".to_string(),
+            "Claude Code".to_string(),
+            "CustomTool".to_string(),
+            "  ".to_string(),
+            "Pi".to_string(),
+        ];
+        assert_eq!(
+            normalize_client_filter_list(&raw),
+            vec!["Codex", "Claude Code", "Pi", "Other"]
+        );
+
+        let dir = std::env::temp_dir().join(format!("lapwing-client-analytics-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("gateway.db");
+        let pool = StoragePool::open(&db_path).unwrap();
+        let now = now_epoch();
+        let today = format_local_date(now);
+        let ts = format!("{today} 12:00:00");
+        pool.with_writer(|conn| {
+            for (client, prov, model, prompt, completion, cached, dur, ttft, succ) in [
+                ("Claude Code", "p1", "m1", 100, 50, 20, 1200, 200, 1),
+                ("Claude Code", "p2", "m2", 100, 50, 80, 1200, 200, 0),
+                ("Codex", "p1", "m1", 200, 100, 0, 1200, 200, 1),
+                ("CustomTool", "p1", "m1", 50, 10, 0, 500, 100, 1),
+            ] {
+                conn.execute(
+                    "INSERT INTO requests (timestamp, date, hour, client, requested_model, provider, model, prompt_tokens, completion_tokens, cached_tokens, cache_hit, reasoning_tokens, total_tokens, duration_ms, success, error_msg, ttft_ms, status_code, source, attempts_json, modality, media_count, task_id) \
+                     VALUES (?1, ?2, '12:00', ?3, ?4, ?5, ?4, ?6, ?7, ?8, CASE WHEN ?8 > 0 THEN 1 ELSE 0 END, 0, ?6 + ?7, ?9, ?10, '', ?11, CASE WHEN ?10 = 1 THEN 200 ELSE 500 END, 'gateway', '', 'chat', 0, '')",
+                    rusqlite::params![ts, today, client, model, prov, prompt, completion, cached, dur, succ, ttft],
+                )?;
+            }
+            Ok(())
+        }).unwrap();
+
+        let all_filters = LogFilters {
+            client: "",
+            provider: "",
+            model: "",
+            status: "",
+            status_code: "",
+            modality: "",
+            time_range: "all",
+            keyword: "",
+        };
+        let a = query_logs_analytics(&pool, &all_filters);
+        assert_eq!(a.filters.clients, vec!["Claude Code", "Codex", "Other"]);
+        assert_eq!(a.clients.len(), 3);
+        assert_eq!(a.clients[0].client, "Claude Code");
+        assert_eq!(a.clients[0].requests, 2);
+        assert_eq!(a.clients[0].success_requests, 1);
+        assert_eq!(a.clients[0].success_rate, 50.0);
+        assert_eq!(a.clients[0].cache_hit_rate, 50.0);
+        assert!((a.clients[0].avg_tps - 50.0).abs() < 0.01);
+        assert_eq!(a.clients[0].avg_ttft_ms, 200);
+
+        // Exact client filter
+        let f_codex = LogFilters { client: "Codex", ..all_filters };
+        let l_codex = query_logs(&pool, 1, 20, &f_codex);
+        assert_eq!(l_codex.total, 1);
+        assert_eq!(l_codex.items[0].client, "Codex");
+        assert_eq!(l_codex.clients, vec!["Claude Code", "Codex", "Other"]);
+
+        // "Other" filter matches non-known clients only
+        let f_other = LogFilters { client: "Other", ..all_filters };
+        let l_other = query_logs(&pool, 1, 20, &f_other);
+        assert_eq!(l_other.total, 1);
+        assert_eq!(l_other.items[0].client, "CustomTool");
+
         drop(pool);
         let _ = std::fs::remove_dir_all(&dir);
     }

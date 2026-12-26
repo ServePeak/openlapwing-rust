@@ -1169,7 +1169,11 @@
     "reasoning_tokens": "思考",
     "pagination_summary": "第 {{start}}–{{end}} 条，共 {{total}} 条",
     "btn_prev_page": "上一页",
-    "btn_next_page": "下一页"
+    "btn_next_page": "下一页",
+    "tab_clients": "Agent",
+    "col_client": "Agent",
+    "tip_click_filter_client": "点击筛选客户端 {{name}} 的日志",
+    "filter_all_clients": "全部客户端"
   },
   "playground": {
     "title": "测试台",

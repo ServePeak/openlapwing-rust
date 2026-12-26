@@ -1169,7 +1169,11 @@
     "reasoning_tokens": "Raciocínio",
     "pagination_summary": "Exibindo {{start}}–{{end}} de {{total}}",
     "btn_prev_page": "Anterior",
-    "btn_next_page": "Próxima"
+    "btn_next_page": "Próxima",
+    "tab_clients": "Agente",
+    "col_client": "Agente",
+    "tip_click_filter_client": "Filtrar logs do cliente {{name}}",
+    "filter_all_clients": "Todos os Clientes"
   },
   "playground": {
     "title": "Playground",

@@ -279,7 +279,11 @@ def main():
             jg, jr = pj(bg), pj(br)
             eq(f"admin:{label}:status", sg, sr)
             if isinstance(jg, dict) and isinstance(jr, dict):
-                eq(f"admin:{label}:top-keys", sorted(jg.keys()), sorted(jr.keys()))
+                if label == "logs-analytics":
+                    # Rust intentionally restored upstream v0.1.18 per-harness `clients` analytics alongside `providers`.
+                    eq(f"admin:{label}:top-keys", sorted(list(jg.keys()) + ["clients"]), sorted(jr.keys()))
+                else:
+                    eq(f"admin:{label}:top-keys", sorted(jg.keys()), sorted(jr.keys()))
 
         # MCP tools/list exact 7 tool names parity
         mcp_req = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}

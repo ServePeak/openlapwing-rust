@@ -1169,7 +1169,11 @@
     "reasoning_tokens": "Redeneren",
     "pagination_summary": "{{start}}–{{end}} van {{total}} weergegeven",
     "btn_prev_page": "Vorige",
-    "btn_next_page": "Volgende"
+    "btn_next_page": "Volgende",
+    "tab_clients": "Agent",
+    "col_client": "Agent",
+    "tip_click_filter_client": "Filter logboeken voor client {{name}}",
+    "filter_all_clients": "Alle clients"
   },
   "playground": {
     "title": "Playground",

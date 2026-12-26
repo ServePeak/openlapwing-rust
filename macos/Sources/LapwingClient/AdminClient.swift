@@ -207,6 +207,7 @@ public struct AdminClient: Sendable {
     public func logs(
         page: Int = 1,
         pageSize: Int = 20,
+        client: String? = nil,
         provider: String? = nil,
         model: String? = nil,
         status: String? = nil,
@@ -217,6 +218,7 @@ public struct AdminClient: Sendable {
             URLQueryItem(name: "page", value: String(page)),
             URLQueryItem(name: "page_size", value: String(pageSize))
         ]
+        if let client, !client.isEmpty { query.append(URLQueryItem(name: "client", value: client)) }
         if let provider, !provider.isEmpty { query.append(URLQueryItem(name: "provider", value: provider)) }
         if let model, !model.isEmpty { query.append(URLQueryItem(name: "model", value: model)) }
         if let status, !status.isEmpty { query.append(URLQueryItem(name: "status", value: status)) }
@@ -227,10 +229,12 @@ public struct AdminClient: Sendable {
 
     public func logsAnalytics(
         range: String = "today",
+        client: String? = nil,
         provider: String? = nil,
         model: String? = nil
     ) async throws -> LogsAnalyticsResponse {
         var query = [URLQueryItem(name: "range", value: range)]
+        if let client, !client.isEmpty { query.append(URLQueryItem(name: "client", value: client)) }
         if let provider, !provider.isEmpty { query.append(URLQueryItem(name: "provider", value: provider)) }
         if let model, !model.isEmpty { query.append(URLQueryItem(name: "model", value: model)) }
         return try await get("/api/logs/analytics", query: query)

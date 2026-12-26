@@ -244,9 +244,9 @@ final class DashboardModel: ObservableObject {
         }
     }
 
-    func loadLogs(page: Int, provider: String? = nil, model: String? = nil, status: String? = nil, range: String? = nil, keyword: String? = nil) async {
+    func loadLogs(page: Int, client: String? = nil, provider: String? = nil, model: String? = nil, status: String? = nil, range: String? = nil, keyword: String? = nil) async {
         do {
-            let result = try await admin.logs(page: max(1, page), pageSize: 50, provider: provider, model: model, status: status, range: range, keyword: keyword)
+            let result = try await admin.logs(page: max(1, page), pageSize: 50, client: client, provider: provider, model: model, status: status, range: range, keyword: keyword)
             logs = result.items
             logsTotal = result.total
             logsPage = result.page
@@ -256,9 +256,9 @@ final class DashboardModel: ObservableObject {
         }
     }
 
-    func fetchLogsAnalytics(range: String, provider: String? = nil, model: String? = nil) async {
+    func fetchLogsAnalytics(range: String, client: String? = nil, provider: String? = nil, model: String? = nil) async {
         do {
-            logsAnalytics = try await admin.logsAnalytics(range: range, provider: provider, model: model)
+            logsAnalytics = try await admin.logsAnalytics(range: range, client: client, provider: provider, model: model)
         } catch {
             // Keep UI responsive
         }

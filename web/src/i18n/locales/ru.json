@@ -1169,7 +1169,11 @@
     "reasoning_tokens": "Рассуждение",
     "pagination_summary": "Показано {{start}}–{{end}} из {{total}}",
     "btn_prev_page": "Назад",
-    "btn_next_page": "Вперёд"
+    "btn_next_page": "Вперёд",
+    "tab_clients": "Агенты",
+    "col_client": "Агент",
+    "tip_click_filter_client": "Отфильтровать логи для клиента {{name}}",
+    "filter_all_clients": "Все клиенты"
   },
   "playground": {
     "title": "Песочница",

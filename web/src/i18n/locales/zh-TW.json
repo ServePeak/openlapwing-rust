@@ -1169,7 +1169,11 @@
     "reasoning_tokens": "推理",
     "pagination_summary": "顯示第 {{start}}–{{end}} 筆，共 {{total}} 筆",
     "btn_prev_page": "上一頁",
-    "btn_next_page": "下一頁"
+    "btn_next_page": "下一頁",
+    "tab_clients": "Agent",
+    "col_client": "Agent",
+    "tip_click_filter_client": "篩選用戶端 {{name}} 的日誌",
+    "filter_all_clients": "全部用戶端"
   },
   "playground": {
     "title": "測試台",

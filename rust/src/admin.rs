@@ -36,6 +36,7 @@ fn parse_i64_q(q: &HashMap<String, String>, key: &str) -> i64 {
 /// Build LogFilters from query params (Go handleAPILogs param names).
 fn log_filters<'a>(q: &'a HashMap<String, String>, time_range: &'a str, keyword: &'a str) -> LogFilters<'a> {
     LogFilters {
+        client: qp(q, "client"),
         provider: qp(q, "provider"),
         model: qp(q, "model"),
         status: qp(q, "status"),
@@ -132,6 +133,7 @@ pub async fn api_logs(State(state): State<ApiState>, Query(q): Query<HashMap<Str
     let tr = time_range_of(&q).to_string();
     let kw = keyword_of(&q).to_string();
     let filters = LogFilters {
+        client: qp(&q, "client"),
         provider: qp(&q, "provider"),
         model: qp(&q, "model"),
         status: qp(&q, "status"),
