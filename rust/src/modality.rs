@@ -77,8 +77,13 @@ pub fn detect_model_modality(name: &str) -> &'static str {
     }
     if any_contains(
         &nl,
-        &["moderation", "-ocr", "ocr-", "/ocr", "detector", "classifier", "prompt-guard", "gliner2-pii", "pplx-decider", "-decider", "-decision", "decision-"],
-    ) {
+        &[
+            "moderation", "-ocr", "ocr-", "/ocr", "detector", "classifier",
+            "prompt-guard", "llama-guard", "nemoguard", "safety-guard", "content-safety", "shieldgemma",
+            "-guard-", "/guard-",
+            "gliner2-pii", "pplx-decider", "-decider", "-decision", "decision-",
+        ],
+    ) || nl.ends_with("-guard") || nl.ends_with("/guard") {
         return "other";
     }
     if nl.ends_with("-live")
@@ -158,6 +163,12 @@ mod tests {
         assert_eq!(detect_model_modality("voxtral-mini-tts-24"), "audio_tts");
         assert_eq!(detect_model_modality("tts-1"), "audio_tts");
         assert_eq!(detect_model_modality("text-embedding-3-small"), "embedding");
+        // v0.1.19 c056000 guard/safety classifications
+        assert_eq!(detect_model_modality("meta-llama/llama-guard-3-8b"), "other");
+        assert_eq!(detect_model_modality("nvidia/nemoguard-content-safety"), "other");
+        assert_eq!(detect_model_modality("google/shieldgemma-2b"), "other");
+        assert_eq!(detect_model_modality("my-custom-guard"), "other");
+        assert_eq!(detect_model_modality("vendor/guard"), "other");
         assert_eq!(detect_model_modality("bge-reranker-v2"), "rerank");
         assert_eq!(detect_model_modality("suno-v4"), "music");
         assert_eq!(detect_model_modality("kling-v2"), "video");

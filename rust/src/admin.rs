@@ -645,6 +645,31 @@ fn provider_fetch_url(kind: &str, base_url: &str, api_key: &str) -> String {
     }
 }
 
+fn supports_standard_gateway_endpoints(item: &Value) -> bool {
+    let Some(eps) = item.get("supported_endpoints").and_then(|v| v.as_array()) else {
+        return true;
+    };
+    if eps.is_empty() {
+        return true;
+    }
+    for ep in eps {
+        let Some(s) = ep.as_str() else { continue };
+        let lower = s.trim().to_ascii_lowercase();
+        if lower.contains("chat/completions") || lower.contains("generatecontent") {
+            return true;
+        }
+        for seg in lower.trim_matches('/').split('/') {
+            if matches!(
+                seg,
+                "completions" | "responses" | "messages" | "images" | "audio" | "videos" | "embeddings" | "rerank"
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub async fn api_fetch_models(
     State(_state): State<ApiState>,
     method: Method,
@@ -686,6 +711,9 @@ pub async fn api_fetch_models(
             let mut models: Vec<String> = Vec::new();
             if let Some(arr) = val.get("data").and_then(|v| v.as_array()) {
                 for item in arr {
+                    if !supports_standard_gateway_endpoints(item) {
+                        continue;
+                    }
                     if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
                         models.push(id.trim_start_matches("models/").to_string());
                     }
@@ -693,6 +721,9 @@ pub async fn api_fetch_models(
             }
             if let Some(arr) = val.get("models").and_then(|v| v.as_array()) {
                 for item in arr {
+                    if !supports_standard_gateway_endpoints(item) {
+                        continue;
+                    }
                     if let Some(id) = item.get("name").and_then(|v| v.as_str()) {
                         models.push(id.trim_start_matches("models/").to_string());
                     }
@@ -818,7 +849,8 @@ pub async fn api_model_test(
     let Some(p) = target else { return json_error(404, "Provider not found"); };
     let started = std::time::Instant::now();
     let kind = crate::adapter::upstream_kind(&p.provider_type);
-    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)).build();
+    // v0.1.19 c056000: raised modelTestProbeTimeout from 15/20s to 45s.
+    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(45)).build();
     let Ok(client) = client else { return json_error(500, "client error"); };
     let payload = match kind {
         crate::adapter::UpstreamKind::OpenAiResponses => {

@@ -1274,7 +1274,7 @@ pub fn prepare_request_with_token(
     };
     validate_upstream_url(&url)?;
 
-    let (body, stream) = convert_inbound_to_upstream(
+    let (mut body, stream) = convert_inbound_to_upstream(
         inbound,
         kind,
         provider,
@@ -1283,6 +1283,18 @@ pub fn prepare_request_with_token(
         inbound_body,
         signatures,
     )?;
+
+    // v0.1.19 c056000: strip inbound `reasoning_content` for Groq hosts to
+    // avoid HTTP 400 on multi-turn tool calls.
+    if kind == UpstreamKind::OpenAiChat && is_groq_host(base_url) {
+        if let Some(msgs) = body.get_mut("messages").and_then(|v| v.as_array_mut()) {
+            for m in msgs.iter_mut() {
+                if let Some(obj) = m.as_object_mut() {
+                    obj.remove("reasoning_content");
+                }
+            }
+        }
+    }
 
     let mut headers: Vec<(String, String)> = Vec::new();
     headers.push(("Content-Type".into(), "application/json".into()));
@@ -1941,7 +1953,28 @@ pub struct AdapterError {
     pub retryable: bool,
 }
 
-/// Go `isNonRetryableClientError` mirror (internal/router/router.go:934).
+/// v0.1.19 c056000: match Groq hosts (`api.groq.com` / `*.groq.com`) so
+/// inbound `reasoning_content` is stripped before multi-turn tool calls.
+pub fn is_groq_host(base_url: &str) -> bool {
+    let trimmed = base_url.trim();
+    let after_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let authority = after_scheme
+        .split(&['/', '?', '#'][..])
+        .next()
+        .unwrap_or("");
+    let host = if authority.starts_with('[') {
+        authority.split(']').next().unwrap_or(authority)
+    } else {
+        authority.split(':').next().unwrap_or(authority)
+    }
+    .to_ascii_lowercase();
+    host == "api.groq.com" || host.ends_with(".groq.com")
+}
+
+/// Exact mirror of Go's `isNonRetryableClientError` (internal/router/router.go:934).
 pub fn is_non_retryable_client_error(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     lower.contains("blocked prompt")
@@ -2555,6 +2588,20 @@ mod tests {
         let redacted_raw = redact_query_secret(&raw, secret);
         assert!(!redacted_raw.contains(secret));
         assert!(redacted_raw.contains("[REDACTED]"));
+
+        // v0.1.19 c056000: Groq host strips inbound reasoning_content to avoid HTTP 400.
+        assert!(is_groq_host("https://api.groq.com/openai/v1"));
+        assert!(is_groq_host("https://us.groq.com/openai/v1"));
+        assert!(!is_groq_host("https://api.openai.com/v1"));
+        let groq_row = provider_row("gq", "openai_compatible", "https://api.groq.com/openai/v1");
+        let gsnap = snap_with(groq_row);
+        let gp = gsnap.provider_by_name("gq").unwrap();
+        let gbody = json!({"messages":[
+            {"role":"assistant","content":"","reasoning_content":"secret-thought","tool_calls":[]},
+            {"role":"user","content":"hi"}
+        ]});
+        let gprep = prepare_request(&gsnap, gp, "m1", Protocol::Chat, &gbody, &HeaderMap::new(), None).unwrap();
+        assert!(gprep.body["messages"][0].get("reasoning_content").is_none());
 
         // Multibyte provider text must never panic at a byte boundary.
         let long = "é".repeat(300);

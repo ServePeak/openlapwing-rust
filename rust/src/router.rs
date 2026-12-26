@@ -21,6 +21,79 @@ pub const AFFINITY_LRU_CAP: usize = 512;
 pub const COOLDOWN_AFTER_429: Duration = Duration::from_secs(60);
 pub const COOLDOWN_AUTH_PROVIDER: Duration = Duration::from_secs(10 * 60);
 pub const COOLDOWN_RETIRED_MODEL: Duration = Duration::from_secs(30 * 60);
+pub const COOLDOWN_MODEL_INCOMPATIBLE: Duration = Duration::from_secs(15 * 60);
+pub const COOLDOWN_BAD_REQUEST_4XX: Duration = Duration::from_secs(60);
+
+/// v0.1.19 c056000: detect tool-capability errors in lowercased upstream messages.
+pub fn mentions_tool_capability_error(lower_msg: &str) -> bool {
+    [
+        "tool",
+        "function_call",
+        "function_declarations",
+        "functioncalling",
+        "function calling",
+        "failed_generation",
+    ]
+    .iter()
+    .any(|kw| lower_msg.contains(kw))
+}
+
+/// v0.1.19 c056000: hard "model does not support tools" errors (ignoring
+/// conditional parameter-combo rejections like `with response_format`).
+pub fn is_hard_tool_unsupported_error(err_msg: &str) -> bool {
+    let msg = err_msg.to_ascii_lowercase();
+    for cond in [
+        "with response_format",
+        "with structured output",
+        "with json mode",
+        "with json_object",
+        "with json_schema",
+        "with thinking",
+        "with reasoning",
+        "with streaming",
+        "in stream",
+        "with web_search",
+        "with google_search",
+    ] {
+        if msg.contains(cond) {
+            return false;
+        }
+    }
+    [
+        "does not support tools",
+        "tools is not supported",
+        "tools are not supported",
+        "tool calling is not supported",
+        "tool use is not supported",
+        "function calling is not supported",
+    ]
+    .iter()
+    .any(|kw| msg.contains(kw))
+}
+
+/// v0.1.19 c056000: narrow client-payload 400s that should not cool down a model.
+pub fn is_client_payload_bad_request(lower_msg: &str) -> bool {
+    [
+        "invalid image",
+        "invalid_image",
+        "invalid base64",
+        "could not process image",
+        "unsupported image",
+        "invalid json schema",
+        "duplicate call id",
+    ]
+    .iter()
+    .any(|kw| lower_msg.contains(kw))
+}
+
+/// v0.1.19 c056000: official sibling IDs exposed for the same model.
+pub fn equivalent_official_sibling_models(clean_model: &str) -> &'static [&'static str] {
+    match clean_model.trim().to_ascii_lowercase().as_str() {
+        "gemini-4-helium" => &["gemini-helium"],
+        "gemini-helium" => &["gemini-4-helium"],
+        _ => &[],
+    }
+}
 pub const COOLDOWN_UPSTREAM_5XX: Duration = Duration::from_secs(20);
 pub const COOLDOWN_TRANSPORT: Duration = Duration::from_secs(30);
 pub const LOCAL_ENDPOINT_COOLDOWN: Duration = Duration::from_secs(5);
@@ -669,13 +742,28 @@ impl RouterState {
             (COOLDOWN_AUTH_PROVIDER, true)
         } else if crate::adapter::is_payment_or_account_quota_error(status, err_msg) {
             (COOLDOWN_AUTH_PROVIDER, true)
-        } else if status == 410
+        } else if status == 404
+            || lower.contains("http 404")
+            || lower.contains("404 page not found")
+            || lower.contains("not found for account")
+            || lower.contains("specified function in account")
+            || status == 410
             || lower.contains("http 410")
             || lower.contains("410 gone")
             || lower.contains("model_not_found")
             || lower.contains("does not exist")
         {
             (COOLDOWN_RETIRED_MODEL, false)
+        } else if lower.contains("not in user,assistant")
+            || lower.contains("enum system not in")
+            || lower.contains("system role is not supported")
+            || lower.contains("system message is not supported")
+            || lower.contains("developer role is not supported")
+            || (!mentions_tool_capability_error(&lower) && lower.contains("function id "))
+            || lower.contains("invalid extra_body")
+            || lower.contains("unsupported endpoint")
+        {
+            (COOLDOWN_MODEL_INCOMPATIBLE, false)
         } else if crate::adapter::is_quota_exhausted(status, err_msg) {
             (COOLDOWN_AFTER_429, false)
         } else if matches!(status, 405 | 500 | 502 | 503 | 504 | 529)
@@ -697,6 +785,11 @@ impl RouterState {
             || lower.contains("timed out")
         {
             (COOLDOWN_TRANSPORT, false)
+        } else if (matches!(status, 400 | 422) || lower.contains("http 400") || lower.contains("http 422"))
+            && !mentions_tool_capability_error(&lower)
+            && !is_client_payload_bad_request(&lower)
+        {
+            (COOLDOWN_BAD_REQUEST_4XX, false)
         } else {
             (Duration::ZERO, false)
         };
@@ -2836,5 +2929,41 @@ mod tests {
         let p = snap.provider_by_name("p-untested").unwrap();
         assert!(!model_disabled_on_provider(&snap, p, "brand-new", "brand-new"));
         assert!(st.preview_auto_pool(&snap, "").is_empty(), "smart auto must exclude untested models");
+    }
+
+    #[test]
+    fn v019_cooldown_tightening_and_helium_siblings() {
+        assert_eq!(equivalent_official_sibling_models("gemini-4-helium"), &["gemini-helium"]);
+        assert_eq!(equivalent_official_sibling_models("gemini-helium"), &["gemini-4-helium"]);
+        assert!(equivalent_official_sibling_models("gpt-4o").is_empty());
+
+        assert!(is_hard_tool_unsupported_error("This model does not support tools"));
+        assert!(!is_hard_tool_unsupported_error("does not support tools with response_format"));
+        assert!(!is_hard_tool_unsupported_error("tools is not supported with thinking"));
+        assert!(is_client_payload_bad_request("invalid image data"));
+        assert!(!is_client_payload_bad_request("unsupported parameter foo"));
+
+        let st = RouterState::new();
+        let mut c = HashSet::new();
+        // 404 cools model down for 30m (leaves sibling alone)
+        st.record_exec_failure("p1", "openai_compatible", "https://api.example.com/v1", "m-404", 404, "HTTP 404 page not found", None, &mut c);
+        assert!(st.cooldown_remaining("p1", "m-404") > Duration::from_secs(29 * 60));
+        assert_eq!(st.cooldown_remaining("p1", "m-ok"), Duration::ZERO);
+
+        // Non-tool incompatible 400 cools model down (15m)
+        st.record_exec_failure("p1", "openai_compatible", "https://api.example.com/v1", "m-incompat", 400, "system role is not supported", None, &mut c);
+        assert!(st.cooldown_remaining("p1", "m-incompat") > Duration::from_secs(14 * 60));
+
+        // Narrow client payload 400 does NOT cool model down
+        st.record_exec_failure("p1", "openai_compatible", "https://api.example.com/v1", "m-img", 400, "HTTP 400: invalid image format", None, &mut c);
+        assert_eq!(st.cooldown_remaining("p1", "m-img"), Duration::ZERO);
+
+        // Generic non-tool 400 cools model down (60s)
+        st.record_exec_failure("p1", "openai_compatible", "https://api.example.com/v1", "m-400", 400, "HTTP 400: unknown parameter xyz", None, &mut c);
+        assert!(st.cooldown_remaining("p1", "m-400") > Duration::from_secs(50));
+
+        // Tool-related 400 does NOT immediately enter generic bad_request_4xx cooldown
+        st.record_exec_failure("p1", "openai_compatible", "https://api.example.com/v1", "m-tool", 400, "HTTP 400: invalid tool schema", None, &mut c);
+        assert_eq!(st.cooldown_remaining("p1", "m-tool"), Duration::ZERO);
     }
 }

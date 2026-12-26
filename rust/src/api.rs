@@ -1703,7 +1703,10 @@ async fn list_openai(State(state): State<ApiState>, Query(q): Query<HashMap<Stri
     let snap = state.snapshot();
     let now = now_unix();
     let now_rfc = crate::backup::format_rfc3339_utc(now);
-    let entries = collect_catalog_entries(&snap, show_all, now, &now_rfc);
+    let entries: Vec<CatalogEntryInternal> = collect_catalog_entries(&snap, show_all, now, &now_rfc)
+        .into_iter()
+        .filter(|e| show_all || e.json.is_route == Some(true) || e.json.modality != "other")
+        .collect();
     let first_id: Option<String> = entries.first().map(|e| e.json.id.clone());
     let last_id: Option<String> = entries.last().map(|e| e.json.id.clone());
     let mut chunks: Vec<Bytes> = Vec::with_capacity(entries.len() * 2 + 4);
@@ -1845,7 +1848,10 @@ async fn single_openai(
     let snap = state.snapshot();
     let now = now_unix();
     let now_rfc = crate::backup::format_rfc3339_utc(now);
-    let entries = collect_catalog_entries(&snap, show_all, now, &now_rfc);
+    let entries: Vec<CatalogEntryInternal> = collect_catalog_entries(&snap, show_all, now, &now_rfc)
+        .into_iter()
+        .filter(|e| show_all || e.json.is_route == Some(true) || e.json.modality != "other")
+        .collect();
     if let Some(e) = find_entry(&entries, &id) {
         return Json(single_model_merged(&e.json)).into_response();
     }
@@ -1898,7 +1904,10 @@ async fn single_gemini(
     let snap = state.snapshot();
     let now = now_unix();
     let now_rfc = crate::backup::format_rfc3339_utc(now);
-    let entries = collect_catalog_entries(&snap, show_all, now, &now_rfc);
+    let entries: Vec<CatalogEntryInternal> = collect_catalog_entries(&snap, show_all, now, &now_rfc)
+        .into_iter()
+        .filter(|e| show_all || e.json.is_route == Some(true) || e.json.modality != "other")
+        .collect();
     if let Some(e) = find_entry(&entries, &id) {
         return Json(single_model_merged(&e.json)).into_response();
     }
