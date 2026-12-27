@@ -1515,6 +1515,7 @@ fn routes_to_backup(routes: &[RouteData]) -> Vec<BackupRoute> {
                     free_mode: t.free_mode.clone(),
                     route: t.route.clone(),
                     enabled: Some(t.enabled),
+                    exceptions: t.exceptions.clone(),
                 })
                 .collect(),
         })
@@ -1538,6 +1539,7 @@ fn backup_routes_to_data(routes: &[BackupRoute], normalize: bool) -> Vec<RouteDa
                     free_mode: t.free_mode.clone(),
                     route: t.route.clone(),
                     enabled: t.enabled.unwrap_or(true),
+                    exceptions: t.exceptions.clone(),
                 })
                 .collect(),
         })

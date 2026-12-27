@@ -278,24 +278,36 @@ public struct ProviderRecord: Codable, Equatable, Sendable, Identifiable {
     }
 }
 
+public struct RouteException: Codable, Equatable, Sendable {
+    public var provider: String?
+    public var model: String?
+
+    public init(provider: String? = nil, model: String? = nil) {
+        self.provider = provider
+        self.model = model
+    }
+}
+
 public struct RouteTargetConfig: Codable, Equatable, Sendable {
     public var provider: String?
     public var model: String?
     public var route: String?
     public var freeMode: String?
     public var enabled: Bool?
+    public var exceptions: [RouteException]?
 
     enum CodingKeys: String, CodingKey {
-        case provider, model, route, enabled
+        case provider, model, route, enabled, exceptions
         case freeMode = "free_mode"
     }
 
-    public init(provider: String? = nil, model: String? = nil, route: String? = nil, freeMode: String? = nil, enabled: Bool? = true) {
+    public init(provider: String? = nil, model: String? = nil, route: String? = nil, freeMode: String? = nil, enabled: Bool? = true, exceptions: [RouteException]? = nil) {
         self.provider = provider
         self.model = model
         self.route = route
         self.freeMode = freeMode
         self.enabled = enabled
+        self.exceptions = exceptions
     }
 }
 
@@ -496,6 +508,7 @@ public struct RouteTargetStatus: Codable, Equatable, Sendable {
     public let route: String?
     public let freeMode: String?
     public let enabled: Bool?
+    public let exceptions: [RouteException]?
     public let available: Bool?
     public let matchedProviders: [String]?
     public let reason: String?
@@ -506,7 +519,7 @@ public struct RouteTargetStatus: Codable, Equatable, Sendable {
     public let frozenReason: String?
 
     enum CodingKeys: String, CodingKey {
-        case provider, model, route, enabled, available, reason, frozen
+        case provider, model, route, enabled, exceptions, available, reason, frozen
         case freeMode = "free_mode"
         case matchedProviders = "matched_providers"
         case latencyMS = "latency_ms"

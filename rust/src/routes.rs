@@ -4,7 +4,7 @@
 //! `EffectiveStrategy`). Error strings mirror Go verbatim because the
 //! admin API surfaces them (`Invalid routes: ...`, routes CRUD 400/409).
 
-use crate::catalog::{RouteData, RouteTargetData};
+use crate::catalog::{RouteData, RouteExceptionData, RouteTargetData};
 
 pub const STRATEGY_PRIORITY: &str = "priority";
 pub const STRATEGY_ROUND_ROBIN: &str = "round_robin";
@@ -66,6 +66,27 @@ pub fn model_pattern_matches(pattern: &str, candidate: &str) -> bool {
     let norm_pat = crate::modality::normalize_model_id(pat);
     let norm_cand = crate::modality::normalize_model_id(cand);
     wildcard_matches(&norm_pat, &norm_cand)
+}
+
+/// Returns true if `(provider, model)` matches any exception rule on a route target.
+/// Empty `provider` matches any provider; empty `model` matches any model.
+/// Model patterns support `*` and `?` wildcards and `google/`/`models/` normalization.
+pub fn target_excludes(exceptions: &[RouteExceptionData], provider: &str, model: &str) -> bool {
+    let prov_trim = provider.trim();
+    let model_trim = model.trim();
+    for exc in exceptions {
+        let ep = exc.provider.trim();
+        let em = exc.model.trim();
+        if ep.is_empty() && em.is_empty() {
+            continue;
+        }
+        let prov_ok = ep.is_empty() || ep.eq_ignore_ascii_case(prov_trim);
+        let model_ok = em.is_empty() || model_pattern_matches(em, model_trim);
+        if prov_ok && model_ok {
+            return true;
+        }
+    }
+    false
 }
 
 /// Number of literal (non-wildcard) characters in a pattern, used to prefer
@@ -132,12 +153,22 @@ pub fn normalize_route(rc: &RouteData) -> RouteData {
         if !provider.is_empty() || !route.is_empty() {
             free_mode.clear();
         }
+        let exceptions: Vec<RouteExceptionData> = t
+            .exceptions
+            .iter()
+            .map(|e| RouteExceptionData {
+                provider: e.provider.trim().to_string(),
+                model: e.model.trim().to_string(),
+            })
+            .filter(|e| !e.provider.is_empty() || !e.model.is_empty())
+            .collect();
         targets.push(RouteTargetData {
             provider,
             model,
             free_mode,
             route,
             enabled: t.enabled,
+            exceptions,
         });
     }
     RouteData {
@@ -423,10 +454,10 @@ mod tests {
         }
     }
     fn tgt_model(m: &str) -> RouteTargetData {
-        RouteTargetData { provider: "p".into(), model: m.into(), free_mode: String::new(), route: String::new(), enabled: true }
+        RouteTargetData { provider: "p".into(), model: m.into(), free_mode: String::new(), route: String::new(), enabled: true, exceptions: Vec::new() }
     }
     fn tgt_route(r: &str) -> RouteTargetData {
-        RouteTargetData { provider: String::new(), model: String::new(), free_mode: String::new(), route: r.into(), enabled: true }
+        RouteTargetData { provider: String::new(), model: String::new(), free_mode: String::new(), route: r.into(), enabled: true, exceptions: Vec::new() }
     }
 
     #[test]
@@ -472,7 +503,7 @@ mod tests {
     #[test]
     fn normalize_and_effective_routes() {
         let routes = vec![
-            route("  MyRoute ", vec![tgt_model(" m1 "), RouteTargetData { provider: String::new(), model: String::new(), free_mode: String::new(), route: String::new(), enabled: true }]),
+            route("  MyRoute ", vec![tgt_model(" m1 "), RouteTargetData { provider: String::new(), model: String::new(), free_mode: String::new(), route: String::new(), enabled: true, exceptions: Vec::new() }]),
             route("auto", vec![]),
         ];
         let eff = effective_routes(&routes);
@@ -509,5 +540,16 @@ mod tests {
         assert!(model_pattern_matches("google/gemini-*", "models/gemini-2.5-flash"));
         assert!(!model_pattern_matches("", "gemini-2.5-flash"));
         assert!(wildcard_specificity("claude-sonnet-*") > wildcard_specificity("claude-*"));
+
+        let excs = vec![
+            RouteExceptionData { provider: "Vercel".into(), model: String::new() },
+            RouteExceptionData { provider: String::new(), model: "*1017*".into() },
+            RouteExceptionData { provider: "Util".into(), model: "utim/*free*".into() },
+        ];
+        assert!(target_excludes(&excs, "vercel", "any-model"));
+        assert!(target_excludes(&excs, "orcarouter", "deepseek/v4.1-flash-1017-free"));
+        assert!(target_excludes(&excs, "Util", "utim/deepseek-free"));
+        assert!(!target_excludes(&excs, "orcarouter", "deepseek/v4.1-flash-1214-free"));
+        assert!(!target_excludes(&excs, "Util", "other/model"));
     }
 }

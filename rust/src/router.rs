@@ -1837,6 +1837,9 @@ fn expand_route(
                     sub.rotate_left(off);
                 }
                 for c in sub {
+                    if crate::routes::target_excludes(&t.exceptions, &c.provider, &c.model) {
+                        continue;
+                    }
                     let key = (c.provider.to_lowercase(), c.model.to_lowercase());
                     if seg_seen.insert(key) {
                         out.push(c);
@@ -1862,6 +1865,9 @@ fn expand_route(
                 }
                 if crate::routes::has_wildcard(target_model) {
                     for exact in provider_matching_models(snap, p, target_model) {
+                        if crate::routes::target_excludes(&t.exceptions, snap.provider_name(p), &exact) {
+                            continue;
+                        }
                         if !no_fallback && model_disabled_on_provider(snap, p, &exact, target_model) {
                             continue;
                         }
@@ -1873,6 +1879,9 @@ fn expand_route(
                     continue;
                 }
                 let exact = match_model_on_provider(snap, p, target_model);
+                if crate::routes::target_excludes(&t.exceptions, snap.provider_name(p), &exact) {
+                    continue;
+                }
                 if !no_fallback && model_disabled_on_provider(snap, p, &exact, target_model) {
                     continue;
                 }
@@ -1900,6 +1909,9 @@ fn expand_route(
             } else {
                 find_candidates_for_model(snap, target_model, no_fallback)
             };
+            if !cands.is_empty() && !t.exceptions.is_empty() {
+                cands.retain(|c| !crate::routes::target_excludes(&t.exceptions, &c.provider, &c.model));
+            }
             if !cands.is_empty() {
                 cands = filter_candidates_by_free_mode(snap, cands, &t.free_mode);
             }
@@ -2195,6 +2207,7 @@ mod tests {
                     free_mode: String::new(),
                     route: String::new(),
                     enabled: true,
+                    exceptions: Vec::new(),
                 }],
             },
             RouteData {
@@ -2208,6 +2221,7 @@ mod tests {
                     free_mode: String::new(),
                     route: "leaf".into(),
                     enabled: true,
+                    exceptions: Vec::new(),
                 }],
             },
             RouteData {
@@ -2221,6 +2235,7 @@ mod tests {
                     free_mode: String::new(),
                     route: "mid".into(),
                     enabled: true,
+                    exceptions: Vec::new(),
                 }],
             },
             RouteData {
@@ -2235,6 +2250,7 @@ mod tests {
                         free_mode: String::new(),
                         route: String::new(),
                         enabled: true,
+                        exceptions: Vec::new(),
                     },
                     RouteTargetData {
                         provider: "p3".into(),
@@ -2242,6 +2258,7 @@ mod tests {
                         free_mode: String::new(),
                         route: String::new(),
                         enabled: true,
+                        exceptions: Vec::new(),
                     },
                 ],
             },
@@ -2301,6 +2318,7 @@ mod tests {
                 free_mode: String::new(),
                 route: "b".into(),
                 enabled: true,
+                exceptions: Vec::new(),
             }],
         });
         routes.push(RouteData {
@@ -2315,6 +2333,7 @@ mod tests {
                     free_mode: String::new(),
                     route: "a".into(),
                     enabled: true,
+                    exceptions: Vec::new(),
                 },
                 RouteTargetData {
                     provider: "p2".into(),
@@ -2322,6 +2341,7 @@ mod tests {
                     free_mode: String::new(),
                     route: String::new(),
                     enabled: true,
+                    exceptions: Vec::new(),
                 },
             ],
         });
@@ -2957,6 +2977,7 @@ mod tests {
                     free_mode: free_mode.into(),
                     route: String::new(),
                     enabled: true,
+                    exceptions: Vec::new(),
                 }],
             };
             let snap = CatalogSnapshot::build(
@@ -3014,6 +3035,7 @@ mod tests {
                 free_mode: "provider".into(),
                 route: String::new(),
                 enabled: true,
+                exceptions: Vec::new(),
             }],
         };
         let r_specific = RouteData {
@@ -3027,13 +3049,31 @@ mod tests {
                 free_mode: String::new(),
                 route: String::new(),
                 enabled: true,
+                exceptions: Vec::new(),
+            }],
+        };
+        let r_exc = RouteData {
+            id: "deepseek-exc".into(),
+            description: String::new(),
+            strategy: "priority".into(),
+            enabled: true,
+            targets: vec![RouteTargetData {
+                provider: String::new(),
+                model: "*deepseek-v4.1-flash*".into(),
+                free_mode: "provider".into(),
+                route: String::new(),
+                enabled: true,
+                exceptions: vec![crate::catalog::RouteExceptionData {
+                    provider: "tokenharbor".into(),
+                    model: String::new(),
+                }],
             }],
         };
 
         let snap = CatalogSnapshot::build(
             vec![p_orc, p_th, p_free],
             vec!["orcarouter".into(), "tokenharbor".into(), "sail".into()],
-            vec![r_wild.clone(), r_specific.clone()],
+            vec![r_wild.clone(), r_specific.clone(), r_exc.clone()],
         );
         let st = RouterState::new();
 
@@ -3053,6 +3093,17 @@ mod tests {
         let cands2 = resolve_candidates(&snap, &st, &base_cfg, "deepseek-exact-test", None, false, "").unwrap();
         let pairs2: Vec<(&str, &str)> = cands2.iter().map(|c| (c.provider.as_str(), c.model.as_str())).collect();
         assert_eq!(pairs2, vec![("sail", "deepseek-ai/DeepSeek-V4.1-Flash-1214")]);
+
+        // Exception excludes tokenharbor while keeping orcarouter and sail.
+        let cands3 = resolve_candidates(&snap, &st, &base_cfg, "deepseek-exc", None, false, "").unwrap();
+        let pairs3: Vec<(&str, &str)> = cands3.iter().map(|c| (c.provider.as_str(), c.model.as_str())).collect();
+        assert_eq!(
+            pairs3,
+            vec![
+                ("orcarouter", "deepseek/deepseek-v4.1-flash-1214-free"),
+                ("sail", "deepseek-ai/DeepSeek-V4.1-Flash-1214"),
+            ]
+        );
     }
 
     #[test]

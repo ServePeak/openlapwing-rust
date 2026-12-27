@@ -346,6 +346,8 @@ struct RouteTargetTomlIn {
     route: String,
     #[serde(default)]
     enabled: Option<bool>,
+    #[serde(default)]
+    exceptions: Vec<crate::catalog::RouteExceptionData>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -378,6 +380,15 @@ impl From<RouteTomlIn> for RouteData {
                     free_mode: t.free_mode.trim().to_lowercase(),
                     route: t.route.trim().to_string(),
                     enabled: t.enabled.unwrap_or(true),
+                    exceptions: t
+                        .exceptions
+                        .into_iter()
+                        .map(|e| crate::catalog::RouteExceptionData {
+                            provider: e.provider.trim().to_string(),
+                            model: e.model.trim().to_string(),
+                        })
+                        .filter(|e| !e.provider.is_empty() || !e.model.is_empty())
+                        .collect(),
                 })
                 .collect(),
         }
@@ -533,6 +544,8 @@ struct RouteTargetTomlOut {
     #[serde(skip_serializing_if = "String::is_empty")]
     route: String,
     enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    exceptions: Vec<crate::catalog::RouteExceptionData>,
 }
 
 #[derive(Serialize)]
@@ -648,6 +661,7 @@ pub fn save_config_toml(data_dir: &Path, cfg: &DeviceConfig) -> Result<(), Strin
                         free_mode: t.free_mode.clone(),
                         route: t.route.clone(),
                         enabled: Some(t.enabled),
+                        exceptions: t.exceptions.clone(),
                     })
                     .collect(),
             })
@@ -1176,7 +1190,7 @@ mod tests {
             description: "d".into(),
             strategy: "priority".into(),
             enabled: true,
-            targets: vec![RouteTargetData { provider: "p".into(), model: "m".into(), free_mode: String::new(), route: String::new(), enabled: true }],
+            targets: vec![RouteTargetData { provider: "p".into(), model: "m".into(), free_mode: String::new(), route: String::new(), enabled: true, exceptions: Vec::new() }],
         }]);
         save_config_toml(&dir, &cfg).unwrap();
         let text = std::fs::read_to_string(dir.join("config.toml")).unwrap();

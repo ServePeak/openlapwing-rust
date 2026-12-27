@@ -902,6 +902,7 @@ pub struct RouteTargetStatusInternal {
     pub free_mode: String,
     pub route: String,
     pub enabled: bool,
+    pub exceptions: Vec<crate::catalog::RouteExceptionData>,
     pub available: bool,
     pub matched_providers: Vec<String>,
     pub reason: &'static str,
@@ -1050,6 +1051,7 @@ fn verified_auto_pool_targets(snap: &CatalogSnapshot) -> Vec<RouteTargetStatusIn
                 free_mode: String::new(),
                 route: String::new(),
                 enabled: true,
+                exceptions: Vec::new(),
                 available: true,
                 matched_providers: vec![pname.clone()],
                 reason: "",
@@ -1253,6 +1255,7 @@ pub fn evaluate_routes_status(snap: &CatalogSnapshot) -> Vec<RouteStatusInternal
                 free_mode: t.free_mode.clone(),
                 route: t.route.trim().to_string(),
                 enabled: t.enabled,
+                exceptions: t.exceptions.clone(),
                 available: false,
                 matched_providers: Vec::new(),
                 reason: "",
@@ -1281,6 +1284,7 @@ pub fn evaluate_routes_status(snap: &CatalogSnapshot) -> Vec<RouteStatusInternal
                         ts.leaf_targets = leaves.clone();
                         let mut matched: Vec<String> = Vec::new();
                         let mut has_disabled_match = false;
+                        let mut has_excluded_match = false;
                         for leaf in &leaves {
                             let candidates: Vec<&ProviderEntry> = if !leaf.provider.trim().is_empty() {
                                 provider_by_lower(snap, &leaf.provider).into_iter().collect()
@@ -1295,6 +1299,12 @@ pub fn evaluate_routes_status(snap: &CatalogSnapshot) -> Vec<RouteStatusInternal
                                 let matches = provider_matching_models(snap, p, &leaf.model);
                                 for exact in matches {
                                     if !provider_matches_free_mode(snap, p, &exact, &leaf.free_mode) {
+                                        continue;
+                                    }
+                                    if route_cfg::target_excludes(&leaf.exceptions, pname, &exact)
+                                        || route_cfg::target_excludes(&t.exceptions, pname, &exact)
+                                    {
+                                        has_excluded_match = true;
                                         continue;
                                     }
                                     if !is_provider_model_disabled(snap, p, &exact) {
@@ -1313,6 +1323,8 @@ pub fn evaluate_routes_status(snap: &CatalogSnapshot) -> Vec<RouteStatusInternal
                             ts.reason = "route_disabled";
                         } else if has_disabled_match {
                             ts.reason = "model_disabled";
+                        } else if has_excluded_match {
+                            ts.reason = "excluded";
                         } else {
                             ts.reason = "no_matching_provider";
                         }
@@ -1331,15 +1343,24 @@ pub fn evaluate_routes_status(snap: &CatalogSnapshot) -> Vec<RouteStatusInternal
                             ts.reason = "provider_inactive";
                         } else if route_cfg::has_wildcard(&t.model) {
                             let matches = provider_matching_models(snap, p, &t.model);
+                            let non_excluded: Vec<String> = matches
+                                .iter()
+                                .filter(|exact| !route_cfg::target_excludes(&t.exceptions, &pname, exact))
+                                .cloned()
+                                .collect();
                             if matches.is_empty() {
                                 ts.reason = "no_matching_provider";
-                            } else if matches.iter().any(|exact| !is_provider_model_disabled(snap, p, exact)) {
+                            } else if non_excluded.is_empty() {
+                                ts.reason = "excluded";
+                            } else if non_excluded.iter().any(|exact| !is_provider_model_disabled(snap, p, exact)) {
                                 ts.available = true;
                                 ts.matched_providers = vec![pname];
                                 avail_count += 1;
                             } else {
                                 ts.reason = "model_disabled";
                             }
+                        } else if route_cfg::target_excludes(&t.exceptions, &pname, &t.model) {
+                            ts.reason = "excluded";
                         } else if is_provider_model_disabled(snap, p, &t.model) {
                             ts.reason = "model_disabled";
                         } else {
@@ -1352,6 +1373,7 @@ pub fn evaluate_routes_status(snap: &CatalogSnapshot) -> Vec<RouteStatusInternal
             } else {
                 let mut matched: Vec<String> = Vec::new();
                 let mut has_disabled_match = false;
+                let mut has_excluded_match = false;
                 for p in snap.providers() {
                     let pname = snap.provider_name(p);
                     if !snap.is_provider_active(pname) || !snap.provider_has_required_credentials(p) {
@@ -1360,6 +1382,10 @@ pub fn evaluate_routes_status(snap: &CatalogSnapshot) -> Vec<RouteStatusInternal
                     let matches = provider_matching_models(snap, p, &t.model);
                     for exact in matches {
                         if !provider_matches_free_mode(snap, p, &exact, &t.free_mode) {
+                            continue;
+                        }
+                        if route_cfg::target_excludes(&t.exceptions, pname, &exact) {
+                            has_excluded_match = true;
                             continue;
                         }
                         if !is_provider_model_disabled(snap, p, &exact) {
@@ -1375,6 +1401,8 @@ pub fn evaluate_routes_status(snap: &CatalogSnapshot) -> Vec<RouteStatusInternal
                     avail_count += 1;
                 } else if has_disabled_match {
                     ts.reason = "model_disabled";
+                } else if has_excluded_match {
+                    ts.reason = "excluded";
                 } else {
                     ts.reason = "no_matching_provider";
                 }
@@ -2006,6 +2034,8 @@ struct RouteTargetIn {
     route: String,
     #[serde(default)]
     enabled: Option<bool>,
+    #[serde(default)]
+    exceptions: Vec<crate::catalog::RouteExceptionData>,
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -2038,6 +2068,7 @@ impl From<RouteIn> for RouteData {
                     free_mode: t.free_mode,
                     route: t.route,
                     enabled: t.enabled.unwrap_or(true),
+                    exceptions: t.exceptions,
                 })
                 .collect(),
         }
@@ -2055,6 +2086,8 @@ struct RouteTargetJson {
     #[serde(skip_serializing_if = "String::is_empty")]
     route: String,
     enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    exceptions: Vec<crate::catalog::RouteExceptionData>,
 }
 
 #[derive(Serialize)]
@@ -2085,6 +2118,7 @@ fn route_to_json(r: &RouteData) -> RouteJson {
                 free_mode: t.free_mode.clone(),
                 route: t.route.clone(),
                 enabled: Some(t.enabled),
+                exceptions: t.exceptions.clone(),
             })
             .collect(),
     }
@@ -2100,6 +2134,8 @@ pub struct RouteTargetStatusJson {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub route: String,
     pub enabled: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exceptions: Vec<crate::catalog::RouteExceptionData>,
     pub available: bool,
     #[serde(skip_serializing_if = "is_false")]
     pub frozen: bool,
@@ -2185,6 +2221,7 @@ pub fn route_status_json(item: &RouteStatusInternal) -> RouteStatusJson {
                 free_mode: t.free_mode.clone(),
                 route: t.route.clone(),
                 enabled: t.enabled,
+                exceptions: t.exceptions.clone(),
                 available: t.available,
                 frozen: false,
                 frozen_remaining_ms: 0,
@@ -2335,6 +2372,7 @@ fn media_pools_json(snap: &CatalogSnapshot, state: &ApiState) -> MediaPoolsJson 
                     free_mode: String::new(),
                     route: String::new(),
                     enabled: true,
+                    exceptions: Vec::new(),
                     available: !is_frozen,
                     frozen: is_frozen,
                     frozen_remaining_ms: 0,
@@ -2378,6 +2416,7 @@ fn media_pools_json(snap: &CatalogSnapshot, state: &ApiState) -> MediaPoolsJson 
                         free_mode: String::new(),
                         route: String::new(),
                         enabled: true,
+                        exceptions: Vec::new(),
                         available: !is_frozen,
                         frozen: is_frozen,
                         frozen_remaining_ms: 0,
@@ -4118,10 +4157,10 @@ mod tests {
     }
 
     fn tgt(provider: &str, model: &str) -> RouteTargetData {
-        RouteTargetData { provider: provider.into(), model: model.into(), free_mode: String::new(), route: String::new(), enabled: true }
+        RouteTargetData { provider: provider.into(), model: model.into(), free_mode: String::new(), route: String::new(), enabled: true, exceptions: Vec::new() }
     }
     fn tgt_route(r: &str) -> RouteTargetData {
-        RouteTargetData { provider: String::new(), model: String::new(), free_mode: String::new(), route: r.into(), enabled: true }
+        RouteTargetData { provider: String::new(), model: String::new(), free_mode: String::new(), route: r.into(), enabled: true, exceptions: Vec::new() }
     }
 
     #[test]
@@ -4232,13 +4271,13 @@ mod tests {
                 strategy: "priority".into(),
                 enabled: true,
                 targets: vec![
-                    RouteTargetData { provider: String::new(), model: "m-shared".into(), free_mode: "provider".into(), route: String::new(), enabled: true },
-                    RouteTargetData { provider: String::new(), model: "m-only-unset".into(), free_mode: "provider".into(), route: String::new(), enabled: true },
-                    RouteTargetData { provider: String::new(), model: "m-paid-only".into(), free_mode: "provider".into(), route: String::new(), enabled: true },
-                    RouteTargetData { provider: String::new(), model: "deepseek-v4.1-flash:free".into(), free_mode: "provider".into(), route: String::new(), enabled: true },
-                    RouteTargetData { provider: String::new(), model: "m-disabled".into(), free_mode: "provider".into(), route: String::new(), enabled: true },
-                    RouteTargetData { provider: String::new(), model: "myvendor/casemodel".into(), free_mode: "model".into(), route: String::new(), enabled: true },
-                    RouteTargetData { provider: String::new(), model: "m-shared".into(), free_mode: "model".into(), route: String::new(), enabled: true },
+                    RouteTargetData { provider: String::new(), model: "m-shared".into(), free_mode: "provider".into(), route: String::new(), enabled: true, exceptions: Vec::new() },
+                    RouteTargetData { provider: String::new(), model: "m-only-unset".into(), free_mode: "provider".into(), route: String::new(), enabled: true, exceptions: Vec::new() },
+                    RouteTargetData { provider: String::new(), model: "m-paid-only".into(), free_mode: "provider".into(), route: String::new(), enabled: true, exceptions: Vec::new() },
+                    RouteTargetData { provider: String::new(), model: "deepseek-v4.1-flash:free".into(), free_mode: "provider".into(), route: String::new(), enabled: true, exceptions: Vec::new() },
+                    RouteTargetData { provider: String::new(), model: "m-disabled".into(), free_mode: "provider".into(), route: String::new(), enabled: true, exceptions: Vec::new() },
+                    RouteTargetData { provider: String::new(), model: "myvendor/casemodel".into(), free_mode: "model".into(), route: String::new(), enabled: true, exceptions: Vec::new() },
+                    RouteTargetData { provider: String::new(), model: "m-shared".into(), free_mode: "model".into(), route: String::new(), enabled: true, exceptions: Vec::new() },
                 ],
             }],
         );
@@ -4317,9 +4356,17 @@ mod tests {
                 strategy: "priority".into(),
                 enabled: true,
                 targets: vec![
-                    RouteTargetData { provider: String::new(), model: "*deepseek-v4.1-flash*".into(), free_mode: "provider".into(), route: String::new(), enabled: true },
-                    RouteTargetData { provider: "pinprov".into(), model: "deepseek/*".into(), free_mode: String::new(), route: String::new(), enabled: true },
-                    RouteTargetData { provider: "pinprov".into(), model: "missing/*".into(), free_mode: String::new(), route: String::new(), enabled: true },
+                    RouteTargetData { provider: String::new(), model: "*deepseek-v4.1-flash*".into(), free_mode: "provider".into(), route: String::new(), enabled: true, exceptions: Vec::new() },
+                    RouteTargetData { provider: "pinprov".into(), model: "deepseek/*".into(), free_mode: String::new(), route: String::new(), enabled: true, exceptions: Vec::new() },
+                    RouteTargetData { provider: "pinprov".into(), model: "missing/*".into(), free_mode: String::new(), route: String::new(), enabled: true, exceptions: Vec::new() },
+                    RouteTargetData {
+                        provider: String::new(),
+                        model: "*deepseek-v4.1-flash*".into(),
+                        free_mode: "provider".into(),
+                        route: String::new(),
+                        enabled: true,
+                        exceptions: vec![crate::catalog::RouteExceptionData { provider: "orcarouter".into(), model: String::new() }],
+                    },
                 ],
             }],
         );
@@ -4334,5 +4381,8 @@ mod tests {
         // Pinned wildcard with zero matches reports no_matching_provider.
         assert!(!r.targets[2].available);
         assert_eq!(r.targets[2].reason, "no_matching_provider");
+        // Exception excluding orcarouter leaves no candidates -> excluded.
+        assert!(!r.targets[3].available);
+        assert_eq!(r.targets[3].reason, "excluded");
     }
 }

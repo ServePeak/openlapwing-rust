@@ -186,6 +186,16 @@ struct RouteToml {
     targets: Vec<RouteTargetToml>,
 }
 
+/// Exception rule attached to a route target (provider and/or model wildcard).
+/// Empty `provider` matches any provider; empty `model` matches any model.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct RouteExceptionData {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 struct RouteTargetToml {
     #[serde(default)]
@@ -198,6 +208,8 @@ struct RouteTargetToml {
     route: String,
     #[serde(default)]
     enabled: Option<bool>,
+    #[serde(default)]
+    exceptions: Vec<RouteExceptionData>,
 }
 
 /// Stored route target (mirror of Go `RouteTarget`). Plain strings: routes
@@ -209,6 +221,7 @@ pub struct RouteTargetData {
     pub free_mode: String,
     pub route: String,
     pub enabled: bool,
+    pub exceptions: Vec<RouteExceptionData>,
 }
 
 /// Stored route (mirror of Go `RouteConfig` as persisted in `config.toml`).
@@ -751,6 +764,15 @@ pub fn load_routes_from_config(data_dir: &Path) -> StorageResult<Vec<RouteData>>
                     free_mode: t.free_mode.trim().to_lowercase(),
                     route: t.route.trim().to_string(),
                     enabled: t.enabled.unwrap_or(true),
+                    exceptions: t
+                        .exceptions
+                        .into_iter()
+                        .map(|e| RouteExceptionData {
+                            provider: e.provider.trim().to_string(),
+                            model: e.model.trim().to_string(),
+                        })
+                        .filter(|e| !e.provider.is_empty() || !e.model.is_empty())
+                        .collect(),
                 })
                 .collect(),
         })

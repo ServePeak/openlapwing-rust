@@ -50,6 +50,13 @@ struct RoutesView: View {
         var id: String { rawValue }
     }
 
+    private struct DraftException: Identifiable, Equatable {
+        let uid: UUID = UUID()
+        var id: UUID { uid }
+        var provider: String = ""
+        var model: String = ""
+    }
+
     private struct DraftTarget: Identifiable, Equatable {
         let uid: UUID = UUID()
         var id: UUID { uid }
@@ -59,6 +66,7 @@ struct RoutesView: View {
         var model: String = ""
         var route: String = ""
         var enabled: Bool = true
+        var exceptions: [DraftException] = []
     }
 
     private enum TargetKind: String {
@@ -842,50 +850,72 @@ struct RoutesView: View {
                     ? LapwingTheme.tint50(LapwingTheme.amber, scheme)
                     : (isDisabled ? LapwingTheme.surface(scheme).opacity(0.5) : LapwingTheme.surface(scheme))
 
-                HStack(spacing: 5) {
-                    Text("#\(idx + 1)")
-                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                        .foregroundStyle(LapwingTheme.mutedText(scheme))
-                    if isFrozen {
-                        Image(systemName: "snowflake")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.amber, scheme))
-                    } else {
-                        Circle()
-                            .fill(isDisabled ? LapwingTheme.mutedText(scheme).opacity(0.45) : (isAvail ? LapwingTheme.emerald : LapwingTheme.rose))
-                            .frame(width: 6, height: 6)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 5) {
+                        Text("#\(idx + 1)")
+                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                            .foregroundStyle(LapwingTheme.mutedText(scheme))
+                        if isFrozen {
+                            Image(systemName: "snowflake")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.amber, scheme))
+                        } else {
+                            Circle()
+                                .fill(isDisabled ? LapwingTheme.mutedText(scheme).opacity(0.45) : (isAvail ? LapwingTheme.emerald : LapwingTheme.rose))
+                                .frame(width: 6, height: 6)
+                        }
+                        if let nested = t.route, !nested.isEmpty {
+                            Text(model.t("routes.badge_route", fallback: "Route"))
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.violet500, scheme))
+                                .padding(.horizontal, 5.5)
+                                .padding(.vertical, 1.5)
+                                .background(RoundedRectangle(cornerRadius: 4).fill(LapwingTheme.tint100(LapwingTheme.violet500, scheme)))
+                            Text(nested)
+                                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                .strikethrough(isDisabled)
+                                .foregroundStyle(isDisabled ? LapwingTheme.mutedText(scheme) : LapwingTheme.text900(scheme))
+                        } else {
+                            let pLabel: String = {
+                                if let p = t.provider, !p.isEmpty { return displayName(for: p) }
+                                if t.freeMode == "model" { return model.t("routes.really_free_short", fallback: "Really free") }
+                                if t.freeMode == "provider" { return model.t("routes.any_free_short", fallback: "Free provider") }
+                                return model.t("routes.any_provider_short", fallback: "Any provider")
+                            }()
+                            Text("\(pLabel) / \(t.model ?? "")")
+                                .font(.system(size: 11, design: .monospaced))
+                                .strikethrough(isDisabled)
+                                .foregroundStyle(isDisabled ? LapwingTheme.mutedText(scheme) : LapwingTheme.text700(scheme))
+                                .lineLimit(1)
+                        }
                     }
-                    if let nested = t.route, !nested.isEmpty {
-                        Text(model.t("routes.badge_route", fallback: "Route"))
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.violet500, scheme))
-                            .padding(.horizontal, 5.5)
-                            .padding(.vertical, 1.5)
-                            .background(RoundedRectangle(cornerRadius: 4).fill(LapwingTheme.tint100(LapwingTheme.violet500, scheme)))
-                        Text(nested)
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
-                            .strikethrough(isDisabled)
-                            .foregroundStyle(isDisabled ? LapwingTheme.mutedText(scheme) : LapwingTheme.text900(scheme))
-                    } else {
-                        let pLabel: String = {
-                            if let p = t.provider, !p.isEmpty { return displayName(for: p) }
-                            if t.freeMode == "model" { return model.t("routes.really_free_short", fallback: "Really free") }
-                            if t.freeMode == "provider" { return model.t("routes.any_free_short", fallback: "Free provider") }
-                            return model.t("routes.any_provider_short", fallback: "Any provider")
-                        }()
-                        Text("\(pLabel) / \(t.model ?? "")")
-                            .font(.system(size: 11, design: .monospaced))
-                            .strikethrough(isDisabled)
-                            .foregroundStyle(isDisabled ? LapwingTheme.mutedText(scheme) : LapwingTheme.text700(scheme))
-                            .lineLimit(1)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(bgColor))
+                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(borderColor, lineWidth: 0.75))
+                    .opacity(isDisabled ? 0.65 : 1)
+                    .help(tip)
+
+                    if let excs = t.exceptions, !excs.isEmpty {
+                        ForEach(Array(excs.enumerated()), id: \.offset) { _, exc in
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.turn.down.right")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.rose, scheme))
+                                Text(formatExceptionSummary(exc))
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.rose, scheme))
+                                    .lineLimit(1)
+                            }
+                            .padding(.leading, 8)
+                            .padding(.trailing, 7)
+                            .padding(.vertical, 2)
+                            .background(RoundedRectangle(cornerRadius: 5).fill(LapwingTheme.tint50(LapwingTheme.rose, scheme)))
+                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(LapwingTheme.tint200(LapwingTheme.rose, scheme), lineWidth: 0.6))
+                            .help("Exception: excludes \(formatExceptionSummary(exc)) from this target")
+                        }
                     }
                 }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .background(RoundedRectangle(cornerRadius: 8).fill(bgColor))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(borderColor, lineWidth: 0.75))
-                .opacity(isDisabled ? 0.65 : 1)
-                .help(tip)
 
                 if idx < targets.count - 1 {
                     Image(systemName: "arrow.right")
@@ -911,6 +941,8 @@ struct RoutesView: View {
             return model.t("routes.reason_model_disabled", fallback: "Model is disabled on this provider")
         case "no_matching_provider":
             return model.t("routes.reason_no_match", fallback: "No active provider matches this target")
+        case "excluded":
+            return model.t("routes.reason_excluded", fallback: "Excluded by route exception")
         case "frozen":
             if let ms = remainingMS, ms > 0 {
                 return model.t("routes.reason_frozen_remaining", fallback: "Paused due to rate limits ({{remaining}} left)")
@@ -983,26 +1015,38 @@ struct RoutesView: View {
         return []
     }
 
+    private func formatExceptionSummary(_ exc: RouteException) -> String {
+        let p = (exc.provider ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let m = (exc.model ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !p.isEmpty && !m.isEmpty { return "\(displayName(for: p)) / \(m)" }
+        if !p.isEmpty { return displayName(for: p) }
+        return m
+    }
+
     private func targetTooltip(_ t: RouteTargetStatus) -> String {
+        let excSuffix: String = {
+            guard let excs = t.exceptions, !excs.isEmpty else { return "" }
+            return " · Exceptions: " + excs.map { formatExceptionSummary($0) }.joined(separator: ", ")
+        }()
         if t.enabled == false {
-            return model.t("routes.reason_disabled", fallback: "Paused in route")
+            return model.t("routes.reason_disabled", fallback: "Paused in route") + excSuffix
         }
         if t.frozen == true {
             let base = targetReasonLabel("frozen", remainingMS: t.frozenRemainingMS)
             if let fr = t.frozenReason, !fr.isEmpty, !base.contains(fr) {
-                return "\(base) · \(fr)"
+                return "\(base) · \(fr)\(excSuffix)"
             }
-            return base
+            return base + excSuffix
         }
         if let mp = t.matchedProviders, !mp.isEmpty {
             let names = mp.map { displayName(for: $0) }.joined(separator: ", ")
             let matched = model.t("routes.tip_matched_providers", fallback: "Active providers: {{providers}}")
                 .replacingOccurrences(of: "{{providers}}", with: names)
             if t.available == true {
-                return matched
+                return matched + excSuffix
             }
             let reason = targetReasonLabel(t.reason, remainingMS: t.frozenRemainingMS)
-            return reason.isEmpty ? matched : "\(matched) · \(reason)"
+            return (reason.isEmpty ? matched : "\(matched) · \(reason)") + excSuffix
         }
         let reasonCode = (t.reason ?? "").lowercased()
         let targetModel = (t.model ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1618,13 +1662,33 @@ struct RoutesView: View {
             }
 
             VStack(alignment: .leading, spacing: 7) {
-                // Provider | Route pill toggle
-                HStack(spacing: 2) {
-                    kindToggle(index: index, kind: .provider, label: model.t("routes.target_kind_provider", fallback: "Provider"))
-                    kindToggle(index: index, kind: .route, label: model.t("routes.target_kind_route", fallback: "Route"))
+                // Provider | Route pill toggle + Exception button
+                HStack(spacing: 8) {
+                    HStack(spacing: 2) {
+                        kindToggle(index: index, kind: .provider, label: model.t("routes.target_kind_provider", fallback: "Provider"))
+                        kindToggle(index: index, kind: .route, label: model.t("routes.target_kind_route", fallback: "Route"))
+                    }
+                    .padding(2)
+                    .background(RoundedRectangle(cornerRadius: 7).fill(LapwingTheme.slate100(scheme)))
+
+                    Button {
+                        draftTargets[index].exceptions.append(DraftException())
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.turn.down.right")
+                                .font(.system(size: 9.5, weight: .bold))
+                            Text(model.t("routes.btn_exception", fallback: "Exception"))
+                                .font(.system(size: 10.5, weight: .semibold))
+                        }
+                        .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.rose, scheme))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(RoundedRectangle(cornerRadius: 7).fill(LapwingTheme.tint50(LapwingTheme.rose, scheme)))
+                        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(LapwingTheme.tint200(LapwingTheme.rose, scheme), lineWidth: 0.75))
+                    }
+                    .buttonStyle(.plain)
+                    .help(model.t("routes.tip_add_exception", fallback: "Exclude a specific provider or model/wildcard from this target"))
                 }
-                .padding(2)
-                .background(RoundedRectangle(cornerRadius: 7).fill(LapwingTheme.slate100(scheme)))
 
                 if target.kind == .provider {
                     HStack(spacing: 8) {
@@ -1723,6 +1787,83 @@ struct RoutesView: View {
                             .font(.system(size: 10))
                             .foregroundStyle(LapwingTheme.mutedText(scheme))
                     }
+                }
+
+                if !target.exceptions.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(target.exceptions.enumerated()), id: \.element.id) { excIdx, exc in
+                            let excModels = candidateModels(provider: exc.provider, freeMode: "")
+                            HStack(spacing: 7) {
+                                Image(systemName: "arrow.turn.down.right")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.rose, scheme))
+                                    .padding(.leading, 4)
+
+                                Picker("", selection: Binding(
+                                    get: { draftTargets[index].exceptions[excIdx].provider },
+                                    set: { draftTargets[index].exceptions[excIdx].provider = $0 }
+                                )) {
+                                    Text(model.t("routes.exception_any_provider", fallback: "Any provider")).tag("")
+                                    Divider()
+                                    ForEach(activeProviders, id: \.name) { p in
+                                        Text(displayName(for: p.name)).tag(p.name)
+                                    }
+                                    if !inactiveProviders.isEmpty {
+                                        Divider()
+                                        ForEach(inactiveProviders, id: \.name) { p in
+                                            Text("\(displayName(for: p.name)) (\(model.t("routes.provider_inactive_tag", fallback: "inactive")))").tag(p.name)
+                                        }
+                                    }
+                                }
+                                .labelsHidden()
+                                .frame(width: 175)
+
+                                HStack(spacing: 4) {
+                                    TextField(model.t("routes.ph_exception_model", fallback: "Any model (or wildcard)"), text: Binding(
+                                        get: { draftTargets[index].exceptions[excIdx].model },
+                                        set: { draftTargets[index].exceptions[excIdx].model = $0 }
+                                    ))
+                                    .textFieldStyle(.plain)
+                                    .font(.system(size: 11, design: .monospaced))
+
+                                    if !excModels.isEmpty {
+                                        Menu {
+                                            ForEach(excModels, id: \.self) { mid in
+                                                Button(mid) { draftTargets[index].exceptions[excIdx].model = mid }
+                                            }
+                                        } label: {
+                                            Image(systemName: "chevron.down")
+                                                .font(.system(size: 9, weight: .bold))
+                                                .foregroundStyle(LapwingTheme.mutedText(scheme))
+                                        }
+                                        .menuStyle(.borderlessButton)
+                                        .menuIndicator(.hidden)
+                                        .frame(width: 16)
+                                    }
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(RoundedRectangle(cornerRadius: 7).fill(LapwingTheme.panel(scheme)))
+                                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(LapwingTheme.tint200(LapwingTheme.rose, scheme), lineWidth: 0.8))
+
+                                Button {
+                                    draftTargets[index].exceptions.remove(at: excIdx)
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(LapwingTheme.mutedText(scheme))
+                                        .padding(4)
+                                }
+                                .buttonStyle(.plain)
+                                .help(model.t("common.remove", fallback: "Remove exception"))
+                            }
+                            .padding(.vertical, 4)
+                            .padding(.horizontal, 6)
+                            .background(RoundedRectangle(cornerRadius: 8).fill(LapwingTheme.tint50(LapwingTheme.rose, scheme).opacity(0.6)))
+                            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(LapwingTheme.tint200(LapwingTheme.rose, scheme).opacity(0.75), lineWidth: 0.7))
+                        }
+                    }
+                    .padding(.top, 2)
                 }
             }
 
@@ -1940,7 +2081,8 @@ struct RoutesView: View {
                 freeMode: t.freeMode ?? "",
                 model: t.model ?? "",
                 route: t.route ?? "",
-                enabled: t.enabled ?? true
+                enabled: t.enabled ?? true,
+                exceptions: (t.exceptions ?? []).map { DraftException(provider: $0.provider ?? "", model: $0.model ?? "") }
             )
         }
         draftTargets = targets.isEmpty ? [DraftTarget(kind: .provider)] : targets
@@ -1958,7 +2100,7 @@ struct RoutesView: View {
         draftEnabled = route.enabled ?? true
         let cfg = model.config?.config.routes?.first(where: { $0.id == route.id })
         let sourceTargets = cfg?.targets ?? (route.targets ?? []).map {
-            RouteTargetConfig(provider: $0.provider, model: $0.model, route: $0.route, freeMode: $0.freeMode, enabled: $0.enabled)
+            RouteTargetConfig(provider: $0.provider, model: $0.model, route: $0.route, freeMode: $0.freeMode, enabled: $0.enabled, exceptions: $0.exceptions)
         }
         draftTargets = sourceTargets.map { t in
             DraftTarget(
@@ -1967,7 +2109,8 @@ struct RoutesView: View {
                 freeMode: t.freeMode ?? "",
                 model: t.model ?? "",
                 route: t.route ?? "",
-                enabled: t.enabled ?? true
+                enabled: t.enabled ?? true,
+                exceptions: (t.exceptions ?? []).map { DraftException(provider: $0.provider ?? "", model: $0.model ?? "") }
             )
         }
         if draftTargets.isEmpty { draftTargets = [DraftTarget(kind: .provider)] }
@@ -1992,6 +2135,12 @@ struct RoutesView: View {
         } else {
             var built: [RouteTargetConfig] = []
             for t in draftTargets {
+                let cleanedExceptions: [RouteException] = t.exceptions.compactMap { exc in
+                    let ep = exc.provider.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let em = exc.model.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !ep.isEmpty || !em.isEmpty else { return nil }
+                    return RouteException(provider: ep.isEmpty ? nil : ep, model: em.isEmpty ? nil : em)
+                }
                 if t.kind == .route {
                     let r = t.route.trimmingCharacters(in: .whitespacesAndNewlines)
                     if r.isEmpty { continue }
@@ -1999,7 +2148,7 @@ struct RoutesView: View {
                         drawerError = "Cycle detected: route '\(trimmedID)' cannot target itself."
                         return
                     }
-                    built.append(RouteTargetConfig(route: r, enabled: t.enabled))
+                    built.append(RouteTargetConfig(route: r, enabled: t.enabled, exceptions: cleanedExceptions.isEmpty ? nil : cleanedExceptions))
                 } else {
                     let m = t.model.trimmingCharacters(in: .whitespacesAndNewlines)
                     if m.isEmpty { continue }
@@ -2007,7 +2156,8 @@ struct RoutesView: View {
                         provider: t.provider.isEmpty ? nil : t.provider,
                         model: m,
                         freeMode: t.provider.isEmpty && !t.freeMode.isEmpty ? t.freeMode : nil,
-                        enabled: t.enabled
+                        enabled: t.enabled,
+                        exceptions: cleanedExceptions.isEmpty ? nil : cleanedExceptions
                     ))
                 }
             }
