@@ -24,12 +24,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var currentPort: UInt16 = LapwingPaths.port()
     private var openedDashboardOnLaunch = false
 
+    private static let showDashboardNotification = Notification.Name("com.openlapwing.showDashboard")
+    private static let quitAllNotification = Notification.Name("com.openlapwing.quitAll")
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
-        NSWorkspace.shared.notificationCenter.addObserver(
+        DistributedNotificationCenter.default().addObserver(
             self,
-            selector: #selector(handleAppTerminated(_:)),
-            name: NSWorkspace.didTerminateApplicationNotification,
+            selector: #selector(handleQuitAllNotification(_:)),
+            name: Self.quitAllNotification,
             object: nil
         )
         loadL10n()
@@ -60,25 +63,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func shutdownAll() {
         guard !isShuttingDown else { return }
         isShuttingDown = true
-        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        DistributedNotificationCenter.default().removeObserver(self)
         terminateUI()
         // Give the daemon no more work; it shuts down gracefully.
         _ = try? control.send(.shutdown)
     }
 
-    @objc private func handleAppTerminated(_ notification: Notification) {
-        guard !isShuttingDown,
-              let targetPath = uiExecutablePath,
-              let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-              app.executableURL?.standardizedFileURL.path == targetPath
-        else { return }
+    @objc private func handleQuitAllNotification(_ notification: Notification) {
         shutdownAndTerminateTray()
     }
 
     private func shutdownAndTerminateTray() {
         guard !isShuttingDown else { return }
         isShuttingDown = true
-        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        DistributedNotificationCenter.default().removeObserver(self)
         terminateUI()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             _ = try? self?.control.send(.shutdown)
@@ -351,6 +349,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let runningUI = NSWorkspace.shared.runningApplications.first(where: {
             $0.executableURL?.standardizedFileURL.path == targetPath
         }) {
+            DistributedNotificationCenter.default().postNotificationName(
+                Self.showDashboardNotification,
+                object: nil,
+                userInfo: nil,
+                deliverImmediately: true
+            )
             runningUI.activate()
             return
         }
@@ -359,11 +363,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var env = ProcessInfo.processInfo.environment
         env["LAPWING_TRAY_PID"] = String(ProcessInfo.processInfo.processIdentifier)
         process.environment = env
-        process.terminationHandler = { [weak self] _ in
-            DispatchQueue.main.async {
-                self?.shutdownAndTerminateTray()
-            }
-        }
         do {
             try process.run()
             uiProcess = process

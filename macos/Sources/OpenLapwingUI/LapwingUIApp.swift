@@ -8,9 +8,13 @@ extension Notification.Name {
     static let lapwingNavigateTab = Notification.Name("lapwing.navigateTab")
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private static let showDashboardNotification = Notification.Name("com.openlapwing.showDashboard")
+    private static let quitAllNotification = Notification.Name("com.openlapwing.quitAll")
+
     private var parentExitSource: DispatchSourceProcess?
     private var parentTrayPID: pid_t?
+    private weak var mainWindow: NSWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Spawned as a helper executable from the tray; promote to regular app
@@ -20,9 +24,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let icon = LapwingTheme.loadAppIcon() {
             NSApp.applicationIconImage = icon
         }
+        DistributedNotificationCenter.default().addObserver(
+            self,
+            selector: #selector(handleShowDashboard(_:)),
+            name: Self.showDashboardNotification,
+            object: nil
+        )
         watchParentTrayIfNeeded()
         DispatchQueue.main.async {
             if let window = NSApp.windows.first {
+                self.mainWindow = window
+                window.delegate = self
                 window.setContentSize(NSSize(width: 1320, height: 860))
                 window.center()
             }
@@ -30,12 +42,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        DistributedNotificationCenter.default().removeObserver(self)
         parentExitSource?.cancel()
         parentExitSource = nil
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // Explicit Quit (Cmd+Q / Dock right-click Quit): ask the tray to shut down
+        // both the gateway daemon and itself. (No-op if the tray initiated shutdown.)
+        if parentTrayPID != nil {
+            DistributedNotificationCenter.default().postNotificationName(
+                Self.quitAllNotification,
+                object: nil,
+                userInfo: nil,
+                deliverImmediately: true
+            )
+        }
+        return .terminateNow
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        true
+        false
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showDashboard()
+        return true
+    }
+
+    /// Clicking the red close button hides the UI to the background while keeping
+    /// the menu-bar tray and gateway daemon alive.
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        sender.orderOut(nil)
+        NSApp.setActivationPolicy(.accessory)
+        return false
+    }
+
+    @objc private func handleShowDashboard(_ notification: Notification) {
+        DispatchQueue.main.async { [weak self] in
+            self?.showDashboard()
+        }
+    }
+
+    private func showDashboard() {
+        NSApp.setActivationPolicy(.regular)
+        if let window = mainWindow ?? NSApp.windows.first {
+            mainWindow = window
+            window.delegate = self
+            window.makeKeyAndOrderFront(nil)
+        }
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     /// Exit automatically if the parent tray process terminates (even via SIGKILL).
