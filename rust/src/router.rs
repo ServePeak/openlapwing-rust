@@ -1769,6 +1769,23 @@ fn filter_candidates_by_free_mode(
         .collect()
 }
 
+fn meets_min_context(snap: &CatalogSnapshot, provider_name: &str, model_id: &str, min_context: i64) -> bool {
+    if min_context <= 0 {
+        return true;
+    }
+    let Some(p) = snap
+        .providers()
+        .iter()
+        .find(|p| snap.provider_name(p).eq_ignore_ascii_case(provider_name.trim()))
+    else {
+        return false;
+    };
+    model_entry(snap, p, model_id)
+        .and_then(|m| m.context)
+        .map(|c| c >= min_context)
+        .unwrap_or(false)
+}
+
 fn expand_route(
     snap: &CatalogSnapshot,
     state: &RouterState,
@@ -1943,6 +1960,9 @@ fn expand_route(
         affinity_key,
         &mut enabled_targets,
     );
+    if route.min_context > 0 {
+        out.retain(|c| meets_min_context(snap, &c.provider, &c.model, route.min_context));
+    }
     if enabled_targets == 0 {
         return Err(ResolveError::RouteUnavailable(format!(
             "route [{}] has no enabled target models",
@@ -2114,7 +2134,12 @@ pub fn resolve_candidates(
     // Built-in auto route or default_model auto.
     if model.eq_ignore_ascii_case("auto") {
         let preferred = cfg.default_model.trim();
-        let ordered = primary_route_candidate(snap, state, cfg, preferred, affinity_key);
+        let mut ordered = primary_route_candidate(snap, state, cfg, preferred, affinity_key);
+        if let Some(auto_route) = snap.routes().iter().find(|r| crate::routes::is_auto_id(&r.id)) {
+            if auto_route.min_context > 0 {
+                ordered.retain(|c| meets_min_context(snap, &c.provider, &c.model, auto_route.min_context));
+            }
+        }
         if ordered.is_empty() {
             return Err(ResolveError::NotFound(
                 "no verified available model across active providers for auto routing; test models in Providers first"
@@ -2201,6 +2226,7 @@ mod tests {
                 description: String::new(),
                 strategy: "priority".into(),
                 enabled: true,
+                min_context: 0,
                 targets: vec![RouteTargetData {
                     provider: "p1".into(),
                     model: "m1".into(),
@@ -2215,6 +2241,7 @@ mod tests {
                 description: String::new(),
                 strategy: "priority".into(),
                 enabled: true,
+                min_context: 0,
                 targets: vec![RouteTargetData {
                     provider: String::new(),
                     model: String::new(),
@@ -2229,6 +2256,7 @@ mod tests {
                 description: String::new(),
                 strategy: "priority".into(),
                 enabled: true,
+                min_context: 0,
                 targets: vec![RouteTargetData {
                     provider: String::new(),
                     model: String::new(),
@@ -2243,6 +2271,7 @@ mod tests {
                 description: String::new(),
                 strategy: "priority".into(),
                 enabled: true,
+                min_context: 0,
                 targets: vec![
                     RouteTargetData {
                         provider: "p2".into(),
@@ -2312,6 +2341,7 @@ mod tests {
             description: String::new(),
             strategy: "priority".into(),
             enabled: true,
+            min_context: 0,
             targets: vec![RouteTargetData {
                 provider: String::new(),
                 model: String::new(),
@@ -2326,6 +2356,7 @@ mod tests {
             description: String::new(),
             strategy: "priority".into(),
             enabled: true,
+            min_context: 0,
             targets: vec![
                 RouteTargetData {
                     provider: String::new(),
@@ -2971,6 +3002,7 @@ mod tests {
                 description: String::new(),
                 strategy: "priority".into(),
                 enabled: true,
+                min_context: 0,
                 targets: vec![RouteTargetData {
                     provider: String::new(),
                     model: "shared".into(),
@@ -3029,6 +3061,7 @@ mod tests {
             description: String::new(),
             strategy: "priority".into(),
             enabled: true,
+            min_context: 0,
             targets: vec![RouteTargetData {
                 provider: String::new(),
                 model: "*deepseek-v4.1-flash*".into(),
@@ -3043,6 +3076,7 @@ mod tests {
             description: String::new(),
             strategy: "priority".into(),
             enabled: true,
+            min_context: 0,
             targets: vec![RouteTargetData {
                 provider: "sail".into(),
                 model: "deepseek-ai/*".into(),
@@ -3057,6 +3091,7 @@ mod tests {
             description: String::new(),
             strategy: "priority".into(),
             enabled: true,
+            min_context: 0,
             targets: vec![RouteTargetData {
                 provider: String::new(),
                 model: "*deepseek-v4.1-flash*".into(),
@@ -3104,6 +3139,62 @@ mod tests {
                 ("sail", "deepseek-ai/DeepSeek-V4.1-Flash-1214"),
             ]
         );
+    }
+
+    #[test]
+    fn route_min_context_filters_live_candidates() {
+        let mut p_small = provider("small", &["m-shared"]);
+        p_small.settings.model_context.insert("m-shared".into(), 32000);
+        let mut p_big = provider("big", &["m-shared"]);
+        p_big.settings.model_context.insert("m-shared".into(), 200000);
+        let p_unknown = provider("unknown", &["m-shared"]);
+
+        let base_cfg = DeviceConfig {
+            host: "127.0.0.1".into(),
+            port: "18499".into(),
+            proxy_url: String::new(),
+            db_path: String::new(),
+            api_key: String::new(),
+            default_model: "auto".into(),
+            fallback_model: String::new(),
+            active_providers: Some(vec!["small".into(), "big".into(), "unknown".into()]),
+            affinity_policy: "priority".into(),
+            allow_lan: false,
+            auto_fallback: Some(true),
+            log_retention_days: Some(365),
+            verbose_logging: false,
+            launch_at_login: None,
+            minimize_to_tray: None,
+            setup_completed: true,
+            routes: Vec::new(),
+        };
+        let route = RouteData {
+            id: "r-ctx".into(),
+            description: String::new(),
+            strategy: "priority".into(),
+            enabled: true,
+            min_context: 128000,
+            targets: vec![RouteTargetData {
+                provider: String::new(),
+                model: "m-shared".into(),
+                free_mode: String::new(),
+                route: String::new(),
+                enabled: true,
+                exceptions: Vec::new(),
+            }],
+        };
+        let snap = CatalogSnapshot::build(
+            vec![p_small, p_big, p_unknown],
+            vec!["small".into(), "big".into(), "unknown".into()],
+            vec![route],
+        );
+        let st = RouterState::new();
+        let got: Vec<String> = resolve_candidates(&snap, &st, &base_cfg, "r-ctx", None, false, "")
+            .unwrap()
+            .into_iter()
+            .map(|c| c.provider)
+            .collect();
+        assert_eq!(got, vec!["big"]);
     }
 
     #[test]

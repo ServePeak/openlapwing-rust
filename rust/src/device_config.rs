@@ -361,6 +361,8 @@ struct RouteTomlIn {
     #[serde(default)]
     enabled: Option<bool>,
     #[serde(default)]
+    min_context: i64,
+    #[serde(default)]
     targets: Vec<RouteTargetTomlIn>,
 }
 
@@ -371,6 +373,7 @@ impl From<RouteTomlIn> for RouteData {
             description: r.description.trim().to_string(),
             strategy: r.strategy.trim().to_lowercase(),
             enabled: r.enabled.unwrap_or(true),
+            min_context: r.min_context.max(0),
             targets: r
                 .targets
                 .into_iter()
@@ -557,6 +560,8 @@ struct RouteTomlOut {
     strategy: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     enabled: Option<bool>,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    min_context: i64,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     targets: Vec<RouteTargetTomlOut>,
 }
@@ -652,6 +657,7 @@ pub fn save_config_toml(data_dir: &Path, cfg: &DeviceConfig) -> Result<(), Strin
                 description: r.description.clone(),
                 strategy: r.strategy.clone(),
                 enabled: Some(r.enabled),
+                min_context: r.min_context.max(0),
                 targets: r
                     .targets
                     .iter()
@@ -1190,6 +1196,7 @@ mod tests {
             description: "d".into(),
             strategy: "priority".into(),
             enabled: true,
+            min_context: 0,
             targets: vec![RouteTargetData { provider: "p".into(), model: "m".into(), free_mode: String::new(), route: String::new(), enabled: true, exceptions: Vec::new() }],
         }]);
         save_config_toml(&dir, &cfg).unwrap();

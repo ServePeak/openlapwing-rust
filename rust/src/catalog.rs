@@ -183,6 +183,8 @@ struct RouteToml {
     #[serde(default)]
     enabled: Option<bool>,
     #[serde(default)]
+    min_context: i64,
+    #[serde(default)]
     targets: Vec<RouteTargetToml>,
 }
 
@@ -231,6 +233,7 @@ pub struct RouteData {
     pub description: String,
     pub strategy: String,
     pub enabled: bool,
+    pub min_context: i64,
     pub targets: Vec<RouteTargetData>,
 }
 
@@ -755,6 +758,7 @@ pub fn load_routes_from_config(data_dir: &Path) -> StorageResult<Vec<RouteData>>
             description: r.description.trim().to_string(),
             strategy: r.strategy.trim().to_lowercase(),
             enabled: r.enabled.unwrap_or(true),
+            min_context: r.min_context.max(0),
             targets: r
                 .targets
                 .into_iter()
@@ -911,6 +915,7 @@ mod tests {
                 description: String::new(),
                 strategy: "priority".into(),
                 enabled: true,
+                min_context: 0,
                 targets: vec![],
             }],
         );

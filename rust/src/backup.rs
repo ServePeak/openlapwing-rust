@@ -218,6 +218,8 @@ pub struct BackupRoute {
     pub strategy: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub min_context: i64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<BackupRouteTarget>,
 }

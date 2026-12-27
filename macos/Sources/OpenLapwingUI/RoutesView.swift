@@ -95,6 +95,7 @@ struct RoutesView: View {
     @State private var draftDescription = ""
     @State private var draftStrategy = "priority"
     @State private var draftEnabled = true
+    @State private var draftMinContext = ""
     @State private var draftTargets: [DraftTarget] = []
     @State private var drawerError: String? = nil
     @State private var drawerSaving = false
@@ -515,6 +516,15 @@ struct RoutesView: View {
                         dot: true
                     )
 
+                    if let minCtx = route.minContext, minCtx > 0 {
+                        pillWithIcon(
+                            model.t("routes.badge_min_context", fallback: "Min {{context}}")
+                                .replacingOccurrences(of: "{{context}}", with: LapwingTheme.formatContext(minCtx)),
+                            icon: "arrow.up.to.line"
+                        )
+                        .help(model.t("routes.tip_min_context", fallback: "Models below this context window (or with unknown context) are ignored."))
+                    }
+
                     if let ctx = route.contextLength, ctx > 0 {
                         pillWithIcon(
                             model.t("routes.badge_context", fallback: "{{context}} context")
@@ -761,6 +771,15 @@ struct RoutesView: View {
                         )
                     }
 
+                    if let minCtx = route.minContext, minCtx > 0 {
+                        pillWithIcon(
+                            model.t("routes.badge_min_context", fallback: "Min {{context}}")
+                                .replacingOccurrences(of: "{{context}}", with: LapwingTheme.formatContext(minCtx)),
+                            icon: "arrow.up.to.line"
+                        )
+                        .help(model.t("routes.tip_min_context", fallback: "Models below this context window (or with unknown context) are ignored."))
+                    }
+
                     if let ctx = route.contextLength, ctx > 0 {
                         pillWithIcon(
                             model.t("routes.badge_context", fallback: "{{context}} context")
@@ -943,6 +962,8 @@ struct RoutesView: View {
             return model.t("routes.reason_no_match", fallback: "No active provider matches this target")
         case "excluded":
             return model.t("routes.reason_excluded", fallback: "Excluded by route exception")
+        case "below_min_context":
+            return model.t("routes.reason_below_min_context", fallback: "Below route minimum context")
         case "frozen":
             if let ms = remainingMS, ms > 0 {
                 return model.t("routes.reason_frozen_remaining", fallback: "Paused due to rate limits ({{remaining}} left)")
@@ -1463,6 +1484,43 @@ struct RoutesView: View {
                                     desc: model.t("routes.strategy_round_robin_desc", fallback: "Distributes requests evenly across healthy enabled targets and fails over to remaining targets on error.")
                                 )
                             }
+                        }
+
+                        // Minimum Context Window
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(model.t("routes.lbl_min_context", fallback: "Minimum Context Window (optional)"))
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(LapwingTheme.text700(scheme))
+
+                            HStack(spacing: 8) {
+                                TextField(model.t("routes.ph_min_context", fallback: "e.g. 128000, 128k, 1m (blank = no limit)"), text: $draftMinContext)
+                                    .textFieldStyle(.plain)
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 7)
+                                    .frame(width: 240)
+                                    .background(RoundedRectangle(cornerRadius: 9).fill(LapwingTheme.panel(scheme)))
+                                    .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(LapwingTheme.border(scheme), lineWidth: 1))
+
+                                HStack(spacing: 5) {
+                                    ForEach([("Off", ""), ("32K", "32000"), ("64K", "64000"), ("128K", "128000"), ("200K", "200000"), ("256K", "256000"), ("1M", "1000000")], id: \.0) { label, val in
+                                        let active = (parseMinContext(draftMinContext) ?? 0) == (Int(val) ?? 0)
+                                        Button(label) {
+                                            draftMinContext = val
+                                        }
+                                        .buttonStyle(.plain)
+                                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(active ? LapwingTheme.labelColor(LapwingTheme.violet500, scheme) : LapwingTheme.mutedText(scheme))
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 4)
+                                        .background(RoundedRectangle(cornerRadius: 6).fill(active ? LapwingTheme.tint100(LapwingTheme.violet500, scheme) : LapwingTheme.slate100(scheme)))
+                                    }
+                                }
+                            }
+
+                            Text(model.t("routes.hint_min_context", fallback: "Models below this context window (or with unknown context) are skipped, and the route's reported context updates automatically."))
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(LapwingTheme.mutedText(scheme))
                         }
 
                         // Target Model Chain editor
@@ -2052,6 +2110,29 @@ struct RoutesView: View {
         return list.sorted()
     }
 
+    private func parseMinContext(_ raw: String) -> Int? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: ",", with: "")
+            .replacingOccurrences(of: "_", with: "")
+        guard !trimmed.isEmpty else { return nil }
+        let multiplier: Double
+        let numStr: String
+        if trimmed.hasSuffix("m") {
+            multiplier = 1_000_000
+            numStr = String(trimmed.dropLast())
+        } else if trimmed.hasSuffix("k") {
+            multiplier = 1_000
+            numStr = String(trimmed.dropLast())
+        } else {
+            multiplier = 1
+            numStr = trimmed
+        }
+        guard let v = Double(numStr), v >= 0 else { return nil }
+        let tokens = Int((v * multiplier).rounded())
+        return tokens > 0 ? tokens : nil
+    }
+
     private func openCreateDrawer(mode: DraftMode) {
         editingBuiltin = false
         editingOriginalID = nil
@@ -2060,6 +2141,7 @@ struct RoutesView: View {
         draftDescription = ""
         draftStrategy = "priority"
         draftEnabled = true
+        draftMinContext = ""
         draftTargets = [DraftTarget(kind: .provider)]
         drawerError = nil
         drawerOpen = true
@@ -2074,6 +2156,8 @@ struct RoutesView: View {
         draftStrategy = route.strategy ?? "auto_pool"
         draftEnabled = true
         let existingCfg = model.config?.config.routes?.first(where: { $0.id == "auto" })
+        let minCtx = existingCfg?.minContext ?? route.minContext ?? 0
+        draftMinContext = minCtx > 0 ? "\(minCtx)" : ""
         let targets = (existingCfg?.targets ?? []).map { t in
             DraftTarget(
                 kind: (t.route?.isEmpty == false) ? .route : .provider,
@@ -2099,6 +2183,8 @@ struct RoutesView: View {
         draftStrategy = route.strategy == "round_robin" ? "round_robin" : "priority"
         draftEnabled = route.enabled ?? true
         let cfg = model.config?.config.routes?.first(where: { $0.id == route.id })
+        let minCtx = cfg?.minContext ?? route.minContext ?? 0
+        draftMinContext = minCtx > 0 ? "\(minCtx)" : ""
         let sourceTargets = cfg?.targets ?? (route.targets ?? []).map {
             RouteTargetConfig(provider: $0.provider, model: $0.model, route: $0.route, freeMode: $0.freeMode, enabled: $0.enabled, exceptions: $0.exceptions)
         }
@@ -2168,12 +2254,20 @@ struct RoutesView: View {
             cleanedTargets = built
         }
 
+        let trimmedMinCtx = draftMinContext.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsedMinCtx = parseMinContext(trimmedMinCtx)
+        if !trimmedMinCtx.isEmpty && parsedMinCtx == nil {
+            drawerError = "Minimum context must be a positive token count (e.g. 128000, 128k, or 1m)."
+            return
+        }
+
         var list = model.config?.config.routes ?? []
         let candidate = RouteConfig(
             id: trimmedID,
             description: draftDescription.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftDescription.trimmingCharacters(in: .whitespacesAndNewlines),
             strategy: draftStrategy,
             enabled: editingBuiltin ? true : draftEnabled,
+            minContext: parsedMinCtx,
             targets: cleanedTargets
         )
 

@@ -316,13 +316,20 @@ public struct RouteConfig: Codable, Equatable, Sendable, Identifiable {
     public var description: String?
     public var strategy: String?
     public var enabled: Bool?
+    public var minContext: Int?
     public var targets: [RouteTargetConfig]?
 
-    public init(id: String, description: String? = nil, strategy: String? = "priority", enabled: Bool? = true, targets: [RouteTargetConfig]? = []) {
+    enum CodingKeys: String, CodingKey {
+        case id, description, strategy, enabled, targets
+        case minContext = "min_context"
+    }
+
+    public init(id: String, description: String? = nil, strategy: String? = "priority", enabled: Bool? = true, minContext: Int? = nil, targets: [RouteTargetConfig]? = []) {
         self.id = id
         self.description = description
         self.strategy = strategy
         self.enabled = enabled
+        self.minContext = minContext
         self.targets = targets
     }
 }
@@ -545,6 +552,7 @@ public struct RouteStatus: Codable, Equatable, Sendable, Identifiable {
     public let poolProviders: Int?
     public let poolModels: Int?
     public let contextLength: Int?
+    public let minContext: Int?
     public let modality: String?
     public let modalities: [String]?
     public let targets: [RouteTargetStatus]?
@@ -560,6 +568,7 @@ public struct RouteStatus: Codable, Equatable, Sendable, Identifiable {
         case poolProviders = "pool_providers"
         case poolModels = "pool_models"
         case contextLength = "context_length"
+        case minContext = "min_context"
     }
 }
 

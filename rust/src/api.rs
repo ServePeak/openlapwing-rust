@@ -886,12 +886,6 @@ pub fn is_provider_model_disabled(snap: &CatalogSnapshot, p: &ProviderEntry, mod
     }
 }
 
-fn exact_entry<'a>(snap: &'a CatalogSnapshot, p: &ProviderEntry, model_exact: &str) -> Option<&'a ModelEntry> {
-    snap.models()[p.model_range.clone()]
-        .iter()
-        .find(|m| snap.model_id(m) == model_exact)
-}
-
 // -- Route status evaluation (Go evaluateRoutesStatusWithFrozen mirror,
 //    frozen always empty in M2; auto pool = verified pool, M3 adds ranking) --
 
@@ -916,6 +910,7 @@ pub struct RouteStatusInternal {
     pub description: String,
     pub strategy: String,
     pub enabled: bool,
+    pub min_context: i64,
     pub builtin: bool,
     pub overrides_model: bool,
     pub available: bool,
@@ -1066,9 +1061,12 @@ fn verified_auto_pool_targets(snap: &CatalogSnapshot) -> Vec<RouteTargetStatusIn
 /// Go `routeTargetModelMetadata` mirror (routes_api.go:490): minimum
 /// known context (unknown ignored), cheapest price by summed known sides.
 /// Nested-leaf targets contribute context only (Go quirk preserved).
+/// When `route_min_context > 0`, candidates below the minimum (or unknown)
+/// are skipped and wildcard targets expand to real matching models.
 fn route_target_model_metadata(
     snap: &CatalogSnapshot,
     targets: &[RouteTargetStatusInternal],
+    route_min_context: i64,
 ) -> (i64, Option<PriceParts>, bool) {
     let mut min_context: i64 = 0;
     let mut has_context = false;
@@ -1080,9 +1078,12 @@ fn route_target_model_metadata(
 
     let add_context = |snap: &CatalogSnapshot, p: &ProviderEntry, model_id: &str,
                              seen: &mut Vec<String>, min_c: &mut i64, has_c: &mut bool| {
-        let Some(entry) = exact_entry(snap, p, model_id) else { return };
+        let Some(entry) = find_entry_in_provider(snap, p, model_id) else { return };
         let Some(ctx) = entry.context.filter(|c| *c > 0) else { return };
-        let key = format!("{}\u{0}{}", snap.provider_name(p).to_lowercase(), model_id);
+        if route_min_context > 0 && ctx < route_min_context {
+            return;
+        }
+        let key = format!("{}\u{0}{}", snap.provider_name(p).to_lowercase(), snap.model_id(entry));
         if seen.contains(&key) {
             return;
         }
@@ -1094,7 +1095,7 @@ fn route_target_model_metadata(
     };
     let add_price = |snap: &CatalogSnapshot, p: &ProviderEntry, model_id: &str,
                           cheapest: &mut Option<PriceParts>, sum: &mut f64, has: &mut bool| {
-        let Some(entry) = exact_entry(snap, p, model_id) else { return };
+        let Some(entry) = find_entry_in_provider(snap, p, model_id) else { return };
         if !entry.has_price {
             return;
         }
@@ -1116,7 +1117,7 @@ fn route_target_model_metadata(
         }
     };
     let add_free = |snap: &CatalogSnapshot, p: &ProviderEntry, model_id: &str, any_free: &mut bool| {
-        if let Some(entry) = exact_entry(snap, p, model_id) {
+        if let Some(entry) = find_entry_in_provider(snap, p, model_id) {
             if entry.free == Some(true) {
                 *any_free = true;
             }
@@ -1133,11 +1134,7 @@ fn route_target_model_metadata(
         }
         snap.providers()
             .iter()
-            .filter(|p| {
-                snap.models()[p.model_range.clone()]
-                    .iter()
-                    .any(|m| snap.model_id(m).eq_ignore_ascii_case(model_id))
-            })
+            .filter(|p| !provider_matching_models(snap, p, model_id).is_empty())
             .collect()
     }
 
@@ -1149,8 +1146,16 @@ fn route_target_model_metadata(
             // Nested route reference: Go aggregates context only here.
             for leaf in &t.leaf_targets {
                 for p in resolve_candidates(snap, &leaf.provider, &leaf.model) {
-                    add_context(snap, p, &leaf.model, &mut seen_context, &mut min_context, &mut has_context);
-                    add_free(snap, p, &leaf.model, &mut any_free);
+                    let pname = snap.provider_name(p);
+                    for exact in provider_matching_models(snap, p, &leaf.model) {
+                        if route_cfg::target_excludes(&leaf.exceptions, pname, &exact)
+                            || route_cfg::target_excludes(&t.exceptions, pname, &exact)
+                        {
+                            continue;
+                        }
+                        add_context(snap, p, &exact, &mut seen_context, &mut min_context, &mut has_context);
+                        add_free(snap, p, &exact, &mut any_free);
+                    }
                 }
             }
             continue;
@@ -1158,18 +1163,34 @@ fn route_target_model_metadata(
         if !t.matched_providers.is_empty() {
             for mp in &t.matched_providers {
                 if let Some(p) = provider_by_lower(snap, mp) {
-                    add_context(snap, p, &t.model, &mut seen_context, &mut min_context, &mut has_context);
-                    add_price(snap, p, &t.model, &mut cheapest, &mut cheapest_sum, &mut has_price);
-                    add_free(snap, p, &t.model, &mut any_free);
+                    let pname = snap.provider_name(p);
+                    let matches = provider_matching_models(snap, p, &t.model);
+                    for exact in matches {
+                        if route_cfg::target_excludes(&t.exceptions, pname, &exact) {
+                            continue;
+                        }
+                        add_context(snap, p, &exact, &mut seen_context, &mut min_context, &mut has_context);
+                        add_price(snap, p, &exact, &mut cheapest, &mut cheapest_sum, &mut has_price);
+                        add_free(snap, p, &exact, &mut any_free);
+                    }
                 }
             }
             continue;
         }
         for p in resolve_candidates(snap, &t.provider, &t.model) {
-            add_context(snap, p, &t.model, &mut seen_context, &mut min_context, &mut has_context);
-            add_price(snap, p, &t.model, &mut cheapest, &mut cheapest_sum, &mut has_price);
-            add_free(snap, p, &t.model, &mut any_free);
+            let pname = snap.provider_name(p);
+            for exact in provider_matching_models(snap, p, &t.model) {
+                if route_cfg::target_excludes(&t.exceptions, pname, &exact) {
+                    continue;
+                }
+                add_context(snap, p, &exact, &mut seen_context, &mut min_context, &mut has_context);
+                add_price(snap, p, &exact, &mut cheapest, &mut cheapest_sum, &mut has_price);
+                add_free(snap, p, &exact, &mut any_free);
+            }
         }
+    }
+    if route_min_context > 0 && min_context < route_min_context {
+        min_context = route_min_context;
     }
     (min_context, cheapest, any_free)
 }
@@ -1186,6 +1207,16 @@ pub fn evaluate_routes_status(snap: &CatalogSnapshot) -> Vec<RouteStatusInternal
             by_lower.push((key, norm));
         }
     }
+    fn meets_min_context(snap: &CatalogSnapshot, p: &ProviderEntry, model_id: &str, min_context: i64) -> bool {
+        if min_context <= 0 {
+            return true;
+        }
+        find_entry_in_provider(snap, p, model_id)
+            .and_then(|m| m.context)
+            .map(|c| c >= min_context)
+            .unwrap_or(false)
+    }
+
     fn is_model_really_free(snap: &CatalogSnapshot, p: &ProviderEntry, model_id: &str) -> bool {
         if let Some(m) = find_entry_in_provider(snap, p, model_id) {
             if let Some(explicit) = m.model_free {
@@ -1285,6 +1316,7 @@ pub fn evaluate_routes_status(snap: &CatalogSnapshot) -> Vec<RouteStatusInternal
                         let mut matched: Vec<String> = Vec::new();
                         let mut has_disabled_match = false;
                         let mut has_excluded_match = false;
+                        let mut has_ctx_match = false;
                         for leaf in &leaves {
                             let candidates: Vec<&ProviderEntry> = if !leaf.provider.trim().is_empty() {
                                 provider_by_lower(snap, &leaf.provider).into_iter().collect()
@@ -1307,6 +1339,10 @@ pub fn evaluate_routes_status(snap: &CatalogSnapshot) -> Vec<RouteStatusInternal
                                         has_excluded_match = true;
                                         continue;
                                     }
+                                    if !meets_min_context(snap, p, &exact, rc.min_context) {
+                                        has_ctx_match = true;
+                                        continue;
+                                    }
                                     if !is_provider_model_disabled(snap, p, &exact) {
                                         append_unique(&mut matched, pname);
                                     } else {
@@ -1323,6 +1359,8 @@ pub fn evaluate_routes_status(snap: &CatalogSnapshot) -> Vec<RouteStatusInternal
                             ts.reason = "route_disabled";
                         } else if has_disabled_match {
                             ts.reason = "model_disabled";
+                        } else if has_ctx_match {
+                            ts.reason = "below_min_context";
                         } else if has_excluded_match {
                             ts.reason = "excluded";
                         } else {
@@ -1348,11 +1386,18 @@ pub fn evaluate_routes_status(snap: &CatalogSnapshot) -> Vec<RouteStatusInternal
                                 .filter(|exact| !route_cfg::target_excludes(&t.exceptions, &pname, exact))
                                 .cloned()
                                 .collect();
+                            let ctx_ok: Vec<String> = non_excluded
+                                .iter()
+                                .filter(|exact| meets_min_context(snap, p, exact, rc.min_context))
+                                .cloned()
+                                .collect();
                             if matches.is_empty() {
                                 ts.reason = "no_matching_provider";
                             } else if non_excluded.is_empty() {
                                 ts.reason = "excluded";
-                            } else if non_excluded.iter().any(|exact| !is_provider_model_disabled(snap, p, exact)) {
+                            } else if ctx_ok.is_empty() {
+                                ts.reason = "below_min_context";
+                            } else if ctx_ok.iter().any(|exact| !is_provider_model_disabled(snap, p, exact)) {
                                 ts.available = true;
                                 ts.matched_providers = vec![pname];
                                 avail_count += 1;
@@ -1361,6 +1406,8 @@ pub fn evaluate_routes_status(snap: &CatalogSnapshot) -> Vec<RouteStatusInternal
                             }
                         } else if route_cfg::target_excludes(&t.exceptions, &pname, &t.model) {
                             ts.reason = "excluded";
+                        } else if !meets_min_context(snap, p, &t.model, rc.min_context) {
+                            ts.reason = "below_min_context";
                         } else if is_provider_model_disabled(snap, p, &t.model) {
                             ts.reason = "model_disabled";
                         } else {
@@ -1374,6 +1421,7 @@ pub fn evaluate_routes_status(snap: &CatalogSnapshot) -> Vec<RouteStatusInternal
                 let mut matched: Vec<String> = Vec::new();
                 let mut has_disabled_match = false;
                 let mut has_excluded_match = false;
+                let mut has_ctx_match = false;
                 for p in snap.providers() {
                     let pname = snap.provider_name(p);
                     if !snap.is_provider_active(pname) || !snap.provider_has_required_credentials(p) {
@@ -1386,6 +1434,10 @@ pub fn evaluate_routes_status(snap: &CatalogSnapshot) -> Vec<RouteStatusInternal
                         }
                         if route_cfg::target_excludes(&t.exceptions, pname, &exact) {
                             has_excluded_match = true;
+                            continue;
+                        }
+                        if !meets_min_context(snap, p, &exact, rc.min_context) {
+                            has_ctx_match = true;
                             continue;
                         }
                         if !is_provider_model_disabled(snap, p, &exact) {
@@ -1401,6 +1453,8 @@ pub fn evaluate_routes_status(snap: &CatalogSnapshot) -> Vec<RouteStatusInternal
                     avail_count += 1;
                 } else if has_disabled_match {
                     ts.reason = "model_disabled";
+                } else if has_ctx_match {
+                    ts.reason = "below_min_context";
                 } else if has_excluded_match {
                     ts.reason = "excluded";
                 } else {
@@ -1414,7 +1468,18 @@ pub fn evaluate_routes_status(snap: &CatalogSnapshot) -> Vec<RouteStatusInternal
         let mut pool_providers = 0usize;
         let mut pool_models = 0usize;
         if is_auto && strategy == route_cfg::STRATEGY_AUTO_POOL {
-            target_statuses = auto_targets.clone();
+            target_statuses = auto_targets
+                .iter()
+                .filter(|t| {
+                    if rc.min_context <= 0 {
+                        return true;
+                    }
+                    provider_by_lower(snap, &t.provider)
+                        .map(|p| meets_min_context(snap, p, &t.model, rc.min_context))
+                        .unwrap_or(false)
+                })
+                .cloned()
+                .collect();
             enabled_count = target_statuses.len();
             avail_count = target_statuses.iter().filter(|t| t.available).count();
             let mut provs: Vec<String> = Vec::new();
@@ -1427,13 +1492,14 @@ pub fn evaluate_routes_status(snap: &CatalogSnapshot) -> Vec<RouteStatusInternal
         }
 
         let (modality, modalities) = infer_route_modalities(is_auto, &strategy, &target_statuses);
-        let (meta_context, meta_cheapest, free_any) = route_target_model_metadata(snap, &target_statuses);
+        let (meta_context, meta_cheapest, free_any) = route_target_model_metadata(snap, &target_statuses, rc.min_context);
         let total_targets = target_statuses.len();
         items.push(RouteStatusInternal {
             id: rc.id.clone(),
             description: rc.description.clone(),
             strategy,
             enabled: route_cfg::route_is_enabled(&rc),
+            min_context: rc.min_context,
             builtin: is_auto,
             overrides_model: !is_auto && real_ids_lower.contains(&rc.id.to_lowercase()),
             available: route_avail,
@@ -2049,6 +2115,8 @@ struct RouteIn {
     #[serde(default)]
     enabled: Option<bool>,
     #[serde(default)]
+    min_context: i64,
+    #[serde(default)]
     targets: Vec<RouteTargetIn>,
 }
 
@@ -2059,6 +2127,7 @@ impl From<RouteIn> for RouteData {
             description: r.description,
             strategy: r.strategy,
             enabled: r.enabled.unwrap_or(true),
+            min_context: r.min_context.max(0),
             targets: r
                 .targets
                 .into_iter()
@@ -2099,6 +2168,8 @@ struct RouteJson {
     strategy: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     enabled: Option<bool>,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    min_context: i64,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     targets: Vec<RouteTargetJson>,
 }
@@ -2109,6 +2180,7 @@ fn route_to_json(r: &RouteData) -> RouteJson {
         description: r.description.clone(),
         strategy: r.strategy.clone(),
         enabled: Some(r.enabled),
+        min_context: r.min_context.max(0),
         targets: r
             .targets
             .iter()
@@ -2186,6 +2258,8 @@ pub struct RouteStatusJson {
     pub pool_models: usize,
     #[serde(skip_serializing_if = "is_zero_i64")]
     pub context_length: i64,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub min_context: i64,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub modality: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -2210,6 +2284,7 @@ pub fn route_status_json(item: &RouteStatusInternal) -> RouteStatusJson {
         pool_providers: item.pool_providers,
         pool_models: item.pool_models,
         context_length: item.meta_context,
+        min_context: item.min_context,
         modality: item.modality.clone(),
         modalities: item.modalities.clone(),
         targets: item
@@ -4172,8 +4247,8 @@ mod tests {
             ],
             Some(vec!["pa".into(), "pb".into()]),
             vec![
-                RouteData { id: "r-shared".into(), description: String::new(), strategy: "priority".into(), enabled: true, targets: vec![tgt("pa", "shared-model"), tgt("pb", "shared-model")] },
-                RouteData { id: "r-nest".into(), description: String::new(), strategy: "priority".into(), enabled: true, targets: vec![tgt_route("r-shared")] },
+                RouteData { id: "r-shared".into(), description: String::new(), strategy: "priority".into(), enabled: true, min_context: 0, targets: vec![tgt("pa", "shared-model"), tgt("pb", "shared-model")] },
+                RouteData { id: "r-nest".into(), description: String::new(), strategy: "priority".into(), enabled: true, min_context: 0, targets: vec![tgt_route("r-shared")] },
             ],
         );
         let entries = collect_catalog_entries(&snap, false, 1700000000, "2023-11-14T22:13:20Z");
@@ -4270,6 +4345,7 @@ mod tests {
                 description: String::new(),
                 strategy: "priority".into(),
                 enabled: true,
+                min_context: 0,
                 targets: vec![
                     RouteTargetData { provider: String::new(), model: "m-shared".into(), free_mode: "provider".into(), route: String::new(), enabled: true, exceptions: Vec::new() },
                     RouteTargetData { provider: String::new(), model: "m-only-unset".into(), free_mode: "provider".into(), route: String::new(), enabled: true, exceptions: Vec::new() },
@@ -4355,6 +4431,7 @@ mod tests {
                 description: String::new(),
                 strategy: "priority".into(),
                 enabled: true,
+                min_context: 0,
                 targets: vec![
                     RouteTargetData { provider: String::new(), model: "*deepseek-v4.1-flash*".into(), free_mode: "provider".into(), route: String::new(), enabled: true, exceptions: Vec::new() },
                     RouteTargetData { provider: "pinprov".into(), model: "deepseek/*".into(), free_mode: String::new(), route: String::new(), enabled: true, exceptions: Vec::new() },
@@ -4384,5 +4461,45 @@ mod tests {
         // Exception excluding orcarouter leaves no candidates -> excluded.
         assert!(!r.targets[3].available);
         assert_eq!(r.targets[3].reason, "excluded");
+    }
+
+    #[test]
+    fn route_min_context_filters_models_and_updates_context() {
+        let snap = CatalogSnapshot::build_with_active(
+            vec![
+                row("small", "m-small", 32000, 1.0, 2.0, 10),
+                row("big", "m-big", 200000, 1.0, 2.0, 10),
+                row("unknown", "m-unknown", 0, 1.0, 2.0, 10),
+            ],
+            Some(vec!["small".into(), "big".into(), "unknown".into()]),
+            vec![RouteData {
+                id: "r-min-ctx".into(),
+                description: String::new(),
+                strategy: "priority".into(),
+                enabled: true,
+                min_context: 128000,
+                targets: vec![
+                    RouteTargetData { provider: String::new(), model: "m-*".into(), free_mode: String::new(), route: String::new(), enabled: true, exceptions: Vec::new() },
+                    RouteTargetData { provider: "small".into(), model: "m-small".into(), free_mode: String::new(), route: String::new(), enabled: true, exceptions: Vec::new() },
+                ],
+            }],
+        );
+        let routes = evaluate_routes_status(&snap);
+        let r = routes.iter().find(|x| x.id == "r-min-ctx").unwrap();
+        assert_eq!(r.min_context, 128000);
+        // Wildcard keeps only `big` (200k >= 128k), ignoring `small` (32k) and `unknown` (0).
+        assert!(r.targets[0].available);
+        assert_eq!(r.targets[0].matched_providers, vec!["big"]);
+        // Pinned `small` fails min_context.
+        assert!(!r.targets[1].available);
+        assert_eq!(r.targets[1].reason, "below_min_context");
+        // Route metadata context auto-updates to surviving matched model context (200k >= 128k).
+        assert_eq!(r.meta_context, 200000);
+
+        let entries = collect_catalog_entries(&snap, false, 1700000000, "2023-11-14T22:13:20Z");
+        let e = entries.iter().find(|e| e.json.id == "r-min-ctx").unwrap();
+        assert_eq!(e.json.context_length, Some(200000));
+        assert_eq!(e.json.context_window, Some(200000));
+        assert_eq!(e.json.max_input_tokens, Some(200000));
     }
 }

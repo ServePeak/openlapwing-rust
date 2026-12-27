@@ -123,6 +123,7 @@ pub fn default_auto_route() -> RouteData {
         description: String::new(),
         strategy: STRATEGY_AUTO_POOL.to_string(),
         enabled: true,
+        min_context: 0,
         targets: Vec::new(),
     }
 }
@@ -176,6 +177,7 @@ pub fn normalize_route(rc: &RouteData) -> RouteData {
         description: rc.description.trim().to_string(),
         strategy,
         enabled,
+        min_context: rc.min_context.max(0),
         targets,
     }
 }
@@ -450,6 +452,7 @@ mod tests {
             description: String::new(),
             strategy: "priority".into(),
             enabled: true,
+            min_context: 0,
             targets,
         }
     }

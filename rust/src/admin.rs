@@ -1506,6 +1506,7 @@ fn routes_to_backup(routes: &[RouteData]) -> Vec<BackupRoute> {
             description: r.description.clone(),
             strategy: r.strategy.clone(),
             enabled: Some(r.enabled),
+            min_context: r.min_context.max(0),
             targets: r
                 .targets
                 .iter()
@@ -1530,6 +1531,7 @@ fn backup_routes_to_data(routes: &[BackupRoute], normalize: bool) -> Vec<RouteDa
             description: r.description.clone(),
             strategy: r.strategy.clone(),
             enabled: r.enabled.unwrap_or(true),
+            min_context: r.min_context.max(0),
             targets: r
                 .targets
                 .iter()
