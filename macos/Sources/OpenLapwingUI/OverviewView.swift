@@ -290,13 +290,15 @@ struct OverviewView: View {
             }
         }
         .task {
-            // Keep Overview stats & chart fresh every 60s (local gateway SQLite reads only; auto-cancelled on disappear).
+            // Keep Overview stats & chart fresh every 60s only while Overview is active.
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 60_000_000_000)
                 if Task.isCancelled { break }
-                async let s: Void = model.fetchStats()
-                async let c: Void = model.fetchChart(range: model.chartRange)
-                _ = await (s, c)
+                if model.selectedTab == .overview {
+                    async let s: Void = model.fetchStats()
+                    async let c: Void = model.fetchChart(range: model.chartRange)
+                    _ = await (s, c)
+                }
             }
         }
     }
@@ -1661,10 +1663,9 @@ struct OverviewView: View {
                                         Text(timeSpec.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
                                     }
                                 }
-                                ResizableColumnHeaderCell(store: recentColumnStore, spec: modelSpec, alignment: .leading) {
+                                ResizableColumnHeaderCell(store: recentColumnStore, spec: modelSpec, alignment: .leading, extraWidth: extra) {
                                     Text(modelSpec.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
                                 }
-                                if extra > 0 { Spacer().frame(width: extra) }
                                 if recentColumnStore.isVisible(upstreamSpec) {
                                     ResizableColumnHeaderCell(store: recentColumnStore, spec: upstreamSpec, alignment: .leading) {
                                         Text(upstreamSpec.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
@@ -1695,10 +1696,12 @@ struct OverviewView: View {
                                     .frame(maxWidth: .infinity, alignment: .center)
                                     .padding(.vertical, 22)
                             } else {
-                                VStack(spacing: 0) {
-                                    ForEach(Array(visibleRows.enumerated()), id: \.element.id) { idx, log in
-                                        if idx > 0 { Divider().background(LapwingTheme.borderSubtle(scheme).opacity(0.6)) }
-                                        recentRequestRow(log, cols: cols, extraModelWidth: extra)
+                                ScrollView(.vertical) {
+                                    VStack(spacing: 0) {
+                                        ForEach(Array(visibleRows.enumerated()), id: \.element.id) { idx, log in
+                                            if idx > 0 { Divider().background(LapwingTheme.borderSubtle(scheme).opacity(0.6)) }
+                                            recentRequestRow(log, cols: cols, extraModelWidth: extra)
+                                        }
                                     }
                                 }
                             }
@@ -1706,7 +1709,8 @@ struct OverviewView: View {
                         .frame(width: tableWidth, alignment: .leading)
                     }
                 }
-                .frame(height: visibleRows.isEmpty ? 96 : CGFloat(visibleRows.count) * 38 + 32)
+                .frame(height: visibleRows.isEmpty ? 96 : CGFloat(visibleRows.count) * 40 + 36)
+                .clipped()
             }
             .frame(maxWidth: .infinity, alignment: .topLeading)
         }

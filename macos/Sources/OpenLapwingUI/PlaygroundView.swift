@@ -190,6 +190,18 @@ struct PlaygroundView: View {
                 if mode == .models { await loadModelsJSON() }
             }
         }
+        .onChange(of: model.pendingPlaygroundModel) { _, newVal in
+            if let pm = newVal, !pm.isEmpty {
+                selectedModel = pm
+                model.pendingPlaygroundModel = nil
+            }
+        }
+        .onChange(of: model.pendingPlaygroundMode) { _, newVal in
+            if let pmode = newVal?.lowercased(), let parsed = Mode(rawValue: pmode) {
+                mode = parsed
+                model.pendingPlaygroundMode = nil
+            }
+        }
         .onChange(of: mode) { _, newMode in
             if newMode == .models {
                 Task { await loadModelsJSON() }

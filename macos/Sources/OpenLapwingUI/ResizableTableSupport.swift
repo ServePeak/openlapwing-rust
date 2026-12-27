@@ -126,6 +126,7 @@ struct ResizableColumnHeaderCell<Label: View>: View {
     @ObservedObject var store: TableColumnStore
     let spec: TableColumnSpec
     var alignment: Alignment = .leading
+    var extraWidth: CGFloat = 0
     @ViewBuilder let label: () -> Label
 
     @State private var dragStartWidth: CGFloat? = nil
@@ -133,7 +134,7 @@ struct ResizableColumnHeaderCell<Label: View>: View {
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        let colWidth = store.width(for: spec)
+        let colWidth = store.width(for: spec) + extraWidth
         ZStack(alignment: .trailing) {
             label()
                 .frame(width: colWidth, alignment: alignment)
@@ -174,14 +175,14 @@ struct ResizableColumnHeaderCell<Label: View>: View {
                 .gesture(
                     DragGesture(minimumDistance: 1, coordinateSpace: .global)
                         .onChanged { value in
-                            let base = dragStartWidth ?? store.width(for: spec)
+                            let base = dragStartWidth ?? (store.width(for: spec) + extraWidth)
                             if dragStartWidth == nil {
                                 dragStartWidth = base
                             }
                             store.setWidth(base + value.translation.width, for: spec, persist: false)
                         }
                         .onEnded { value in
-                            let base = dragStartWidth ?? store.width(for: spec)
+                            let base = dragStartWidth ?? (store.width(for: spec) + extraWidth)
                             store.setWidth(base + value.translation.width, for: spec, persist: true)
                             dragStartWidth = nil
                         }

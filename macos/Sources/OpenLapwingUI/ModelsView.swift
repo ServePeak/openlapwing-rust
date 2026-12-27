@@ -547,8 +547,15 @@ struct ModelsView: View {
         "\(statusFilter.rawValue)|\(selectedProvider)|\(selectedModality.rawValue)|\(selectedPrice.rawValue)|\(selectedCategory.rawValue)|\(sortScore)|\(sortLatency)"
     }
 
+    private var routesTriggerKey: String {
+        model.routes
+            .map { "\($0.id):\($0.available == true ? 1 : 0):\($0.contextLength ?? 0):\($0.minContext ?? 0)" }
+            .joined(separator: "|")
+    }
+
     private var dataTriggerKey: String {
-        "\(fullCatalog.count)|\(model.models.count)|\(model.config?.config.providers?.count ?? 0)|\(model.modelScores.count)|\(catalogLoaded ? 1 : 0)"
+        let activeCount = model.config?.config.activeProviders?.count ?? -1
+        return "\(fullCatalog.count)|\(model.models.count)|\(model.config?.config.providers?.count ?? 0)|\(activeCount)|\(model.modelScores.count)|\(catalogLoaded ? 1 : 0)|\(routesTriggerKey)"
     }
 
     private func handleSearchChanged(_ newValue: String) {
@@ -591,8 +598,12 @@ struct ModelsView: View {
             withAnimation(.easeInOut(duration: 1.4).repeatForever(autoreverses: true)) {
                 pulsingAuto = true
             }
-            recomputeCachedRows()
-            Task { await loadFullCatalog() }
+            if !catalogLoaded && !catalogLoading {
+                Task { @MainActor in
+                    recomputeCachedRows()
+                    await loadFullCatalog()
+                }
+            }
         }
         .onChange(of: searchText) { _, newValue in
             handleSearchChanged(newValue)
@@ -602,7 +613,12 @@ struct ModelsView: View {
         }
         .onChange(of: dataTriggerKey) { _, _ in
             recomputeCachedRows()
-            if !catalogLoaded && !model.models.isEmpty {
+            if !catalogLoaded && !catalogLoading && !model.models.isEmpty {
+                Task { await loadFullCatalog() }
+            }
+        }
+        .onChange(of: routesTriggerKey) { _, _ in
+            if catalogLoaded && !catalogLoading {
                 Task { await loadFullCatalog() }
             }
         }
@@ -1059,12 +1075,9 @@ struct ModelsView: View {
         let actionsSpec = colSpec("actions", in: cols)
 
         return HStack(spacing: 8) {
-            ResizableColumnHeaderCell(store: columnStore, spec: modelSpec, alignment: .leading) {
+            ResizableColumnHeaderCell(store: columnStore, spec: modelSpec, alignment: .leading, extraWidth: extraModelWidth) {
                 Text(modelSpec.title).lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            if extraModelWidth > 0 {
-                Spacer().frame(width: extraModelWidth)
             }
 
             if columnStore.isVisible(scoreSpec) {

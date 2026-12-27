@@ -202,9 +202,10 @@ struct AgentsView: View {
         .onAppear {
             syncLocalAgentDefaults()
             Task {
-                await model.fetchAgents(reportError: false)
-                await model.fetchMCP(reportError: false)
-                await model.fetchSkills(reportError: false)
+                async let ag: Void = model.fetchAgents(reportError: false)
+                async let mc: Void = model.fetchMCP(reportError: false)
+                async let sk: Void = model.fetchSkills(reportError: false)
+                _ = await (ag, mc, sk)
                 syncLocalAgentDefaults()
             }
         }

@@ -86,6 +86,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func showDashboard() {
         NSApp.setActivationPolicy(.regular)
+        if let icon = LapwingTheme.loadAppIcon() {
+            NSApp.applicationIconImage = icon
+        }
         if let window = mainWindow ?? NSApp.windows.first {
             mainWindow = window
             window.delegate = self

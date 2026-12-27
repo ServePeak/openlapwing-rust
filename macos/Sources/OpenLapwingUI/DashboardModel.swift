@@ -128,8 +128,11 @@ final class DashboardModel: ObservableObject {
         Task { await reloadAll() }
     }
 
-    /// Loads every endpoint independently so a single endpoint error or missing
-    /// backend feature never blanks out the rest of the dashboard.
+    /// Tracks which tab-specific data sets have been lazily loaded already.
+    private var loadedDataTabs: Set<DashboardTab> = []
+
+    /// Startup/refresh loads only the Overview essentials; secondary tabs
+    /// fetch their own data lazily when first opened.
     func reloadAll() async {
         isBusy = true
         errorMessage = nil
@@ -140,18 +143,15 @@ final class DashboardModel: ObservableObject {
         async let cTask: Void = fetchChart(range: chartRange)
         async let cfgTask: Void = fetchConfig()
         async let rTask: Void = fetchRoutes()
-        async let mTask: Void = loadModels(offset: 0)
-        async let scTask: Void = fetchModelScores()
-        async let lTask: Void = loadLogs(page: 1)
         async let rlTask: Void = fetchRecentLogs()
-        async let aTask: Void = fetchLogsAnalytics(range: "today")
-        _ = await (hTask, sTask, cTask, cfgTask, rTask, mTask, scTask, lTask, rlTask, aTask)
+        async let aTask: Void = fetchAgents(reportError: false)
+        _ = await (hTask, sTask, cTask, cfgTask, rTask, rlTask, aTask)
 
-        // Secondary tabs (best-effort; do not raise global banner if daemon hasn't registered them yet)
-        await fetchAgents(reportError: false)
-        await fetchMCP(reportError: false)
-        await fetchSkills(reportError: false)
-        await fetchMediaTasks(reportError: false)
+        loadedDataTabs.insert(.overview)
+        loadedDataTabs.insert(.providers)
+        loadedDataTabs.insert(.routes)
+        loadedDataTabs.insert(.agents)
+
         if let uiLang = try? await admin.uiSettings().language, !uiLang.isEmpty, uiLang != localeCode,
            UserDefaults.standard.string(forKey: "LAPWING_LOCALE") == nil {
             loadLocale(uiLang)
@@ -163,6 +163,37 @@ final class DashboardModel: ObservableObject {
             errorMessage = firstCritical
         }
         isBusy = false
+    }
+
+    /// Lazily hydrate secondary tab data on first visit (never blocks tab switch).
+    func ensureTabLoaded(_ tab: DashboardTab) async {
+        guard !loadedDataTabs.contains(tab) else { return }
+        loadedDataTabs.insert(tab)
+        switch tab {
+        case .models:
+            async let mTask: Void = loadModels(offset: 0)
+            async let scTask: Void = fetchModelScores()
+            _ = await (mTask, scTask)
+        case .logs:
+            async let lTask: Void = loadLogs(page: 1)
+            async let aTask: Void = fetchLogsAnalytics(range: "today")
+            _ = await (lTask, aTask)
+        case .mcp:
+            await fetchMCP(reportError: false)
+        case .skills:
+            await fetchSkills(reportError: false)
+        case .playground:
+            async let scTask: Void = fetchModelScores()
+            async let mtTask: Void = fetchMediaTasks(reportError: false)
+            if models.isEmpty {
+                async let mTask: Void = loadModels(offset: 0)
+                _ = await (mTask, scTask, mtTask)
+            } else {
+                _ = await (scTask, mtTask)
+            }
+        default:
+            break
+        }
     }
 
     private func recordError(_ key: String, _ error: Error) {

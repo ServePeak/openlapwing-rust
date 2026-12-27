@@ -498,10 +498,9 @@ struct ProvidersView: View {
                             )
                             .frame(width: columnStore.width(for: selectSpec))
 
-                            ResizableColumnHeaderCell(store: columnStore, spec: nameSpec, alignment: .leading) {
+                            ResizableColumnHeaderCell(store: columnStore, spec: nameSpec, alignment: .leading, extraWidth: extra) {
                                 Text(nameSpec.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
                             }
-                            if extra > 0 { Spacer().frame(width: extra) }
 
                             if columnStore.isVisible(typeSpec) {
                                 ResizableColumnHeaderCell(store: columnStore, spec: typeSpec, alignment: .leading) {
@@ -2757,10 +2756,9 @@ private struct ProviderDetailDrawerContent: View {
                                     Text(timeSpec.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
                                 }
                             }
-                            ResizableColumnHeaderCell(store: logsColumnStore, spec: modelSpec, alignment: .leading) {
+                            ResizableColumnHeaderCell(store: logsColumnStore, spec: modelSpec, alignment: .leading, extraWidth: extra) {
                                 Text(modelSpec.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
                             }
-                            if extra > 0 { Spacer().frame(width: extra) }
                             if logsColumnStore.isVisible(statusSpec) {
                                 ResizableColumnHeaderCell(store: logsColumnStore, spec: statusSpec, alignment: .center) {
                                     Text(statusSpec.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .center)

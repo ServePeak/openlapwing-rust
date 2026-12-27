@@ -422,14 +422,13 @@ struct MCPView: View {
                 ScrollView(.horizontal, showsIndicators: contentWidth > geo.size.width) {
                     VStack(spacing: 0) {
                         HStack(spacing: 0) {
-                            ResizableColumnHeaderCell(store: columnStore, spec: serverSpec, alignment: .leading) {
+                            ResizableColumnHeaderCell(store: columnStore, spec: serverSpec, alignment: .leading, extraWidth: extra) {
                                 Text(serverSpec.title)
                                     .font(.system(size: 11, weight: .semibold))
                                     .foregroundStyle(LapwingTheme.mutedText(scheme))
                                     .lineLimit(1)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
-                            if extra > 0 { Spacer().frame(width: extra) }
 
                             ForEach(agentColumns) { col in
                                 let spec = mCol("agent.\(col.id)", in: cols)
@@ -463,36 +462,41 @@ struct MCPView: View {
 
                         Divider().background(LapwingTheme.borderSubtle(scheme))
 
-                        // Pinned Built-in row
-                        builtinMatrixRow(cols: cols, extraServerWidth: extra)
-
-                        Divider().background(LapwingTheme.borderSubtle(scheme))
-
                         // User Server Rows or Empty State
-                        if rows.isEmpty {
-                            HStack {
-                                Text(model.t("mcplib.empty_desc", fallback: "No MCP servers of your own yet. Import from installed agents, paste a config snippet, or add one manually."))
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(LapwingTheme.mutedText(scheme))
-                                Spacer()
-                                Button { openAddServer() } label: {
-                                    Label(model.t("mcplib.add", fallback: "Add server"), systemImage: "plus")
-                                }
-                                .buttonStyle(SecondaryGhostButtonStyle())
-                            }
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 16)
-                        } else {
-                            ForEach(rows) { row in
-                                userServerRow(row, cols: cols, extraServerWidth: extra)
+                        ScrollView(.vertical) {
+                            VStack(spacing: 0) {
+                                // Pinned Built-in row
+                                builtinMatrixRow(cols: cols, extraServerWidth: extra)
+
                                 Divider().background(LapwingTheme.borderSubtle(scheme))
+
+                                if rows.isEmpty {
+                                    HStack {
+                                        Text(model.t("mcplib.empty_desc", fallback: "No MCP servers of your own yet. Import from installed agents, paste a config snippet, or add one manually."))
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(LapwingTheme.mutedText(scheme))
+                                        Spacer()
+                                        Button { openAddServer() } label: {
+                                            Label(model.t("mcplib.add", fallback: "Add server"), systemImage: "plus")
+                                        }
+                                        .buttonStyle(SecondaryGhostButtonStyle())
+                                    }
+                                    .padding(.horizontal, 18)
+                                    .padding(.vertical, 16)
+                                } else {
+                                    ForEach(rows) { row in
+                                        userServerRow(row, cols: cols, extraServerWidth: extra)
+                                        Divider().background(LapwingTheme.borderSubtle(scheme))
+                                    }
+                                }
                             }
                         }
                     }
                     .frame(width: tableWidth, alignment: .leading)
                 }
             }
-            .frame(height: 62 + 66 + CGFloat(rows.isEmpty ? 58 : rows.count * 62))
+            .frame(height: min(62 + 66 + CGFloat(rows.isEmpty ? 58 : rows.count * 62), 560))
+            .clipped()
 
             Divider().background(LapwingTheme.borderSubtle(scheme))
 
@@ -552,30 +556,35 @@ struct MCPView: View {
                             width: 32,
                             height: 18
                         )
-                        if isMismatch {
-                            Button(model.t("mcplib.state_conflict_fix", fallback: "Mismatch · Fix")) {
-                                conflictTarget = MCPConflictTarget(
-                                    name: "lapwing",
-                                    agentID: col.id,
-                                    agentName: col.name,
-                                    isBuiltin: true,
-                                    message: cellError ?? "\(col.name) already has a different \"lapwing\" MCP entry.",
-                                    actualSpec: cell?.actualSpec,
-                                    librarySummary: endpoint
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.rose, scheme))
-                        } else if let cellError, !cellError.isEmpty {
-                            Text(model.t("mcplib.state_error", fallback: "Error"))
+                        Group {
+                            if isMismatch {
+                                Button(model.t("mcplib.state_conflict_fix", fallback: "Mismatch · Fix")) {
+                                    conflictTarget = MCPConflictTarget(
+                                        name: "lapwing",
+                                        agentID: col.id,
+                                        agentName: col.name,
+                                        isBuiltin: true,
+                                        message: cellError ?? "\(col.name) already has a different \"lapwing\" MCP entry.",
+                                        actualSpec: cell?.actualSpec,
+                                        librarySummary: endpoint
+                                    )
+                                }
+                                .buttonStyle(.plain)
                                 .font(.system(size: 9, weight: .semibold))
                                 .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.rose, scheme))
-                        } else if configured {
-                            Text(model.t("mcplib.state_ok", fallback: "Active"))
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.emerald, scheme))
+                            } else if let cellError, !cellError.isEmpty {
+                                Text(model.t("mcplib.state_error", fallback: "Error"))
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.rose, scheme))
+                            } else if configured {
+                                Text(model.t("mcplib.state_ok", fallback: "Active"))
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.emerald, scheme))
+                            } else {
+                                Color.clear
+                            }
                         }
+                        .frame(height: 12)
                     }
                     .frame(width: columnStore.width(for: spec))
                     .clipped()
@@ -642,34 +651,39 @@ struct MCPView: View {
                             width: 32,
                             height: 18
                         )
-                        if isMismatch {
-                            Button(model.t("mcplib.state_conflict_fix", fallback: "Mismatch · Fix")) {
-                                conflictTarget = MCPConflictTarget(
-                                    name: srv.name,
-                                    agentID: col.id,
-                                    agentName: col.name,
-                                    isBuiltin: false,
-                                    message: cellError ?? "\(col.name) has a different \"\(srv.name)\" entry than the library.",
-                                    actualSpec: cell?.actualSpec,
-                                    librarySummary: libSummary
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.rose, scheme))
-                        } else if let cellError, !cellError.isEmpty {
-                            Text(model.t("mcplib.state_error", fallback: "Error"))
+                        Group {
+                            if isMismatch {
+                                Button(model.t("mcplib.state_conflict_fix", fallback: "Mismatch · Fix")) {
+                                    conflictTarget = MCPConflictTarget(
+                                        name: srv.name,
+                                        agentID: col.id,
+                                        agentName: col.name,
+                                        isBuiltin: false,
+                                        message: cellError ?? "\(col.name) has a different \"\(srv.name)\" entry than the library.",
+                                        actualSpec: cell?.actualSpec,
+                                        librarySummary: libSummary
+                                    )
+                                }
+                                .buttonStyle(.plain)
                                 .font(.system(size: 9, weight: .semibold))
                                 .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.rose, scheme))
-                        } else if desired && !inSync {
-                            Text(model.t("mcplib.state_missing", fallback: "Needs sync"))
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.amber, scheme))
-                        } else if desired {
-                            Text(model.t("mcplib.state_ok", fallback: "Active"))
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.emerald, scheme))
+                            } else if let cellError, !cellError.isEmpty {
+                                Text(model.t("mcplib.state_error", fallback: "Error"))
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.rose, scheme))
+                            } else if desired && !inSync {
+                                Text(model.t("mcplib.state_missing", fallback: "Needs sync"))
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.amber, scheme))
+                            } else if desired {
+                                Text(model.t("mcplib.state_ok", fallback: "Active"))
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.emerald, scheme))
+                            } else {
+                                Color.clear
+                            }
                         }
+                        .frame(height: 12)
                     }
                     .frame(width: columnStore.width(for: spec))
                     .clipped()

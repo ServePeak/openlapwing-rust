@@ -424,14 +424,13 @@ struct SkillsView: View {
                 ScrollView(.horizontal, showsIndicators: contentWidth > geo.size.width) {
                     VStack(spacing: 0) {
                         HStack(spacing: 0) {
-                            ResizableColumnHeaderCell(store: columnStore, spec: skillSpec, alignment: .leading) {
+                            ResizableColumnHeaderCell(store: columnStore, spec: skillSpec, alignment: .leading, extraWidth: extra) {
                                 Text(skillSpec.title)
                                     .font(.system(size: 11, weight: .semibold))
                                     .foregroundStyle(LapwingTheme.mutedText(scheme))
                                     .lineLimit(1)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
-                            if extra > 0 { Spacer().frame(width: extra) }
 
                             ForEach(agentColumns) { col in
                                 let spec = sCol("agent.\(col.id)", in: cols)
@@ -472,16 +471,23 @@ struct SkillsView: View {
                             .padding(.vertical, 28)
                             .frame(maxWidth: .infinity)
                         } else {
-                            ForEach(filteredSkills) { skill in
-                                skillRow(skill, cols: cols, extraSkillWidth: extra)
-                                Divider().background(LapwingTheme.borderSubtle(scheme))
+                            ScrollView(.vertical) {
+                                VStack(spacing: 0) {
+                                    ForEach(filteredSkills) { skill in
+                                        skillRow(skill, cols: cols, extraSkillWidth: extra)
+                                        Divider().background(LapwingTheme.borderSubtle(scheme))
+                                    }
+                                }
                             }
                         }
                     }
                     .frame(width: tableWidth, alignment: .leading)
                 }
             }
-            .frame(height: 52 + CGFloat(filteredSkills.isEmpty ? 92 : filteredSkills.count * 72))
+            .frame(height: filteredSkills.isEmpty ? 144 : min(max(52 + CGFloat(filteredSkills.count) * 78, 160), 560))
+            .clipped()
+
+            Divider().background(LapwingTheme.borderSubtle(scheme))
 
             // Footer Legend
             HStack(spacing: 16) {
@@ -491,6 +497,7 @@ struct SkillsView: View {
                 legendItem(icon: "exclamationmark.triangle", color: LapwingTheme.rose, text: model.t("skills.kind_broken", fallback: "broken link"))
                 Spacer()
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 18)
             .padding(.vertical, 11)
             .background(LapwingTheme.surface(scheme).opacity(0.35))
@@ -580,34 +587,39 @@ struct SkillsView: View {
                             width: 32,
                             height: 18
                         )
-                        if broken {
-                            Button(model.t("skills.kind_broken_fix", fallback: "broken · Fix")) {
-                                Task { await relinkSkillCell(name: skill.name, agentID: col.id) }
-                            }
-                            .buttonStyle(.plain)
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.rose, scheme))
-                            .disabled(!hasSource)
-                            .opacity(hasSource ? 1.0 : 0.45)
-                            .help(hasSource ? tooltip : "No source folder available to relink")
-                        } else if isCopy {
-                            Button(model.t("skills.kind_copy_fix", fallback: "copy · Fix")) {
-                                relinkConfirmTarget = (skill.name, col.id)
-                            }
-                            .buttonStyle(.plain)
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.amber, scheme))
-                            .disabled(!hasSource)
-                            .opacity(hasSource ? 1.0 : 0.45)
-                        } else if isSource {
-                            Text(model.t("skills.kind_source", fallback: "source"))
+                        Group {
+                            if broken {
+                                Button(model.t("skills.kind_broken_fix", fallback: "broken · Fix")) {
+                                    Task { await relinkSkillCell(name: skill.name, agentID: col.id) }
+                                }
+                                .buttonStyle(.plain)
                                 .font(.system(size: 9, weight: .semibold))
-                                .foregroundStyle(LapwingTheme.violetSoft)
-                        } else if present {
-                            Text(model.t("skills.kind_link", fallback: "link"))
+                                .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.rose, scheme))
+                                .disabled(!hasSource)
+                                .opacity(hasSource ? 1.0 : 0.45)
+                                .help(hasSource ? tooltip : "No source folder available to relink")
+                            } else if isCopy {
+                                Button(model.t("skills.kind_copy_fix", fallback: "copy · Fix")) {
+                                    relinkConfirmTarget = (skill.name, col.id)
+                                }
+                                .buttonStyle(.plain)
                                 .font(.system(size: 9, weight: .semibold))
-                                .foregroundStyle(LapwingTheme.mutedText(scheme))
+                                .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.amber, scheme))
+                                .disabled(!hasSource)
+                                .opacity(hasSource ? 1.0 : 0.45)
+                            } else if isSource {
+                                Text(model.t("skills.kind_source", fallback: "source"))
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(LapwingTheme.violetSoft)
+                            } else if present {
+                                Text(model.t("skills.kind_link", fallback: "link"))
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(LapwingTheme.mutedText(scheme))
+                            } else {
+                                Color.clear
+                            }
                         }
+                        .frame(height: 12)
                     }
                     .frame(width: columnStore.width(for: spec))
                     .clipped()

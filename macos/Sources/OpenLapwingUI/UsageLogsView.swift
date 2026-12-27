@@ -267,11 +267,13 @@ struct UsageLogsView: View {
             Task { await refreshData(page: 1) }
         }
         .task {
-            // Keep Usage Analytics & Logs fresh every 60s while preserving active filters & page (auto-cancelled on disappear).
+            // Keep Usage Analytics & Logs fresh every 60s only while the tab is active.
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 60_000_000_000)
                 if Task.isCancelled { break }
-                await refreshData(page: max(1, model.logsPage))
+                if model.selectedTab == .logs {
+                    await refreshData(page: max(1, model.logsPage))
+                }
             }
         }
         .onChange(of: model.pendingLogsProvider) { _, newVal in
@@ -753,85 +755,89 @@ struct UsageLogsView: View {
     private var lowerTableCard: some View {
         LapwingCard(padding: 0, cornerRadius: 16) {
             VStack(spacing: 0) {
-                // Toolbar
-                HStack(spacing: 10) {
-                    HStack(spacing: 2) {
-                        subTab(.logs, model.t("logs.tab_requests", fallback: "Request Logs"), model.logsTotal)
-                        subTab(.clients, model.t("logs.tab_clients", fallback: "Agent"), model.logsAnalytics?.clients?.count ?? 0)
-                        subTab(.providers, model.t("logs.tab_providers", fallback: "Providers"), model.logsAnalytics?.providers?.count ?? 0)
-                        subTab(.models, model.t("logs.tab_models", fallback: "Models"), model.logsAnalytics?.models?.count ?? 0)
-                    }
-                    .padding(3)
-                    .background(RoundedRectangle(cornerRadius: 10).fill(LapwingTheme.surface(scheme)))
-                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(LapwingTheme.borderSubtle(scheme), lineWidth: 0.75))
+                // Toolbar (scrolls horizontally on narrow windows while keeping Trash pinned right)
+                HStack(spacing: 8) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            HStack(spacing: 2) {
+                                subTab(.logs, model.t("logs.tab_requests", fallback: "Request Logs"), model.logsTotal)
+                                subTab(.clients, model.t("logs.tab_clients", fallback: "Agent"), model.logsAnalytics?.clients?.count ?? 0)
+                                subTab(.providers, model.t("logs.tab_providers", fallback: "Providers"), model.logsAnalytics?.providers?.count ?? 0)
+                                subTab(.models, model.t("logs.tab_models", fallback: "Models"), model.logsAnalytics?.models?.count ?? 0)
+                            }
+                            .padding(3)
+                            .background(RoundedRectangle(cornerRadius: 10).fill(LapwingTheme.surface(scheme)))
+                            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(LapwingTheme.borderSubtle(scheme), lineWidth: 0.75))
 
-                    Spacer()
-
-                    if listTab == .logs {
-                        HStack(spacing: 6) {
-                            Image(systemName: "magnifyingglass")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(LapwingTheme.mutedText(scheme))
-                            TextField(model.t("logs.search_id_placeholder", fallback: "Search ID, model, error, or app"), text: $searchText)
-                                .textFieldStyle(.plain)
-                                .font(.system(size: 11.5))
-                            if !searchText.isEmpty {
-                                Button {
-                                    searchText = ""
-                                    debouncedSearch = ""
-                                    Task { await refreshData(page: 1) }
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill")
+                            if listTab == .logs {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "magnifyingglass")
                                         .font(.system(size: 11.5))
                                         .foregroundStyle(LapwingTheme.mutedText(scheme))
+                                    TextField(model.t("logs.search_id_placeholder", fallback: "Search ID, model, error, or app"), text: $searchText)
+                                        .textFieldStyle(.plain)
+                                        .font(.system(size: 11.5))
+                                    if !searchText.isEmpty {
+                                        Button {
+                                            searchText = ""
+                                            debouncedSearch = ""
+                                            Task { await refreshData(page: 1) }
+                                        } label: {
+                                            Image(systemName: "xmark.circle.fill")
+                                                .font(.system(size: 11.5))
+                                                .foregroundStyle(LapwingTheme.mutedText(scheme))
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
                                 }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 6)
-                        .frame(width: 210)
-                        .background(RoundedRectangle(cornerRadius: 9).fill(LapwingTheme.panel(scheme)))
-                        .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(LapwingTheme.border(scheme), lineWidth: 1))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 6)
+                                .frame(width: 190)
+                                .background(RoundedRectangle(cornerRadius: 9).fill(LapwingTheme.panel(scheme)))
+                                .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(LapwingTheme.border(scheme), lineWidth: 1))
 
-                        Picker("", selection: $selectedStatus) {
-                            Text(model.t("logs.status_filter_all", fallback: "All Status Codes")).tag("all")
-                            Text(model.t("logs.status_filter_2xx", fallback: "2xx Success")).tag("2xx")
-                            Text(model.t("logs.status_filter_error", fallback: "Errors")).tag("error")
-                            if dynamicStatusCodes.isEmpty {
-                                Text("429 Rate Limit").tag("429")
-                                Text("500 Server Error").tag("500")
-                            } else {
-                                ForEach(dynamicStatusCodes, id: \.self) { code in
-                                    Text("HTTP \(code)").tag("\(code)")
+                                Picker("", selection: $selectedStatus) {
+                                    Text(model.t("logs.status_filter_all", fallback: "All Status Codes")).tag("all")
+                                    Text(model.t("logs.status_filter_2xx", fallback: "2xx Success")).tag("2xx")
+                                    Text(model.t("logs.status_filter_error", fallback: "Errors")).tag("error")
+                                    if dynamicStatusCodes.isEmpty {
+                                        Text("429 Rate Limit").tag("429")
+                                        Text("500 Server Error").tag("500")
+                                    } else {
+                                        ForEach(dynamicStatusCodes, id: \.self) { code in
+                                            Text("HTTP \(code)").tag("\(code)")
+                                        }
+                                        if !["all", "2xx", "error", "success", "failed"].contains(selectedStatus),
+                                           !dynamicStatusCodes.map(String.init).contains(selectedStatus) {
+                                            Text("HTTP \(selectedStatus)").tag(selectedStatus)
+                                        }
+                                    }
                                 }
-                                if !["all", "2xx", "error", "success", "failed"].contains(selectedStatus),
-                                   !dynamicStatusCodes.map(String.init).contains(selectedStatus) {
-                                    Text("HTTP \(selectedStatus)").tag(selectedStatus)
+                                .labelsHidden()
+                                .frame(width: 138)
+                                .onChange(of: selectedStatus) { _, _ in
+                                    Task { await refreshData(page: 1) }
+                                }
+
+                                Picker("", selection: $selectedModality) {
+                                    Text(model.t("multimodal.mod_all", fallback: "All")).tag("all")
+                                    Text(model.t("multimodal.mod_chat", fallback: "Chat")).tag("chat")
+                                    Text(model.t("multimodal.tab_image", fallback: "Image")).tag("image")
+                                    Text(model.t("multimodal.sub_tts", fallback: "TTS")).tag("audio_tts")
+                                    Text(model.t("multimodal.sub_stt", fallback: "STT")).tag("audio_stt")
+                                    Text(model.t("multimodal.sub_music", fallback: "Music")).tag("music")
+                                    Text(model.t("multimodal.tab_video", fallback: "Video")).tag("video")
+                                }
+                                .labelsHidden()
+                                .frame(width: 98)
+                                .onChange(of: selectedModality) { _, _ in
+                                    Task { await refreshData(page: 1) }
                                 }
                             }
-                        }
-                        .labelsHidden()
-                        .frame(width: 145)
-                        .onChange(of: selectedStatus) { _, _ in
-                            Task { await refreshData(page: 1) }
-                        }
-
-                        Picker("", selection: $selectedModality) {
-                            Text(model.t("multimodal.mod_all", fallback: "All")).tag("all")
-                            Text(model.t("multimodal.mod_chat", fallback: "Chat")).tag("chat")
-                            Text(model.t("multimodal.tab_image", fallback: "Image")).tag("image")
-                            Text(model.t("multimodal.sub_tts", fallback: "TTS")).tag("audio_tts")
-                            Text(model.t("multimodal.sub_stt", fallback: "STT")).tag("audio_stt")
-                            Text(model.t("multimodal.sub_music", fallback: "Music")).tag("music")
-                            Text(model.t("multimodal.tab_video", fallback: "Video")).tag("video")
-                        }
-                        .labelsHidden()
-                        .frame(width: 105)
-                        .onChange(of: selectedModality) { _, _ in
-                            Task { await refreshData(page: 1) }
                         }
                     }
+
+                    Spacer(minLength: 0)
 
                     Button {
                         clearConfirmOpen = true
@@ -926,10 +932,9 @@ struct UsageLogsView: View {
                                 Text(provSpec.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
                             }
                         }
-                        ResizableColumnHeaderCell(store: logColumnStore, spec: modelSpec, alignment: .leading) {
+                        ResizableColumnHeaderCell(store: logColumnStore, spec: modelSpec, alignment: .leading, extraWidth: extra) {
                             Text(modelSpec.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        if extra > 0 { Spacer().frame(width: extra) }
                         if logColumnStore.isVisible(inputSpec) {
                             ResizableColumnHeaderCell(store: logColumnStore, spec: inputSpec, alignment: .trailing) {
                                 Text(inputSpec.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .trailing)
@@ -976,116 +981,118 @@ struct UsageLogsView: View {
                             .foregroundStyle(LapwingTheme.mutedText(scheme))
                             .frame(maxWidth: .infinity, minHeight: 170)
                     } else {
-                        LazyVStack(spacing: 0) {
-                            ForEach(displayedLogs) { r in
-                                let uncached = r.uncachedInputTokens ?? max(0, (r.promptTokens ?? 0) - (r.cachedTokens ?? 0))
-                                let ok = r.success != false
-                                Button {
-                                    inspectedLog = r
-                                    copiedJSON = false
-                                } label: {
-                                    HStack(spacing: spacing) {
-                                        if logColumnStore.isVisible(timeSpec) {
-                                            Text(LapwingTheme.shortTime(r.timestamp))
-                                                .font(.system(size: 11, design: .monospaced))
-                                                .foregroundStyle(LapwingTheme.mutedText(scheme))
-                                                .lineLimit(1)
-                                                .frame(width: logColumnStore.width(for: timeSpec), alignment: .leading)
-                                                .clipped()
-                                        }
+                        ScrollView(.vertical) {
+                            LazyVStack(spacing: 0) {
+                                ForEach(displayedLogs) { r in
+                                    let uncached = r.uncachedInputTokens ?? max(0, (r.promptTokens ?? 0) - (r.cachedTokens ?? 0))
+                                    let ok = r.success != false
+                                    Button {
+                                        inspectedLog = r
+                                        copiedJSON = false
+                                    } label: {
+                                        HStack(spacing: spacing) {
+                                            if logColumnStore.isVisible(timeSpec) {
+                                                Text(LapwingTheme.shortTime(r.timestamp))
+                                                    .font(.system(size: 11, design: .monospaced))
+                                                    .foregroundStyle(LapwingTheme.mutedText(scheme))
+                                                    .lineLimit(1)
+                                                    .frame(width: logColumnStore.width(for: timeSpec), alignment: .leading)
+                                                    .clipped()
+                                            }
 
-                                        if logColumnStore.isVisible(appSpec) {
-                                            HStack(spacing: 5) {
-                                                ProviderGlyph(name: r.client ?? "gateway", type: r.client, size: 16)
-                                                Text(r.client ?? "gateway")
-                                                    .font(.system(size: 11.5, weight: .medium))
+                                            if logColumnStore.isVisible(appSpec) {
+                                                HStack(spacing: 5) {
+                                                    ProviderGlyph(name: r.client ?? "gateway", type: r.client, size: 16)
+                                                    Text(r.client ?? "gateway")
+                                                        .font(.system(size: 11.5, weight: .medium))
+                                                        .foregroundStyle(LapwingTheme.text700(scheme))
+                                                        .lineLimit(1)
+                                                }
+                                                .frame(width: logColumnStore.width(for: appSpec), alignment: .leading)
+                                                .clipped()
+                                            }
+
+                                            if logColumnStore.isVisible(provSpec) {
+                                                HStack(spacing: 5) {
+                                                    ProviderGlyph(name: displayName(for: r.provider), type: r.provider, size: 16)
+                                                    Text(displayName(for: r.provider))
+                                                        .font(.system(size: 11.5))
+                                                        .foregroundStyle(LapwingTheme.text700(scheme))
+                                                        .lineLimit(1)
+                                                }
+                                                .frame(width: logColumnStore.width(for: provSpec), alignment: .leading)
+                                                .clipped()
+                                            }
+
+                                            Text(r.model ?? r.requestedModel ?? "-")
+                                                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                                .foregroundStyle(LapwingTheme.text900(scheme))
+                                                .lineLimit(1)
+                                                .frame(width: logColumnStore.width(for: modelSpec) + extra, alignment: .leading)
+                                                .clipped()
+
+                                            if logColumnStore.isVisible(inputSpec) {
+                                                Text(LapwingTheme.formatCompact(uncached))
+                                                    .font(.system(size: 11, design: .monospaced))
                                                     .foregroundStyle(LapwingTheme.text700(scheme))
                                                     .lineLimit(1)
+                                                    .frame(width: logColumnStore.width(for: inputSpec), alignment: .trailing)
+                                                    .clipped()
                                             }
-                                            .frame(width: logColumnStore.width(for: appSpec), alignment: .leading)
-                                            .clipped()
-                                        }
 
-                                        if logColumnStore.isVisible(provSpec) {
-                                            HStack(spacing: 5) {
-                                                ProviderGlyph(name: displayName(for: r.provider), type: r.provider, size: 16)
-                                                Text(displayName(for: r.provider))
-                                                    .font(.system(size: 11.5))
+                                            if logColumnStore.isVisible(outputSpec) {
+                                                Text(LapwingTheme.formatCompact(r.completionTokens ?? 0))
+                                                    .font(.system(size: 11, design: .monospaced))
                                                     .foregroundStyle(LapwingTheme.text700(scheme))
                                                     .lineLimit(1)
+                                                    .frame(width: logColumnStore.width(for: outputSpec), alignment: .trailing)
+                                                    .clipped()
                                             }
-                                            .frame(width: logColumnStore.width(for: provSpec), alignment: .leading)
-                                            .clipped()
-                                        }
 
-                                        Text(r.model ?? r.requestedModel ?? "-")
-                                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                                            .foregroundStyle(LapwingTheme.text900(scheme))
-                                            .lineLimit(1)
-                                            .frame(width: logColumnStore.width(for: modelSpec) + extra, alignment: .leading)
-                                            .clipped()
+                                            if logColumnStore.isVisible(cacheSpec) {
+                                                Text((r.cachedTokens ?? 0) > 0 ? LapwingTheme.formatCompact(r.cachedTokens ?? 0) : "—")
+                                                    .font(.system(size: 11, design: .monospaced))
+                                                    .foregroundStyle((r.cachedTokens ?? 0) > 0 ? LapwingTheme.labelColor(LapwingTheme.sky, scheme) : LapwingTheme.mutedText(scheme))
+                                                    .lineLimit(1)
+                                                    .frame(width: logColumnStore.width(for: cacheSpec), alignment: .trailing)
+                                                    .clipped()
+                                            }
 
-                                        if logColumnStore.isVisible(inputSpec) {
-                                            Text(LapwingTheme.formatCompact(uncached))
-                                                .font(.system(size: 11, design: .monospaced))
-                                                .foregroundStyle(LapwingTheme.text700(scheme))
-                                                .lineLimit(1)
-                                                .frame(width: logColumnStore.width(for: inputSpec), alignment: .trailing)
+                                            if logColumnStore.isVisible(speedSpec) {
+                                                Text(r.outputTPS.map { $0 > 0 ? String(format: "≈%.0f tok/s", $0) : "—" } ?? "—")
+                                                    .font(.system(size: 11, design: .monospaced))
+                                                    .foregroundStyle(LapwingTheme.mutedText(scheme))
+                                                    .lineLimit(1)
+                                                    .frame(width: logColumnStore.width(for: speedSpec), alignment: .trailing)
+                                                    .clipped()
+                                            }
+
+                                            if logColumnStore.isVisible(ttftSpec) {
+                                                Text(r.ttftMS.map { $0 > 0 ? formatCompactMS($0) : "—" } ?? "—")
+                                                    .font(.system(size: 11, design: .monospaced))
+                                                    .foregroundStyle(LapwingTheme.mutedText(scheme))
+                                                    .lineLimit(1)
+                                                    .frame(width: logColumnStore.width(for: ttftSpec), alignment: .trailing)
+                                                    .clipped()
+                                            }
+
+                                            if logColumnStore.isVisible(statusSpec) {
+                                                StatusPill(
+                                                    text: "\(r.statusCode ?? (ok ? 200 : 500))",
+                                                    color: ok ? LapwingTheme.emerald : LapwingTheme.rose
+                                                )
+                                                .frame(width: logColumnStore.width(for: statusSpec), alignment: .trailing)
                                                 .clipped()
+                                            }
                                         }
-
-                                        if logColumnStore.isVisible(outputSpec) {
-                                            Text(LapwingTheme.formatCompact(r.completionTokens ?? 0))
-                                                .font(.system(size: 11, design: .monospaced))
-                                                .foregroundStyle(LapwingTheme.text700(scheme))
-                                                .lineLimit(1)
-                                                .frame(width: logColumnStore.width(for: outputSpec), alignment: .trailing)
-                                                .clipped()
-                                        }
-
-                                        if logColumnStore.isVisible(cacheSpec) {
-                                            Text((r.cachedTokens ?? 0) > 0 ? LapwingTheme.formatCompact(r.cachedTokens ?? 0) : "—")
-                                                .font(.system(size: 11, design: .monospaced))
-                                                .foregroundStyle((r.cachedTokens ?? 0) > 0 ? LapwingTheme.labelColor(LapwingTheme.sky, scheme) : LapwingTheme.mutedText(scheme))
-                                                .lineLimit(1)
-                                                .frame(width: logColumnStore.width(for: cacheSpec), alignment: .trailing)
-                                                .clipped()
-                                        }
-
-                                        if logColumnStore.isVisible(speedSpec) {
-                                            Text(r.outputTPS.map { $0 > 0 ? String(format: "≈%.0f tok/s", $0) : "—" } ?? "—")
-                                                .font(.system(size: 11, design: .monospaced))
-                                                .foregroundStyle(LapwingTheme.mutedText(scheme))
-                                                .lineLimit(1)
-                                                .frame(width: logColumnStore.width(for: speedSpec), alignment: .trailing)
-                                                .clipped()
-                                        }
-
-                                        if logColumnStore.isVisible(ttftSpec) {
-                                            Text(r.ttftMS.map { $0 > 0 ? formatCompactMS($0) : "—" } ?? "—")
-                                                .font(.system(size: 11, design: .monospaced))
-                                                .foregroundStyle(LapwingTheme.mutedText(scheme))
-                                                .lineLimit(1)
-                                                .frame(width: logColumnStore.width(for: ttftSpec), alignment: .trailing)
-                                                .clipped()
-                                        }
-
-                                        if logColumnStore.isVisible(statusSpec) {
-                                            StatusPill(
-                                                text: "\(r.statusCode ?? (ok ? 200 : 500))",
-                                                color: ok ? LapwingTheme.emerald : LapwingTheme.rose
-                                            )
-                                            .frame(width: logColumnStore.width(for: statusSpec), alignment: .trailing)
-                                            .clipped()
-                                        }
+                                        .padding(.horizontal, hPad)
+                                        .padding(.vertical, 9)
+                                        .background(inspectedLog?.id == r.id ? LapwingTheme.tint50(LapwingTheme.violet500, scheme) : Color.clear)
+                                        .contentShape(Rectangle())
                                     }
-                                    .padding(.horizontal, hPad)
-                                    .padding(.vertical, 9)
-                                    .background(inspectedLog?.id == r.id ? LapwingTheme.tint50(LapwingTheme.violet500, scheme) : Color.clear)
-                                    .contentShape(Rectangle())
+                                    .buttonStyle(.plain)
+                                    Divider().background(LapwingTheme.border(scheme).opacity(0.4))
                                 }
-                                .buttonStyle(.plain)
-                                Divider().background(LapwingTheme.border(scheme).opacity(0.4))
                             }
                         }
                     }
@@ -1094,6 +1101,7 @@ struct UsageLogsView: View {
             }
         }
         .frame(height: max(220, CGFloat(min(max(displayedLogs.count, 1), 14)) * 38 + 42))
+        .clipped()
     }
 
     private var logsPaginationFooter: some View {
@@ -1155,10 +1163,9 @@ struct UsageLogsView: View {
         let ttftSpec = uCol("ttft", in: cols)
 
         return HStack(spacing: 10) {
-            ResizableColumnHeaderCell(store: statsColumnStore, spec: nameSpec, alignment: .leading) {
+            ResizableColumnHeaderCell(store: statsColumnStore, spec: nameSpec, alignment: .leading, extraWidth: extra) {
                 sortHeaderFor(tab, nameSpec.title, field: .name, flex: true, alignment: .leading)
             }
-            if extra > 0 { Spacer().frame(width: extra) }
             if statsColumnStore.isVisible(reqSpec) {
                 ResizableColumnHeaderCell(store: statsColumnStore, spec: reqSpec, alignment: .trailing) {
                     sortHeaderFor(tab, reqSpec.title, field: .requests, flex: true, alignment: .trailing)
@@ -1213,43 +1220,45 @@ struct UsageLogsView: View {
                     if sortedClients.isEmpty {
                         Text("No client metrics yet.").font(.system(size: 12.5)).foregroundStyle(LapwingTheme.mutedText(scheme)).frame(maxWidth: .infinity, minHeight: 150)
                     } else {
-                        LazyVStack(spacing: 0) {
-                            ForEach(sortedClients) { c in
-                                Button {
-                                    selectedClient = c.client
-                                    listTab = .logs
-                                    Task { await refreshData(page: 1) }
-                                } label: {
-                                    HStack(spacing: 10) {
-                                        HStack(spacing: 7) {
-                                            Image(systemName: clientSymbol(for: c.client))
-                                                .font(.system(size: 12, weight: .semibold))
-                                                .foregroundStyle(LapwingTheme.violet500)
-                                                .frame(width: 18, height: 18)
-                                            Text(c.client.isEmpty ? "Other" : c.client)
-                                                .font(.system(size: 12, weight: .semibold))
-                                                .foregroundStyle(LapwingTheme.text900(scheme))
-                                                .lineLimit(1)
+                        ScrollView(.vertical) {
+                            LazyVStack(spacing: 0) {
+                                ForEach(sortedClients) { c in
+                                    Button {
+                                        selectedClient = c.client
+                                        listTab = .logs
+                                        Task { await refreshData(page: 1) }
+                                    } label: {
+                                        HStack(spacing: 10) {
+                                            HStack(spacing: 7) {
+                                                Image(systemName: clientSymbol(for: c.client))
+                                                    .font(.system(size: 12, weight: .semibold))
+                                                    .foregroundStyle(LapwingTheme.violet500)
+                                                    .frame(width: 18, height: 18)
+                                                Text(c.client.isEmpty ? "Other" : c.client)
+                                                    .font(.system(size: 12, weight: .semibold))
+                                                    .foregroundStyle(LapwingTheme.text900(scheme))
+                                                    .lineLimit(1)
+                                            }
+                                            .frame(width: statsColumnStore.width(for: nameSpec) + extra, alignment: .leading)
+                                            .clipped()
+                                            statRowCells(
+                                                cols: cols,
+                                                requests: c.requests ?? 0,
+                                                tokens: c.totalTokens ?? 0,
+                                                cacheHit: c.cacheHitRate ?? 0,
+                                                successRate: c.successRate ?? 0,
+                                                avgTPS: c.avgTPS ?? 0,
+                                                avgTTFT: c.avgTTFTMS ?? 0
+                                            )
                                         }
-                                        .frame(width: statsColumnStore.width(for: nameSpec) + extra, alignment: .leading)
-                                        .clipped()
-                                        statRowCells(
-                                            cols: cols,
-                                            requests: c.requests ?? 0,
-                                            tokens: c.totalTokens ?? 0,
-                                            cacheHit: c.cacheHitRate ?? 0,
-                                            successRate: c.successRate ?? 0,
-                                            avgTPS: c.avgTPS ?? 0,
-                                            avgTTFT: c.avgTTFTMS ?? 0
-                                        )
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 10)
+                                        .contentShape(Rectangle())
                                     }
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 10)
-                                    .contentShape(Rectangle())
+                                    .buttonStyle(.plain)
+                                    .help(model.t("logs.tip_click_filter_client", fallback: "Filter logs for client {{name}}").replacingOccurrences(of: "{{name}}", with: c.client))
+                                    Divider().background(LapwingTheme.border(scheme).opacity(0.4))
                                 }
-                                .buttonStyle(.plain)
-                                .help(model.t("logs.tip_click_filter_client", fallback: "Filter logs for client {{name}}").replacingOccurrences(of: "{{name}}", with: c.client))
-                                Divider().background(LapwingTheme.border(scheme).opacity(0.4))
                             }
                         }
                     }
@@ -1257,7 +1266,8 @@ struct UsageLogsView: View {
                 .frame(width: w, alignment: .leading)
             }
         }
-        .frame(height: rowCount == 0 ? 190 : CGFloat(rowCount) * 40 + 42)
+        .frame(height: rowCount == 0 ? 190 : CGFloat(min(rowCount, 14)) * 40 + 42)
+        .clipped()
     }
 
     private func clientSymbol(for name: String) -> String {
@@ -1289,39 +1299,41 @@ struct UsageLogsView: View {
                     if sortedProviders.isEmpty {
                         Text("No provider metrics yet.").font(.system(size: 12.5)).foregroundStyle(LapwingTheme.mutedText(scheme)).frame(maxWidth: .infinity, minHeight: 150)
                     } else {
-                        LazyVStack(spacing: 0) {
-                            ForEach(sortedProviders) { p in
-                                Button {
-                                    selectedProvider = p.provider
-                                    listTab = .logs
-                                    Task { await refreshData(page: 1) }
-                                } label: {
-                                    HStack(spacing: 10) {
-                                        HStack(spacing: 7) {
-                                            ProviderGlyph(name: displayName(for: p.provider), type: p.provider, size: 18)
-                                            Text(displayName(for: p.provider))
-                                                .font(.system(size: 12, weight: .semibold))
-                                                .foregroundStyle(LapwingTheme.text900(scheme))
-                                                .lineLimit(1)
+                        ScrollView(.vertical) {
+                            LazyVStack(spacing: 0) {
+                                ForEach(sortedProviders) { p in
+                                    Button {
+                                        selectedProvider = p.provider
+                                        listTab = .logs
+                                        Task { await refreshData(page: 1) }
+                                    } label: {
+                                        HStack(spacing: 10) {
+                                            HStack(spacing: 7) {
+                                                ProviderGlyph(name: displayName(for: p.provider), type: p.provider, size: 18)
+                                                Text(displayName(for: p.provider))
+                                                    .font(.system(size: 12, weight: .semibold))
+                                                    .foregroundStyle(LapwingTheme.text900(scheme))
+                                                    .lineLimit(1)
+                                            }
+                                            .frame(width: statsColumnStore.width(for: nameSpec) + extra, alignment: .leading)
+                                            .clipped()
+                                            statRowCells(
+                                                cols: cols,
+                                                requests: p.requests ?? 0,
+                                                tokens: p.totalTokens ?? 0,
+                                                cacheHit: p.cacheHitRate ?? 0,
+                                                successRate: p.successRate ?? 0,
+                                                avgTPS: p.avgTPS ?? 0,
+                                                avgTTFT: p.avgTTFTMS ?? 0
+                                            )
                                         }
-                                        .frame(width: statsColumnStore.width(for: nameSpec) + extra, alignment: .leading)
-                                        .clipped()
-                                        statRowCells(
-                                            cols: cols,
-                                            requests: p.requests ?? 0,
-                                            tokens: p.totalTokens ?? 0,
-                                            cacheHit: p.cacheHitRate ?? 0,
-                                            successRate: p.successRate ?? 0,
-                                            avgTPS: p.avgTPS ?? 0,
-                                            avgTTFT: p.avgTTFTMS ?? 0
-                                        )
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 10)
+                                        .contentShape(Rectangle())
                                     }
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 10)
-                                    .contentShape(Rectangle())
+                                    .buttonStyle(.plain)
+                                    Divider().background(LapwingTheme.border(scheme).opacity(0.4))
                                 }
-                                .buttonStyle(.plain)
-                                Divider().background(LapwingTheme.border(scheme).opacity(0.4))
                             }
                         }
                     }
@@ -1329,7 +1341,8 @@ struct UsageLogsView: View {
                 .frame(width: w, alignment: .leading)
             }
         }
-        .frame(height: rowCount == 0 ? 190 : CGFloat(rowCount) * 40 + 42)
+        .frame(height: rowCount == 0 ? 190 : CGFloat(min(rowCount, 14)) * 40 + 42)
+        .clipped()
     }
 
     private var modelsTable: some View {
@@ -1349,36 +1362,38 @@ struct UsageLogsView: View {
                     if sortedModels.isEmpty {
                         Text("No model metrics yet.").font(.system(size: 12.5)).foregroundStyle(LapwingTheme.mutedText(scheme)).frame(maxWidth: .infinity, minHeight: 150)
                     } else {
-                        LazyVStack(spacing: 0) {
-                            ForEach(sortedModels) { m in
-                                Button {
-                                    selectedModel = m.model
-                                    listTab = .logs
-                                    Task { await refreshData(page: 1) }
-                                } label: {
-                                    HStack(spacing: 10) {
-                                        Text(m.model)
-                                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                                            .foregroundStyle(LapwingTheme.text900(scheme))
-                                            .lineLimit(1)
-                                            .frame(width: statsColumnStore.width(for: nameSpec) + extra, alignment: .leading)
-                                            .clipped()
-                                        statRowCells(
-                                            cols: cols,
-                                            requests: m.requests ?? 0,
-                                            tokens: m.totalTokens ?? 0,
-                                            cacheHit: m.cacheHitRate ?? 0,
-                                            successRate: m.successRate ?? 0,
-                                            avgTPS: m.avgTPS ?? 0,
-                                            avgTTFT: m.avgTTFTMS ?? 0
-                                        )
+                        ScrollView(.vertical) {
+                            LazyVStack(spacing: 0) {
+                                ForEach(sortedModels) { m in
+                                    Button {
+                                        selectedModel = m.model
+                                        listTab = .logs
+                                        Task { await refreshData(page: 1) }
+                                    } label: {
+                                        HStack(spacing: 10) {
+                                            Text(m.model)
+                                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                                .foregroundStyle(LapwingTheme.text900(scheme))
+                                                .lineLimit(1)
+                                                .frame(width: statsColumnStore.width(for: nameSpec) + extra, alignment: .leading)
+                                                .clipped()
+                                            statRowCells(
+                                                cols: cols,
+                                                requests: m.requests ?? 0,
+                                                tokens: m.totalTokens ?? 0,
+                                                cacheHit: m.cacheHitRate ?? 0,
+                                                successRate: m.successRate ?? 0,
+                                                avgTPS: m.avgTPS ?? 0,
+                                                avgTTFT: m.avgTTFTMS ?? 0
+                                            )
+                                        }
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 10)
+                                        .contentShape(Rectangle())
                                     }
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 10)
-                                    .contentShape(Rectangle())
+                                    .buttonStyle(.plain)
+                                    Divider().background(LapwingTheme.border(scheme).opacity(0.4))
                                 }
-                                .buttonStyle(.plain)
-                                Divider().background(LapwingTheme.border(scheme).opacity(0.4))
                             }
                         }
                     }
@@ -1386,7 +1401,8 @@ struct UsageLogsView: View {
                 .frame(width: w, alignment: .leading)
             }
         }
-        .frame(height: rowCount == 0 ? 190 : CGFloat(rowCount) * 40 + 42)
+        .frame(height: rowCount == 0 ? 190 : CGFloat(min(rowCount, 14)) * 40 + 42)
+        .clipped()
     }
 
     @ViewBuilder

@@ -4,6 +4,7 @@ import SwiftUI
 struct ContentView: View {
     @EnvironmentObject private var model: DashboardModel
     @Environment(\.colorScheme) private var scheme
+    @State private var visitedTabs: Set<DashboardTab> = [.overview]
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -38,6 +39,13 @@ struct ContentView: View {
         .background(LapwingTheme.canvas(scheme))
         .animation(.easeOut(duration: 0.16), value: model.errorMessage != nil)
         .animation(.easeOut(duration: 0.16), value: model.statusMessage != nil)
+        .onAppear {
+            visitedTabs.insert(model.selectedTab)
+        }
+        .onChange(of: model.selectedTab) { _, next in
+            visitedTabs.insert(next)
+            Task { await model.ensureTabLoaded(next) }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .lapwingOpenSettings)) { _ in
             model.selectedTab = .settings
         }
@@ -48,19 +56,46 @@ struct ContentView: View {
         }
     }
 
+    /// Lazy-mount each tab only when first visited, then keep it alive so
+    /// switching back is instantaneous with preserved state and zero re-fetches.
     @ViewBuilder
     private var detailView: some View {
-        switch model.selectedTab {
-        case .overview: OverviewView()
-        case .providers: ProvidersView()
-        case .models: ModelsView()
-        case .routes: RoutesView()
-        case .agents: AgentsView()
-        case .mcp: MCPView()
-        case .skills: SkillsView()
-        case .logs: UsageLogsView()
-        case .playground: PlaygroundView()
-        case .settings: SettingsView()
+        ZStack {
+            tabContent(.overview)
+            tabContent(.providers)
+            tabContent(.models)
+            tabContent(.routes)
+            tabContent(.agents)
+            tabContent(.mcp)
+            tabContent(.skills)
+            tabContent(.logs)
+            tabContent(.playground)
+            tabContent(.settings)
+        }
+    }
+
+    @ViewBuilder
+    private func tabContent(_ tab: DashboardTab) -> some View {
+        if visitedTabs.contains(tab) {
+            let active = model.selectedTab == tab
+            Group {
+                switch tab {
+                case .overview: OverviewView()
+                case .providers: ProvidersView()
+                case .models: ModelsView()
+                case .routes: RoutesView()
+                case .agents: AgentsView()
+                case .mcp: MCPView()
+                case .skills: SkillsView()
+                case .logs: UsageLogsView()
+                case .playground: PlaygroundView()
+                case .settings: SettingsView()
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .opacity(active ? 1 : 0)
+            .allowsHitTesting(active)
+            .accessibilityHidden(!active)
         }
     }
 }
