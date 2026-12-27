@@ -20,11 +20,29 @@ private struct SkillCellDTO: Codable, Sendable {
     let path: String?
     let isSource: Bool?
     let isCopy: Bool?
+    let dependents: [String]?
 
     enum CodingKeys: String, CodingKey {
-        case present, kind, target, broken, path
+        case present, kind, target, broken, path, dependents
         case isSource = "is_source"
         case isCopy = "is_copy"
+    }
+}
+
+private struct SkillOriginDTO: Codable, Sendable {
+    let type: String?
+    let repo: String?
+    let ref: String?
+    let subpath: String?
+    let localPath: String?
+    let installedAt: Int64?
+    let updatedAt: Int64?
+
+    enum CodingKeys: String, CodingKey {
+        case type, repo, ref, subpath
+        case localPath = "local_path"
+        case installedAt = "installed_at"
+        case updatedAt = "updated_at"
     }
 }
 
@@ -35,10 +53,11 @@ private struct SkillRowDTO: Codable, Identifiable, Sendable {
     let source: String?
     let managedBy: String?
     let builtin: Bool?
+    let origin: SkillOriginDTO?
     let cells: [String: SkillCellDTO]?
 
     enum CodingKeys: String, CodingKey {
-        case name, description, source, builtin, cells
+        case name, description, source, builtin, origin, cells
         case managedBy = "managed_by"
     }
 }
@@ -71,13 +90,39 @@ private struct SkillSearchHitDTO: Codable, Identifiable, Sendable {
 }
 
 private struct SkillPreviewItemDTO: Codable, Identifiable, Sendable {
-    var id: String { name }
+    var id: String { selectionKey }
     let name: String
     let description: String?
+    let subpath: String?
+    let fileCount: Int?
+    let alreadyInstalled: Bool?
+
+    var selectionKey: String {
+        if let subpath, !subpath.isEmpty { return subpath }
+        return name
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case name, description, subpath
+        case fileCount = "file_count"
+        case alreadyInstalled = "already_installed"
+    }
 }
 
 private struct SkillPreviewResponseDTO: Codable, Sendable {
     let skills: [SkillPreviewItemDTO]?
+}
+
+private struct SkillInstallResponseDTO: Codable, Sendable {
+    let ok: Bool?
+    let installed: [String]?
+    let skipped: [String]?
+    let agentErrors: [String: String]?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, installed, skipped
+        case agentErrors = "agent_errors"
+    }
 }
 
 struct SkillsView: View {
@@ -109,6 +154,22 @@ struct SkillsView: View {
     @State private var previewSkillsList: [SkillPreviewItemDTO] = []
     @State private var selectedPreviewNames: Set<String> = []
     @State private var unlinkConfirmTarget: (name: String, agentID: String)?
+    @State private var relinkConfirmTarget: (name: String, agentID: String)?
+    @StateObject private var columnStore = TableColumnStore(tableID: "skills_matrix")
+
+    private var matrixColumns: [TableColumnSpec] {
+        var cols: [TableColumnSpec] = [
+            TableColumnSpec(id: "skill", title: model.t("skills.col_skill", fallback: "Skill"), defaultWidth: 280, minWidth: 180, maxWidth: 640, hideable: false),
+        ]
+        for col in agentColumns {
+            cols.append(TableColumnSpec(id: "agent.\(col.id)", title: col.name, defaultWidth: 88, minWidth: 62, maxWidth: 200))
+        }
+        return cols
+    }
+
+    private func sCol(_ id: String, in cols: [TableColumnSpec]) -> TableColumnSpec {
+        cols.first(where: { $0.id == id }) ?? cols[0]
+    }
 
     private static let defaultAgents: [SkillAgentColumn] = [
         .init(id: "codex", name: "Codex", dir: "~/.codex/skills", detected: false),
@@ -190,6 +251,25 @@ struct SkillsView: View {
                             Task { await toggleSkillCell(name: unlink.name, agentID: unlink.agentID, enable: false, confirm: true) }
                         },
                         onCancel: { unlinkConfirmTarget = nil }
+                    )
+                }
+            }
+
+            if let relink = relinkConfirmTarget {
+                CenteredModal(width: 440, onClose: { relinkConfirmTarget = nil }) {
+                    ConfirmDialogView(
+                        title: model.t("skills.relink_confirm_title", fallback: "Replace copy with symlink?"),
+                        subtitle: "\(relink.name) · \(relink.agentID)",
+                        description: model.t("skills.relink_confirm_desc", fallback: "This will replace the standalone copy in \(relink.agentID)'s skills folder with a symlink pointing to the shared source folder.").replacingOccurrences(of: "{{name}}", with: relink.name).replacingOccurrences(of: "{{agent}}", with: relink.agentID),
+                        icon: "link.badge.plus",
+                        confirmLabel: model.t("skills.relink_confirm_btn", fallback: "Replace & Link"),
+                        cancelLabel: model.t("common.cancel", fallback: "Cancel"),
+                        variant: .warning,
+                        onConfirm: {
+                            relinkConfirmTarget = nil
+                            Task { await relinkSkillCell(name: relink.name, agentID: relink.agentID) }
+                        },
+                        onCancel: { relinkConfirmTarget = nil }
                     )
                 }
             }
@@ -333,51 +413,75 @@ struct SkillsView: View {
 
             Divider().background(LapwingTheme.borderSubtle(scheme))
 
-            // Table Header
-            HStack(spacing: 0) {
-                Text(model.t("skills.col_skill", fallback: "Skill"))
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(LapwingTheme.mutedText(scheme))
-                    .frame(minWidth: 260, maxWidth: .infinity, alignment: .leading)
+            // Table Header + Rows (resizable, horizontally scrollable, right-click column menu)
+            let cols = matrixColumns
+            let skillSpec = sCol("skill", in: cols)
+            let contentWidth = columnStore.totalWidth(for: cols, spacing: 0, horizontalPadding: 18)
 
-                ForEach(agentColumns) { col in
-                    VStack(spacing: 1) {
-                        Text(col.name)
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(LapwingTheme.text900(scheme))
-                            .lineLimit(1)
-                        if col.detected != true {
-                            Text(model.t("skills.undetected", fallback: "Not detected"))
-                                .font(.system(size: 9.5))
-                                .foregroundStyle(LapwingTheme.mutedText(scheme))
-                                .lineLimit(1)
+            GeometryReader { geo in
+                let tableWidth = max(geo.size.width, contentWidth)
+                let extra = max(0, tableWidth - contentWidth)
+                ScrollView(.horizontal, showsIndicators: contentWidth > geo.size.width) {
+                    VStack(spacing: 0) {
+                        HStack(spacing: 0) {
+                            ResizableColumnHeaderCell(store: columnStore, spec: skillSpec, alignment: .leading) {
+                                Text(skillSpec.title)
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(LapwingTheme.mutedText(scheme))
+                                    .lineLimit(1)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            if extra > 0 { Spacer().frame(width: extra) }
+
+                            ForEach(agentColumns) { col in
+                                let spec = sCol("agent.\(col.id)", in: cols)
+                                if columnStore.isVisible(spec) {
+                                    ResizableColumnHeaderCell(store: columnStore, spec: spec, alignment: .center) {
+                                        VStack(spacing: 1) {
+                                            Text(col.name)
+                                                .font(.system(size: 11, weight: .bold))
+                                                .foregroundStyle(LapwingTheme.text900(scheme))
+                                                .lineLimit(1)
+                                            if col.detected != true {
+                                                Text(model.t("skills.undetected", fallback: "Not detected"))
+                                                    .font(.system(size: 9.5))
+                                                    .foregroundStyle(LapwingTheme.mutedText(scheme))
+                                                    .lineLimit(1)
+                                            }
+                                        }
+                                        .frame(maxWidth: .infinity)
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 10)
+                        .background(LapwingTheme.surface(scheme).opacity(0.45))
+                        .columnVisibilityMenu(store: columnStore, columns: cols)
+
+                        Divider().background(LapwingTheme.borderSubtle(scheme))
+
+                        if filteredSkills.isEmpty {
+                            VStack(spacing: 8) {
+                                Text(model.t("skills.empty_title", fallback: "No skills found"))
+                                    .font(.system(size: 13, weight: .semibold))
+                                Text(model.t("skills.empty_desc", fallback: "Install a skill from the Registry, GitHub, or a local folder."))
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(LapwingTheme.mutedText(scheme))
+                            }
+                            .padding(.vertical, 28)
+                            .frame(maxWidth: .infinity)
+                        } else {
+                            ForEach(filteredSkills) { skill in
+                                skillRow(skill, cols: cols, extraSkillWidth: extra)
+                                Divider().background(LapwingTheme.borderSubtle(scheme))
+                            }
                         }
                     }
-                    .frame(width: 84)
+                    .frame(width: tableWidth, alignment: .leading)
                 }
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 10)
-            .background(LapwingTheme.surface(scheme).opacity(0.45))
-
-            Divider().background(LapwingTheme.borderSubtle(scheme))
-
-            if filteredSkills.isEmpty {
-                VStack(spacing: 8) {
-                    Text(model.t("skills.empty_title", fallback: "No skills found"))
-                        .font(.system(size: 13, weight: .semibold))
-                    Text(model.t("skills.empty_desc", fallback: "Install a skill from the Registry, GitHub, or a local folder."))
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(LapwingTheme.mutedText(scheme))
-                }
-                .padding(.vertical, 28)
-                .frame(maxWidth: .infinity)
-            } else {
-                ForEach(filteredSkills) { skill in
-                    skillRow(skill)
-                    Divider().background(LapwingTheme.borderSubtle(scheme))
-                }
-            }
+            .frame(height: 52 + CGFloat(filteredSkills.isEmpty ? 92 : filteredSkills.count * 72))
 
             // Footer Legend
             HStack(spacing: 16) {
@@ -396,8 +500,9 @@ struct SkillsView: View {
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
-    private func skillRow(_ skill: SkillRowDTO) -> some View {
+    private func skillRow(_ skill: SkillRowDTO, cols: [TableColumnSpec], extraSkillWidth: CGFloat) -> some View {
         let isBuiltin = skill.builtin == true
+        let skillSpec = sCol("skill", in: cols)
         return HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 7) {
@@ -416,11 +521,13 @@ struct SkillsView: View {
 
                     Spacer(minLength: 4)
 
-                    if !isBuiltin {
-                        Button(model.t("skills.update_btn", fallback: "Update")) { Task { await updateSkill(skill.name) } }
-                            .buttonStyle(.plain)
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(LapwingTheme.text700(scheme))
+                    if !isBuiltin && skill.managedBy == "lapwing" {
+                        if skill.origin?.type == "github" {
+                            Button(model.t("skills.update_btn", fallback: "Update")) { Task { await updateSkill(skill.name) } }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(LapwingTheme.text700(scheme))
+                        }
                         Button(model.t("skills.uninstall_btn", fallback: "Uninstall")) { uninstallTarget = skill }
                             .buttonStyle(.plain)
                             .font(.system(size: 10.5, weight: .semibold))
@@ -442,57 +549,70 @@ struct SkillsView: View {
                 }
             }
             .padding(.trailing, 12)
-            .frame(minWidth: 260, maxWidth: .infinity, alignment: .leading)
+            .frame(width: columnStore.width(for: skillSpec) + extraSkillWidth, alignment: .leading)
+            .clipped()
 
             ForEach(agentColumns) { col in
-                let cell = skill.cells?[col.id]
-                let present = cell?.present ?? false
-                let broken = cell?.broken ?? false
-                let isCopy = cell?.isCopy ?? false
-                let isSource = cell?.isSource ?? false
+                let spec = sCol("agent.\(col.id)", in: cols)
+                if columnStore.isVisible(spec) {
+                    let cell = skill.cells?[col.id]
+                    let present = cell?.present ?? false
+                    let broken = cell?.broken ?? false
+                    let isCopy = cell?.isCopy ?? false
+                    let isSource = cell?.isSource ?? false
+                    let hasSource = !(skill.source ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    let tooltip = skillCellTooltip(cell: cell, hasSource: hasSource)
 
-                VStack(spacing: 2) {
-                    LapwingSwitch(
-                        isOn: Binding(
-                            get: { present },
-                            set: { on in
-                                if !on && (isSource || isCopy) {
-                                    unlinkConfirmTarget = (skill.name, col.id)
-                                } else {
-                                    Task { await toggleSkillCell(name: skill.name, agentID: col.id, enable: on) }
+                    VStack(spacing: 2) {
+                        LapwingSwitch(
+                            isOn: Binding(
+                                get: { present },
+                                set: { on in
+                                    if !on && (isSource || isCopy) {
+                                        unlinkConfirmTarget = (skill.name, col.id)
+                                    } else {
+                                        Task { await toggleSkillCell(name: skill.name, agentID: col.id, enable: on) }
+                                    }
                                 }
+                            ),
+                            activeColor: broken ? LapwingTheme.rose : (isCopy ? LapwingTheme.amber : LapwingTheme.emerald),
+                            disabled: busyCellKey == "\(skill.name):\(col.id)",
+                            width: 32,
+                            height: 18
+                        )
+                        if broken {
+                            Button(model.t("skills.kind_broken_fix", fallback: "broken · Fix")) {
+                                Task { await relinkSkillCell(name: skill.name, agentID: col.id) }
                             }
-                        ),
-                        activeColor: broken ? LapwingTheme.rose : (isCopy ? LapwingTheme.amber : LapwingTheme.emerald),
-                        disabled: busyCellKey == "\(skill.name):\(col.id)",
-                        width: 32,
-                        height: 18
-                    )
-                    if broken {
-                        Button(model.t("skills.kind_broken_fix", fallback: "broken · Fix")) {
-                            Task { await relinkSkillCell(name: skill.name, agentID: col.id) }
-                        }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.rose, scheme))
-                    } else if isCopy {
-                        Button(model.t("skills.kind_copy_fix", fallback: "copy · Fix")) {
-                            Task { await relinkSkillCell(name: skill.name, agentID: col.id) }
-                        }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.amber, scheme))
-                    } else if isSource {
-                        Text(model.t("skills.kind_source", fallback: "source"))
+                            .buttonStyle(.plain)
                             .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(LapwingTheme.violetSoft)
-                    } else if present {
-                        Text(model.t("skills.kind_link", fallback: "link"))
+                            .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.rose, scheme))
+                            .disabled(!hasSource)
+                            .opacity(hasSource ? 1.0 : 0.45)
+                            .help(hasSource ? tooltip : "No source folder available to relink")
+                        } else if isCopy {
+                            Button(model.t("skills.kind_copy_fix", fallback: "copy · Fix")) {
+                                relinkConfirmTarget = (skill.name, col.id)
+                            }
+                            .buttonStyle(.plain)
                             .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(LapwingTheme.mutedText(scheme))
+                            .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.amber, scheme))
+                            .disabled(!hasSource)
+                            .opacity(hasSource ? 1.0 : 0.45)
+                        } else if isSource {
+                            Text(model.t("skills.kind_source", fallback: "source"))
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(LapwingTheme.violetSoft)
+                        } else if present {
+                            Text(model.t("skills.kind_link", fallback: "link"))
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(LapwingTheme.mutedText(scheme))
+                        }
                     }
+                    .frame(width: columnStore.width(for: spec))
+                    .clipped()
+                    .help(tooltip)
                 }
-                .frame(width: 84)
             }
         }
         .padding(.horizontal, 18)
@@ -723,23 +843,40 @@ struct SkillsView: View {
                                         .font(.system(size: 11.5, weight: .semibold))
                                     Spacer()
                                     Button(model.t("skills.btn_select_all", fallback: "Select all")) {
-                                        selectedPreviewNames = Set(previewSkillsList.map(\.name))
+                                        selectedPreviewNames = Set(previewSkillsList.map(\.selectionKey))
                                     }
                                     .buttonStyle(.plain)
                                     .font(.system(size: 10.5, weight: .semibold))
                                     .foregroundStyle(LapwingTheme.violetSoft)
                                 }
                                 ForEach(previewSkillsList) { item in
-                                    let on = selectedPreviewNames.contains(item.name)
+                                    let selKey = item.selectionKey
+                                    let on = selectedPreviewNames.contains(selKey)
                                     HStack(alignment: .top, spacing: 8) {
                                         LapwingCheckbox(checked: Binding(
                                             get: { on },
                                             set: { v in
-                                                if v { selectedPreviewNames.insert(item.name) } else { selectedPreviewNames.remove(item.name) }
+                                                if v { selectedPreviewNames.insert(selKey) } else { selectedPreviewNames.remove(selKey) }
                                             }
                                         ))
-                                        VStack(alignment: .leading, spacing: 1) {
-                                            Text(item.name).font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            HStack(spacing: 6) {
+                                                Text(item.name).font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                                if let fc = item.fileCount, fc > 0 {
+                                                    Text("\(fc) files")
+                                                        .font(.system(size: 9.5, design: .monospaced))
+                                                        .foregroundStyle(LapwingTheme.mutedText(scheme))
+                                                }
+                                                if item.alreadyInstalled == true {
+                                                    StatusPill(text: model.t("skills.badge_installed", fallback: "Installed"), color: LapwingTheme.amber)
+                                                }
+                                            }
+                                            if let sub = item.subpath, !sub.isEmpty, sub != item.name {
+                                                Text(sub)
+                                                    .font(.system(size: 10, design: .monospaced))
+                                                    .foregroundStyle(LapwingTheme.mutedText(scheme).opacity(0.85))
+                                                    .lineLimit(1)
+                                            }
                                             if let desc = item.description, !desc.isEmpty {
                                                 Text(desc).font(.system(size: 10.5)).foregroundStyle(LapwingTheme.mutedText(scheme)).lineLimit(2)
                                             }
@@ -803,7 +940,7 @@ struct SkillsView: View {
                             Task { await installFromSource(type: "github", repo: githubRepo) }
                         }
                         .buttonStyle(PrimaryVioletButtonStyle())
-                        .disabled(installing || githubRepo.trimmingCharacters(in: .whitespaces).isEmpty)
+                        .disabled(installing || githubRepo.trimmingCharacters(in: .whitespaces).isEmpty || (!previewSkillsList.isEmpty && selectedPreviewNames.isEmpty))
                     } else if installTab == "local" {
                         Button(previewing ? model.t("common.loading", fallback: "Previewing…") : model.t("skills.scan_btn", fallback: "Preview")) {
                             Task { await previewSource(type: localMode, input: localPath) }
@@ -815,7 +952,7 @@ struct SkillsView: View {
                             Task { await installFromSource(type: localMode, repo: localPath) }
                         }
                         .buttonStyle(PrimaryVioletButtonStyle())
-                        .disabled(installing || localPath.trimmingCharacters(in: .whitespaces).isEmpty)
+                        .disabled(installing || localPath.trimmingCharacters(in: .whitespaces).isEmpty || (!previewSkillsList.isEmpty && selectedPreviewNames.isEmpty))
                     }
                 }
                 .padding(.horizontal, 20).padding(.vertical, 12)
@@ -907,7 +1044,11 @@ struct SkillsView: View {
             let decoded = try JSONDecoder().decode(SkillPreviewResponseDTO.self, from: data)
             let list = decoded.skills ?? []
             previewSkillsList = list
-            selectedPreviewNames = Set(list.map(\.name))
+            if list.count <= 3 {
+                selectedPreviewNames = Set(list.filter { $0.alreadyInstalled != true }.map(\.selectionKey))
+            } else {
+                selectedPreviewNames = []
+            }
             showToast(.success, "Found \(list.count) skill\(list.count == 1 ? "" : "s")")
         } catch {
             showToast(.error, error.localizedDescription)
@@ -950,6 +1091,34 @@ struct SkillsView: View {
         }
     }
 
+    private func skillCellTooltip(cell: SkillCellDTO?, hasSource: Bool) -> String {
+        var lines: [String] = []
+        if let path = cell?.path, !path.isEmpty {
+            lines.append("Path: \(LapwingTheme.shortenHomePath(path))")
+        }
+        if let target = cell?.target, !target.isEmpty {
+            lines.append("Target: \(LapwingTheme.shortenHomePath(target))")
+        }
+        if let deps = cell?.dependents, !deps.isEmpty {
+            lines.append("Dependents: \(deps.joined(separator: ", "))")
+        }
+        if cell?.broken == true && !hasSource {
+            lines.append("No source folder available to relink")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private func parseAPIError(from data: Data) -> String? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            let raw = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return raw?.isEmpty == false ? raw : nil
+        }
+        if let msg = obj["message"] as? String, !msg.isEmpty { return msg }
+        if let err = obj["error"] as? String, !err.isEmpty { return err }
+        if let nested = obj["error"] as? [String: Any], let msg = nested["message"] as? String, !msg.isEmpty { return msg }
+        return nil
+    }
+
     private func installFromSource(type: String, repo: String) async {
         let trimmed = repo.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -957,26 +1126,52 @@ struct SkillsView: View {
         defer { installing = false }
         do {
             let sel = previewSkillsList.isEmpty ? [] : Array(selectedPreviewNames)
+            let data: Data
             if type == "zip" {
-                _ = try await model.admin.installSkillsZip(
+                data = try await model.admin.installSkillsZip(
                     fileURL: URL(fileURLWithPath: trimmed),
                     selected: sel,
                     agents: Array(installAgents),
                     overwrite: overwriteExisting
                 )
             } else {
-                _ = try await model.admin.installSkill(
-                    sourceType: type == "folder" ? "local" : type,
-                    input: trimmed,
-                    selected: sel,
-                    agents: Array(installAgents),
-                    overwrite: overwriteExisting
-                )
+                let req = try makeRequest(method: "POST", path: "/api/skills/install", body: [
+                    "source_type": type == "folder" ? "local" : type,
+                    "input": trimmed,
+                    "selected": sel,
+                    "agents": Array(installAgents),
+                    "overwrite": overwriteExisting
+                ])
+                let (respData, resp) = try await URLSession.shared.data(for: req)
+                if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                    showToast(.error, parseAPIError(from: respData) ?? "Install failed (HTTP \(http.statusCode))")
+                    return
+                }
+                data = respData
             }
+            let result = try? JSONDecoder().decode(SkillInstallResponseDTO.self, from: data)
+            let installed = result?.installed ?? []
+            let skipped = result?.skipped ?? []
+            let agentErrors = result?.agentErrors ?? [:]
             previewSkillsList = []
             selectedPreviewNames = []
             showInstallDrawer = false
-            showToast(.success, "Installed skill from \(trimmed)")
+            if !agentErrors.isEmpty {
+                let errSummary = agentErrors.keys.sorted().map { "\($0): \(agentErrors[$0] ?? "")" }.joined(separator: "; ")
+                var parts: [String] = []
+                if !installed.isEmpty { parts.append("Installed \(installed.count)") }
+                if !skipped.isEmpty { parts.append("skipped \(skipped.count)") }
+                parts.append("agent errors: \(errSummary)")
+                showToast(installed.isEmpty ? .error : .info, parts.joined(separator: " · "))
+            } else if !skipped.isEmpty && installed.isEmpty {
+                showToast(.info, "Skipped \(skipped.count) existing skill\(skipped.count == 1 ? "" : "s") (\(skipped.joined(separator: ", ")))")
+            } else if !skipped.isEmpty {
+                showToast(.info, "Installed \(installed.count), skipped \(skipped.count) (\(skipped.joined(separator: ", ")))")
+            } else if !installed.isEmpty {
+                showToast(.success, "Installed \(installed.count) skill\(installed.count == 1 ? "" : "s"): \(installed.joined(separator: ", "))")
+            } else {
+                showToast(.info, "No skills were installed")
+            }
             await loadSkills()
         } catch {
             showToast(.error, error.localizedDescription)

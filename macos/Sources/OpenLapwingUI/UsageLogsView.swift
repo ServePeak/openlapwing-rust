@@ -62,6 +62,39 @@ struct UsageLogsView: View {
     @State private var providerSortDesc = true
     @State private var modelSortField: SortField = .requests
     @State private var modelSortDesc = true
+    @StateObject private var logColumnStore = TableColumnStore(tableID: "usage_logs")
+    @StateObject private var statsColumnStore = TableColumnStore(tableID: "usage_stats")
+
+    private var logColumns: [TableColumnSpec] {
+        [
+            TableColumnSpec(id: "time", title: model.t("logs.col_time", fallback: "Time"), defaultWidth: 68, minWidth: 52, maxWidth: 180),
+            TableColumnSpec(id: "app", title: model.t("logs.col_app", fallback: "App"), defaultWidth: 128, minWidth: 72, maxWidth: 280),
+            TableColumnSpec(id: "provider", title: model.t("logs.col_provider", fallback: "Provider"), defaultWidth: 158, minWidth: 80, maxWidth: 340),
+            TableColumnSpec(id: "model", title: model.t("logs.col_model", fallback: "Model"), defaultWidth: 210, minWidth: 120, maxWidth: 600, hideable: false),
+            TableColumnSpec(id: "input", title: model.t("logs.col_uncached_input", fallback: "New Input"), defaultWidth: 76, minWidth: 54, maxWidth: 160),
+            TableColumnSpec(id: "output", title: model.t("logs.col_output", fallback: "Output"), defaultWidth: 66, minWidth: 50, maxWidth: 160),
+            TableColumnSpec(id: "cache", title: model.t("logs.col_cached_hit", fallback: "Cache Hit"), defaultWidth: 74, minWidth: 54, maxWidth: 160),
+            TableColumnSpec(id: "speed", title: model.t("logs.col_speed", fallback: "Speed"), defaultWidth: 90, minWidth: 60, maxWidth: 180),
+            TableColumnSpec(id: "ttft", title: model.t("logs.col_ttft", fallback: "TTFT"), defaultWidth: 70, minWidth: 52, maxWidth: 160),
+            TableColumnSpec(id: "status", title: model.t("logs.col_status", fallback: "Status"), defaultWidth: 66, minWidth: 52, maxWidth: 140),
+        ]
+    }
+
+    private func statsColumns(nameTitle: String) -> [TableColumnSpec] {
+        [
+            TableColumnSpec(id: "name", title: nameTitle, defaultWidth: 260, minWidth: 120, maxWidth: 600, hideable: false),
+            TableColumnSpec(id: "requests", title: model.t("overview.tab_requests", fallback: "Requests"), defaultWidth: 90, minWidth: 64, maxWidth: 200),
+            TableColumnSpec(id: "tokens", title: model.t("overview.tab_tokens", fallback: "Total Tokens"), defaultWidth: 102, minWidth: 72, maxWidth: 220),
+            TableColumnSpec(id: "cache", title: model.t("logs.col_cached_hit", fallback: "Cache Hit"), defaultWidth: 88, minWidth: 64, maxWidth: 180),
+            TableColumnSpec(id: "success", title: model.t("logs.kpi_success_rate", fallback: "Success Rate"), defaultWidth: 100, minWidth: 72, maxWidth: 200),
+            TableColumnSpec(id: "speed", title: model.t("logs.col_speed", fallback: "Avg Speed"), defaultWidth: 100, minWidth: 68, maxWidth: 200),
+            TableColumnSpec(id: "ttft", title: model.t("logs.col_ttft", fallback: "Avg TTFT"), defaultWidth: 86, minWidth: 64, maxWidth: 180),
+        ]
+    }
+
+    private func uCol(_ id: String, in cols: [TableColumnSpec]) -> TableColumnSpec {
+        cols.first(where: { $0.id == id }) ?? cols[0]
+    }
 
     // Drawer & confirm modal
     @State private var inspectedLog: RequestMetric? = nil
@@ -99,16 +132,29 @@ struct UsageLogsView: View {
         model.logsAnalytics?.filters?.models ?? []
     }
 
+    private var dynamicStatusCodes: [Int] {
+        (model.logsAnalytics?.filters?.statusCodes ?? [])
+            .filter { $0 > 0 }
+            .sorted()
+    }
+
+    private var resolvedStatusParams: (status: String?, statusCode: String?) {
+        switch selectedStatus {
+        case "all", "":
+            return (nil, nil)
+        case "success", "failed", "error":
+            return (selectedStatus, nil)
+        default:
+            return (nil, selectedStatus)
+        }
+    }
+
     private var hasActiveFilters: Bool {
         selectedClient != "all" || selectedProvider != "all" || selectedModel != "all" || selectedStatus != "all" || selectedModality != "all" || !debouncedSearch.isEmpty || range != "today"
     }
 
     private var displayedLogs: [RequestMetric] {
-        if selectedModality == "all" { return model.logs }
-        return model.logs.filter { r in
-            let mod = (r.modality ?? "chat").lowercased()
-            return mod == selectedModality
-        }
+        model.logs
     }
 
     private var sortedClients: [ClientUsageStat] {
@@ -241,7 +287,7 @@ struct UsageLogsView: View {
                 try? await Task.sleep(nanoseconds: 300_000_000)
                 if !Task.isCancelled {
                     debouncedSearch = newVal
-                    await loadLogsOnly(page: 1)
+                    await refreshData(page: 1)
                 }
             }
         }
@@ -424,7 +470,7 @@ struct UsageLogsView: View {
                         title: model.t("logs.kpi_success_rate", fallback: "Success Rate"),
                         value: String(format: "%.1f%%", succRate),
                         sub: (avgTTFT > 0 || avgTPS > 0)
-                            ? String(format: "TTFT ≈%.0f ms · ≈%.0f tok/s", avgTTFT, avgTPS)
+                            ? "TTFT ≈\(formatCompactMS(Int(avgTTFT.rounded()))) · ≈\(Int(avgTPS.rounded())) tok/s"
                             : model.t("logs.kpi_success_sub", fallback: "\(okReq) / \(totalReq) succeeded").replacingOccurrences(of: "{{ok}}", with: "\(okReq)").replacingOccurrences(of: "{{total}}", with: "\(totalReq)"),
                         info: nil
                     )
@@ -570,11 +616,13 @@ struct UsageLogsView: View {
         }
     }
 
-    private func breakdownRow(_ label: String, _ value: Int) -> some View {
+    private func breakdownRow(_ label: String, _ value: Int, compact: Bool = false) -> some View {
         HStack {
             Text(label).font(.system(size: 11)).foregroundStyle(LapwingTheme.mutedText(scheme))
             Spacer()
-            Text("\(value.formatted())").font(.system(size: 11, weight: .semibold, design: .monospaced))
+            Text(compact ? LapwingTheme.formatCompact(value) : "\(value.formatted())")
+                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                .help("\(value.formatted())")
         }
     }
 
@@ -687,6 +735,9 @@ struct UsageLogsView: View {
                 .font(.system(size: 10.5, design: .monospaced))
             Text("\(LapwingTheme.formatCompact(pt.tokens ?? 0)) tok")
                 .font(.system(size: 10.5, design: .monospaced))
+            Text(String(format: "%.1f%% cache", pt.cacheHitRate ?? 0))
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.sky, scheme))
             Text(String(format: "%.1f%% ok", pt.successRate ?? 0))
                 .font(.system(size: 10.5, design: .monospaced))
                 .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.emerald, scheme))
@@ -728,7 +779,7 @@ struct UsageLogsView: View {
                                 Button {
                                     searchText = ""
                                     debouncedSearch = ""
-                                    Task { await loadLogsOnly(page: 1) }
+                                    Task { await refreshData(page: 1) }
                                 } label: {
                                     Image(systemName: "xmark.circle.fill")
                                         .font(.system(size: 11.5))
@@ -747,24 +798,39 @@ struct UsageLogsView: View {
                             Text(model.t("logs.status_filter_all", fallback: "All Status Codes")).tag("all")
                             Text(model.t("logs.status_filter_2xx", fallback: "2xx Success")).tag("2xx")
                             Text(model.t("logs.status_filter_error", fallback: "Errors")).tag("error")
-                            Text("429 Rate Limit").tag("429")
-                            Text("5xx Server Error").tag("500")
+                            if dynamicStatusCodes.isEmpty {
+                                Text("429 Rate Limit").tag("429")
+                                Text("500 Server Error").tag("500")
+                            } else {
+                                ForEach(dynamicStatusCodes, id: \.self) { code in
+                                    Text("HTTP \(code)").tag("\(code)")
+                                }
+                                if !["all", "2xx", "error", "success", "failed"].contains(selectedStatus),
+                                   !dynamicStatusCodes.map(String.init).contains(selectedStatus) {
+                                    Text("HTTP \(selectedStatus)").tag(selectedStatus)
+                                }
+                            }
                         }
                         .labelsHidden()
                         .frame(width: 145)
                         .onChange(of: selectedStatus) { _, _ in
-                            Task { await loadLogsOnly(page: 1) }
+                            Task { await refreshData(page: 1) }
                         }
 
                         Picker("", selection: $selectedModality) {
                             Text(model.t("multimodal.mod_all", fallback: "All")).tag("all")
                             Text(model.t("multimodal.mod_chat", fallback: "Chat")).tag("chat")
                             Text(model.t("multimodal.tab_image", fallback: "Image")).tag("image")
-                            Text(model.t("multimodal.tab_audio", fallback: "Audio")).tag("audio")
+                            Text(model.t("multimodal.sub_tts", fallback: "TTS")).tag("audio_tts")
+                            Text(model.t("multimodal.sub_stt", fallback: "STT")).tag("audio_stt")
+                            Text(model.t("multimodal.sub_music", fallback: "Music")).tag("music")
                             Text(model.t("multimodal.tab_video", fallback: "Video")).tag("video")
                         }
                         .labelsHidden()
-                        .frame(width: 90)
+                        .frame(width: 105)
+                        .onChange(of: selectedModality) { _, _ in
+                            Task { await refreshData(page: 1) }
+                        }
                     }
 
                     Button {
@@ -824,27 +890,83 @@ struct UsageLogsView: View {
     // MARK: - Request Logs 10-Column Table
 
     private var logsTable: some View {
-        GeometryReader { geo in
-            let w = max(geo.size.width, 980)
-            ScrollView(.horizontal, showsIndicators: geo.size.width < 980) {
+        let cols = logColumns
+        let spacing: CGFloat = 8
+        let hPad: CGFloat = 14
+        let contentWidth = logColumnStore.totalWidth(for: cols, spacing: spacing, horizontalPadding: hPad)
+        let timeSpec = uCol("time", in: cols)
+        let appSpec = uCol("app", in: cols)
+        let provSpec = uCol("provider", in: cols)
+        let modelSpec = uCol("model", in: cols)
+        let inputSpec = uCol("input", in: cols)
+        let outputSpec = uCol("output", in: cols)
+        let cacheSpec = uCol("cache", in: cols)
+        let speedSpec = uCol("speed", in: cols)
+        let ttftSpec = uCol("ttft", in: cols)
+        let statusSpec = uCol("status", in: cols)
+
+        return GeometryReader { geo in
+            let w = max(geo.size.width, contentWidth)
+            let extra = max(0, w - contentWidth)
+            ScrollView(.horizontal, showsIndicators: contentWidth > geo.size.width) {
                 VStack(spacing: 0) {
-                    HStack(spacing: 8) {
-                        Text(model.t("logs.col_time", fallback: "Time")).frame(width: 64, alignment: .leading)
-                        Text(model.t("logs.col_app", fallback: "App")).frame(width: 120, alignment: .leading)
-                        Text(model.t("logs.col_provider", fallback: "Provider")).frame(width: 150, alignment: .leading)
-                        Text(model.t("logs.col_model", fallback: "Model")).frame(minWidth: 165, maxWidth: .infinity, alignment: .leading)
-                        Text(model.t("logs.col_uncached_input", fallback: "New Input")).frame(width: 68, alignment: .trailing)
-                        Text(model.t("logs.col_output", fallback: "Output")).frame(width: 58, alignment: .trailing)
-                        Text(model.t("logs.col_cached_hit", fallback: "Cache Hit")).frame(width: 66, alignment: .trailing)
-                        Text(model.t("logs.col_speed", fallback: "Speed")).frame(width: 82, alignment: .trailing)
-                        Text(model.t("logs.col_ttft", fallback: "TTFT")).frame(width: 64, alignment: .trailing)
-                        Text(model.t("logs.col_status", fallback: "Status")).frame(width: 60, alignment: .trailing)
+                    HStack(spacing: spacing) {
+                        if logColumnStore.isVisible(timeSpec) {
+                            ResizableColumnHeaderCell(store: logColumnStore, spec: timeSpec, alignment: .leading) {
+                                Text(timeSpec.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                        if logColumnStore.isVisible(appSpec) {
+                            ResizableColumnHeaderCell(store: logColumnStore, spec: appSpec, alignment: .leading) {
+                                Text(appSpec.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                        if logColumnStore.isVisible(provSpec) {
+                            ResizableColumnHeaderCell(store: logColumnStore, spec: provSpec, alignment: .leading) {
+                                Text(provSpec.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                        ResizableColumnHeaderCell(store: logColumnStore, spec: modelSpec, alignment: .leading) {
+                            Text(modelSpec.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        if extra > 0 { Spacer().frame(width: extra) }
+                        if logColumnStore.isVisible(inputSpec) {
+                            ResizableColumnHeaderCell(store: logColumnStore, spec: inputSpec, alignment: .trailing) {
+                                Text(inputSpec.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .trailing)
+                            }
+                        }
+                        if logColumnStore.isVisible(outputSpec) {
+                            ResizableColumnHeaderCell(store: logColumnStore, spec: outputSpec, alignment: .trailing) {
+                                Text(outputSpec.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .trailing)
+                            }
+                        }
+                        if logColumnStore.isVisible(cacheSpec) {
+                            ResizableColumnHeaderCell(store: logColumnStore, spec: cacheSpec, alignment: .trailing) {
+                                Text(cacheSpec.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .trailing)
+                            }
+                        }
+                        if logColumnStore.isVisible(speedSpec) {
+                            ResizableColumnHeaderCell(store: logColumnStore, spec: speedSpec, alignment: .trailing) {
+                                Text(speedSpec.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .trailing)
+                            }
+                        }
+                        if logColumnStore.isVisible(ttftSpec) {
+                            ResizableColumnHeaderCell(store: logColumnStore, spec: ttftSpec, alignment: .trailing) {
+                                Text(ttftSpec.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .trailing)
+                            }
+                        }
+                        if logColumnStore.isVisible(statusSpec) {
+                            ResizableColumnHeaderCell(store: logColumnStore, spec: statusSpec, alignment: .trailing) {
+                                Text(statusSpec.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .trailing)
+                            }
+                        }
                     }
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(LapwingTheme.mutedText(scheme))
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, hPad)
                     .padding(.vertical, 9)
                     .background(LapwingTheme.surface(scheme).opacity(0.65))
+                    .columnVisibilityMenu(store: logColumnStore, columns: cols)
 
                     Divider().background(LapwingTheme.borderSubtle(scheme))
 
@@ -862,68 +984,102 @@ struct UsageLogsView: View {
                                     inspectedLog = r
                                     copiedJSON = false
                                 } label: {
-                                    HStack(spacing: 8) {
-                                        Text(LapwingTheme.shortTime(r.timestamp))
-                                            .font(.system(size: 11, design: .monospaced))
-                                            .foregroundStyle(LapwingTheme.mutedText(scheme))
-                                            .frame(width: 64, alignment: .leading)
-
-                                        HStack(spacing: 5) {
-                                            ProviderGlyph(name: r.client ?? "gateway", type: r.client, size: 16)
-                                            Text(r.client ?? "gateway")
-                                                .font(.system(size: 11.5, weight: .medium))
-                                                .foregroundStyle(LapwingTheme.text700(scheme))
+                                    HStack(spacing: spacing) {
+                                        if logColumnStore.isVisible(timeSpec) {
+                                            Text(LapwingTheme.shortTime(r.timestamp))
+                                                .font(.system(size: 11, design: .monospaced))
+                                                .foregroundStyle(LapwingTheme.mutedText(scheme))
                                                 .lineLimit(1)
+                                                .frame(width: logColumnStore.width(for: timeSpec), alignment: .leading)
+                                                .clipped()
                                         }
-                                        .frame(width: 120, alignment: .leading)
 
-                                        HStack(spacing: 5) {
-                                            ProviderGlyph(name: displayName(for: r.provider), type: r.provider, size: 16)
-                                            Text(displayName(for: r.provider))
-                                                .font(.system(size: 11.5))
-                                                .foregroundStyle(LapwingTheme.text700(scheme))
-                                                .lineLimit(1)
+                                        if logColumnStore.isVisible(appSpec) {
+                                            HStack(spacing: 5) {
+                                                ProviderGlyph(name: r.client ?? "gateway", type: r.client, size: 16)
+                                                Text(r.client ?? "gateway")
+                                                    .font(.system(size: 11.5, weight: .medium))
+                                                    .foregroundStyle(LapwingTheme.text700(scheme))
+                                                    .lineLimit(1)
+                                            }
+                                            .frame(width: logColumnStore.width(for: appSpec), alignment: .leading)
+                                            .clipped()
                                         }
-                                        .frame(width: 150, alignment: .leading)
+
+                                        if logColumnStore.isVisible(provSpec) {
+                                            HStack(spacing: 5) {
+                                                ProviderGlyph(name: displayName(for: r.provider), type: r.provider, size: 16)
+                                                Text(displayName(for: r.provider))
+                                                    .font(.system(size: 11.5))
+                                                    .foregroundStyle(LapwingTheme.text700(scheme))
+                                                    .lineLimit(1)
+                                            }
+                                            .frame(width: logColumnStore.width(for: provSpec), alignment: .leading)
+                                            .clipped()
+                                        }
 
                                         Text(r.model ?? r.requestedModel ?? "-")
                                             .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                                             .foregroundStyle(LapwingTheme.text900(scheme))
                                             .lineLimit(1)
-                                            .frame(minWidth: 165, maxWidth: .infinity, alignment: .leading)
+                                            .frame(width: logColumnStore.width(for: modelSpec) + extra, alignment: .leading)
+                                            .clipped()
 
-                                        Text("\(uncached.formatted())")
-                                            .font(.system(size: 11, design: .monospaced))
-                                            .foregroundStyle(LapwingTheme.text700(scheme))
-                                            .frame(width: 68, alignment: .trailing)
+                                        if logColumnStore.isVisible(inputSpec) {
+                                            Text(LapwingTheme.formatCompact(uncached))
+                                                .font(.system(size: 11, design: .monospaced))
+                                                .foregroundStyle(LapwingTheme.text700(scheme))
+                                                .lineLimit(1)
+                                                .frame(width: logColumnStore.width(for: inputSpec), alignment: .trailing)
+                                                .clipped()
+                                        }
 
-                                        Text("\((r.completionTokens ?? 0).formatted())")
-                                            .font(.system(size: 11, design: .monospaced))
-                                            .foregroundStyle(LapwingTheme.text700(scheme))
-                                            .frame(width: 58, alignment: .trailing)
+                                        if logColumnStore.isVisible(outputSpec) {
+                                            Text(LapwingTheme.formatCompact(r.completionTokens ?? 0))
+                                                .font(.system(size: 11, design: .monospaced))
+                                                .foregroundStyle(LapwingTheme.text700(scheme))
+                                                .lineLimit(1)
+                                                .frame(width: logColumnStore.width(for: outputSpec), alignment: .trailing)
+                                                .clipped()
+                                        }
 
-                                        Text((r.cachedTokens ?? 0) > 0 ? "\((r.cachedTokens ?? 0).formatted())" : "—")
-                                            .font(.system(size: 11, design: .monospaced))
-                                            .foregroundStyle((r.cachedTokens ?? 0) > 0 ? LapwingTheme.labelColor(LapwingTheme.sky, scheme) : LapwingTheme.mutedText(scheme))
-                                            .frame(width: 66, alignment: .trailing)
+                                        if logColumnStore.isVisible(cacheSpec) {
+                                            Text((r.cachedTokens ?? 0) > 0 ? LapwingTheme.formatCompact(r.cachedTokens ?? 0) : "—")
+                                                .font(.system(size: 11, design: .monospaced))
+                                                .foregroundStyle((r.cachedTokens ?? 0) > 0 ? LapwingTheme.labelColor(LapwingTheme.sky, scheme) : LapwingTheme.mutedText(scheme))
+                                                .lineLimit(1)
+                                                .frame(width: logColumnStore.width(for: cacheSpec), alignment: .trailing)
+                                                .clipped()
+                                        }
 
-                                        Text(r.outputTPS.map { $0 > 0 ? String(format: "≈%.0f tok/s", $0) : "—" } ?? "—")
-                                            .font(.system(size: 11, design: .monospaced))
-                                            .foregroundStyle(LapwingTheme.mutedText(scheme))
-                                            .frame(width: 82, alignment: .trailing)
+                                        if logColumnStore.isVisible(speedSpec) {
+                                            Text(r.outputTPS.map { $0 > 0 ? String(format: "≈%.0f tok/s", $0) : "—" } ?? "—")
+                                                .font(.system(size: 11, design: .monospaced))
+                                                .foregroundStyle(LapwingTheme.mutedText(scheme))
+                                                .lineLimit(1)
+                                                .frame(width: logColumnStore.width(for: speedSpec), alignment: .trailing)
+                                                .clipped()
+                                        }
 
-                                        Text(r.ttftMS.map { $0 > 0 ? "\($0) ms" : "—" } ?? "—")
-                                            .font(.system(size: 11, design: .monospaced))
-                                            .foregroundStyle(LapwingTheme.mutedText(scheme))
-                                            .frame(width: 64, alignment: .trailing)
+                                        if logColumnStore.isVisible(ttftSpec) {
+                                            Text(r.ttftMS.map { $0 > 0 ? formatCompactMS($0) : "—" } ?? "—")
+                                                .font(.system(size: 11, design: .monospaced))
+                                                .foregroundStyle(LapwingTheme.mutedText(scheme))
+                                                .lineLimit(1)
+                                                .frame(width: logColumnStore.width(for: ttftSpec), alignment: .trailing)
+                                                .clipped()
+                                        }
 
-                                        StatusPill(
-                                            text: "\(r.statusCode ?? (ok ? 200 : 500))",
-                                            color: ok ? LapwingTheme.emerald : LapwingTheme.rose
-                                        )
-                                        .frame(width: 60, alignment: .trailing)
+                                        if logColumnStore.isVisible(statusSpec) {
+                                            StatusPill(
+                                                text: "\(r.statusCode ?? (ok ? 200 : 500))",
+                                                color: ok ? LapwingTheme.emerald : LapwingTheme.rose
+                                            )
+                                            .frame(width: logColumnStore.width(for: statusSpec), alignment: .trailing)
+                                            .clipped()
+                                        }
                                     }
-                                    .padding(.horizontal, 14)
+                                    .padding(.horizontal, hPad)
                                     .padding(.vertical, 9)
                                     .background(inspectedLog?.id == r.id ? LapwingTheme.tint50(LapwingTheme.violet500, scheme) : Color.clear)
                                     .contentShape(Rectangle())
@@ -950,7 +1106,9 @@ struct UsageLogsView: View {
                 Text(model.t("logs.pagination_summary", fallback: "Showing \(start)–\(end) of \(model.logsTotal)")
                     .replacingOccurrences(of: "{{start}}", with: "\(start)")
                     .replacingOccurrences(of: "{{end}}", with: "\(end)")
-                    .replacingOccurrences(of: "{{total}}", with: "\(model.logsTotal)"))
+                    .replacingOccurrences(of: "{{total}}", with: "\(model.logsTotal)")
+                    .replacingOccurrences(of: "{{page}}", with: "\(model.logsPage)")
+                    .replacingOccurrences(of: "{{totalPages}}", with: "\(totalPages)"))
                     .font(.system(size: 11.5))
                     .foregroundStyle(LapwingTheme.mutedText(scheme))
                     .monospacedDigit()
@@ -987,64 +1145,119 @@ struct UsageLogsView: View {
 
     // MARK: - Sortable 7-Column Clients (Agent/Harness), Providers & Models Tables
 
-    private var clientsTable: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                sortHeaderFor(.clients, model.t("logs.col_client", fallback: "Agent"), field: .name, flex: true, alignment: .leading)
-                sortHeaderFor(.clients, model.t("overview.tab_requests", fallback: "Requests"), field: .requests, width: 84, alignment: .trailing)
-                sortHeaderFor(.clients, model.t("overview.tab_tokens", fallback: "Total Tokens"), field: .totalTokens, width: 96, alignment: .trailing)
-                sortHeaderFor(.clients, model.t("logs.col_cached_hit", fallback: "Cache Hit"), field: .cacheHitRate, width: 80, alignment: .trailing)
-                sortHeaderFor(.clients, model.t("logs.kpi_success_rate", fallback: "Success Rate"), field: .successRate, width: 94, alignment: .trailing)
-                sortHeaderFor(.clients, model.t("logs.col_speed", fallback: "Avg Speed"), field: .avgTPS, width: 94, alignment: .trailing)
-                sortHeaderFor(.clients, model.t("logs.col_ttft", fallback: "Avg TTFT"), field: .avgTTFT, width: 80, alignment: .trailing)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 9)
-            .background(LapwingTheme.surface(scheme).opacity(0.65))
-            Divider().background(LapwingTheme.borderSubtle(scheme))
+    private func statsTableHeader(tab: ListTab, cols: [TableColumnSpec], extra: CGFloat) -> some View {
+        let nameSpec = uCol("name", in: cols)
+        let reqSpec = uCol("requests", in: cols)
+        let tokSpec = uCol("tokens", in: cols)
+        let cacheSpec = uCol("cache", in: cols)
+        let sucSpec = uCol("success", in: cols)
+        let speedSpec = uCol("speed", in: cols)
+        let ttftSpec = uCol("ttft", in: cols)
 
-            if sortedClients.isEmpty {
-                Text("No client metrics yet.").font(.system(size: 12.5)).foregroundStyle(LapwingTheme.mutedText(scheme)).frame(maxWidth: .infinity, minHeight: 150)
-            } else {
-                LazyVStack(spacing: 0) {
-                    ForEach(sortedClients) { c in
-                        Button {
-                            selectedClient = c.client
-                            listTab = .logs
-                            Task { await refreshData(page: 1) }
-                        } label: {
-                            HStack(spacing: 10) {
-                                HStack(spacing: 7) {
-                                    Image(systemName: clientSymbol(for: c.client))
-                                        .font(.system(size: 12, weight: .semibold))
-                                        .foregroundStyle(LapwingTheme.violet500)
-                                        .frame(width: 18, height: 18)
-                                    Text(c.client.isEmpty ? "Other" : c.client)
-                                        .font(.system(size: 12, weight: .semibold))
-                                        .foregroundStyle(LapwingTheme.text900(scheme))
-                                        .lineLimit(1)
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                statRowCells(
-                                    requests: c.requests ?? 0,
-                                    tokens: c.totalTokens ?? 0,
-                                    cacheHit: c.cacheHitRate ?? 0,
-                                    successRate: c.successRate ?? 0,
-                                    avgTPS: c.avgTPS ?? 0,
-                                    avgTTFT: c.avgTTFTMS ?? 0
-                                )
-                            }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 10)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .help(model.t("logs.tip_click_filter_client", fallback: "Filter logs for client {{name}}").replacingOccurrences(of: "{{name}}", with: c.client))
-                        Divider().background(LapwingTheme.border(scheme).opacity(0.4))
-                    }
+        return HStack(spacing: 10) {
+            ResizableColumnHeaderCell(store: statsColumnStore, spec: nameSpec, alignment: .leading) {
+                sortHeaderFor(tab, nameSpec.title, field: .name, flex: true, alignment: .leading)
+            }
+            if extra > 0 { Spacer().frame(width: extra) }
+            if statsColumnStore.isVisible(reqSpec) {
+                ResizableColumnHeaderCell(store: statsColumnStore, spec: reqSpec, alignment: .trailing) {
+                    sortHeaderFor(tab, reqSpec.title, field: .requests, flex: true, alignment: .trailing)
+                }
+            }
+            if statsColumnStore.isVisible(tokSpec) {
+                ResizableColumnHeaderCell(store: statsColumnStore, spec: tokSpec, alignment: .trailing) {
+                    sortHeaderFor(tab, tokSpec.title, field: .totalTokens, flex: true, alignment: .trailing)
+                }
+            }
+            if statsColumnStore.isVisible(cacheSpec) {
+                ResizableColumnHeaderCell(store: statsColumnStore, spec: cacheSpec, alignment: .trailing) {
+                    sortHeaderFor(tab, cacheSpec.title, field: .cacheHitRate, flex: true, alignment: .trailing)
+                }
+            }
+            if statsColumnStore.isVisible(sucSpec) {
+                ResizableColumnHeaderCell(store: statsColumnStore, spec: sucSpec, alignment: .trailing) {
+                    sortHeaderFor(tab, sucSpec.title, field: .successRate, flex: true, alignment: .trailing)
+                }
+            }
+            if statsColumnStore.isVisible(speedSpec) {
+                ResizableColumnHeaderCell(store: statsColumnStore, spec: speedSpec, alignment: .trailing) {
+                    sortHeaderFor(tab, speedSpec.title, field: .avgTPS, flex: true, alignment: .trailing)
+                }
+            }
+            if statsColumnStore.isVisible(ttftSpec) {
+                ResizableColumnHeaderCell(store: statsColumnStore, spec: ttftSpec, alignment: .trailing) {
+                    sortHeaderFor(tab, ttftSpec.title, field: .avgTTFT, flex: true, alignment: .trailing)
                 }
             }
         }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .background(LapwingTheme.surface(scheme).opacity(0.65))
+        .columnVisibilityMenu(store: statsColumnStore, columns: cols)
+    }
+
+    private var clientsTable: some View {
+        let cols = statsColumns(nameTitle: model.t("logs.col_client", fallback: "Agent"))
+        let contentWidth = statsColumnStore.totalWidth(for: cols, spacing: 10, horizontalPadding: 14)
+        let nameSpec = uCol("name", in: cols)
+        let rowCount = sortedClients.count
+
+        return GeometryReader { geo in
+            let w = max(geo.size.width, contentWidth)
+            let extra = max(0, w - contentWidth)
+            ScrollView(.horizontal, showsIndicators: contentWidth > geo.size.width) {
+                VStack(spacing: 0) {
+                    statsTableHeader(tab: .clients, cols: cols, extra: extra)
+                    Divider().background(LapwingTheme.borderSubtle(scheme))
+
+                    if sortedClients.isEmpty {
+                        Text("No client metrics yet.").font(.system(size: 12.5)).foregroundStyle(LapwingTheme.mutedText(scheme)).frame(maxWidth: .infinity, minHeight: 150)
+                    } else {
+                        LazyVStack(spacing: 0) {
+                            ForEach(sortedClients) { c in
+                                Button {
+                                    selectedClient = c.client
+                                    listTab = .logs
+                                    Task { await refreshData(page: 1) }
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        HStack(spacing: 7) {
+                                            Image(systemName: clientSymbol(for: c.client))
+                                                .font(.system(size: 12, weight: .semibold))
+                                                .foregroundStyle(LapwingTheme.violet500)
+                                                .frame(width: 18, height: 18)
+                                            Text(c.client.isEmpty ? "Other" : c.client)
+                                                .font(.system(size: 12, weight: .semibold))
+                                                .foregroundStyle(LapwingTheme.text900(scheme))
+                                                .lineLimit(1)
+                                        }
+                                        .frame(width: statsColumnStore.width(for: nameSpec) + extra, alignment: .leading)
+                                        .clipped()
+                                        statRowCells(
+                                            cols: cols,
+                                            requests: c.requests ?? 0,
+                                            tokens: c.totalTokens ?? 0,
+                                            cacheHit: c.cacheHitRate ?? 0,
+                                            successRate: c.successRate ?? 0,
+                                            avgTPS: c.avgTPS ?? 0,
+                                            avgTTFT: c.avgTTFTMS ?? 0
+                                        )
+                                    }
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 10)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .help(model.t("logs.tip_click_filter_client", fallback: "Filter logs for client {{name}}").replacingOccurrences(of: "{{name}}", with: c.client))
+                                Divider().background(LapwingTheme.border(scheme).opacity(0.4))
+                            }
+                        }
+                    }
+                }
+                .frame(width: w, alignment: .leading)
+            }
+        }
+        .frame(height: rowCount == 0 ? 190 : CGFloat(rowCount) * 40 + 42)
     }
 
     private func clientSymbol(for name: String) -> String {
@@ -1060,143 +1273,182 @@ struct UsageLogsView: View {
     }
 
     private var providersTable: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                sortHeader(model.t("logs.col_provider", fallback: "Provider"), field: .name, isProvider: true, flex: true, alignment: .leading)
-                sortHeader(model.t("overview.tab_requests", fallback: "Requests"), field: .requests, isProvider: true, width: 84, alignment: .trailing)
-                sortHeader(model.t("overview.tab_tokens", fallback: "Total Tokens"), field: .totalTokens, isProvider: true, width: 96, alignment: .trailing)
-                sortHeader(model.t("logs.col_cached_hit", fallback: "Cache Hit"), field: .cacheHitRate, isProvider: true, width: 80, alignment: .trailing)
-                sortHeader(model.t("logs.kpi_success_rate", fallback: "Success Rate"), field: .successRate, isProvider: true, width: 94, alignment: .trailing)
-                sortHeader(model.t("logs.col_speed", fallback: "Avg Speed"), field: .avgTPS, isProvider: true, width: 94, alignment: .trailing)
-                sortHeader(model.t("logs.col_ttft", fallback: "Avg TTFT"), field: .avgTTFT, isProvider: true, width: 80, alignment: .trailing)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 9)
-            .background(LapwingTheme.surface(scheme).opacity(0.65))
-            Divider().background(LapwingTheme.borderSubtle(scheme))
+        let cols = statsColumns(nameTitle: model.t("logs.col_provider", fallback: "Provider"))
+        let contentWidth = statsColumnStore.totalWidth(for: cols, spacing: 10, horizontalPadding: 14)
+        let nameSpec = uCol("name", in: cols)
+        let rowCount = sortedProviders.count
 
-            if sortedProviders.isEmpty {
-                Text("No provider metrics yet.").font(.system(size: 12.5)).foregroundStyle(LapwingTheme.mutedText(scheme)).frame(maxWidth: .infinity, minHeight: 150)
-            } else {
-                LazyVStack(spacing: 0) {
-                    ForEach(sortedProviders) { p in
-                        Button {
-                            selectedProvider = p.provider
-                            listTab = .logs
-                            Task { await refreshData(page: 1) }
-                        } label: {
-                            HStack(spacing: 10) {
-                                HStack(spacing: 7) {
-                                    ProviderGlyph(name: displayName(for: p.provider), type: p.provider, size: 18)
-                                    Text(displayName(for: p.provider))
-                                        .font(.system(size: 12, weight: .semibold))
-                                        .foregroundStyle(LapwingTheme.text900(scheme))
-                                        .lineLimit(1)
+        return GeometryReader { geo in
+            let w = max(geo.size.width, contentWidth)
+            let extra = max(0, w - contentWidth)
+            ScrollView(.horizontal, showsIndicators: contentWidth > geo.size.width) {
+                VStack(spacing: 0) {
+                    statsTableHeader(tab: .providers, cols: cols, extra: extra)
+                    Divider().background(LapwingTheme.borderSubtle(scheme))
+
+                    if sortedProviders.isEmpty {
+                        Text("No provider metrics yet.").font(.system(size: 12.5)).foregroundStyle(LapwingTheme.mutedText(scheme)).frame(maxWidth: .infinity, minHeight: 150)
+                    } else {
+                        LazyVStack(spacing: 0) {
+                            ForEach(sortedProviders) { p in
+                                Button {
+                                    selectedProvider = p.provider
+                                    listTab = .logs
+                                    Task { await refreshData(page: 1) }
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        HStack(spacing: 7) {
+                                            ProviderGlyph(name: displayName(for: p.provider), type: p.provider, size: 18)
+                                            Text(displayName(for: p.provider))
+                                                .font(.system(size: 12, weight: .semibold))
+                                                .foregroundStyle(LapwingTheme.text900(scheme))
+                                                .lineLimit(1)
+                                        }
+                                        .frame(width: statsColumnStore.width(for: nameSpec) + extra, alignment: .leading)
+                                        .clipped()
+                                        statRowCells(
+                                            cols: cols,
+                                            requests: p.requests ?? 0,
+                                            tokens: p.totalTokens ?? 0,
+                                            cacheHit: p.cacheHitRate ?? 0,
+                                            successRate: p.successRate ?? 0,
+                                            avgTPS: p.avgTPS ?? 0,
+                                            avgTTFT: p.avgTTFTMS ?? 0
+                                        )
+                                    }
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 10)
+                                    .contentShape(Rectangle())
                                 }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                statRowCells(
-                                    requests: p.requests ?? 0,
-                                    tokens: p.totalTokens ?? 0,
-                                    cacheHit: p.cacheHitRate ?? 0,
-                                    successRate: p.successRate ?? 0,
-                                    avgTPS: p.avgTPS ?? 0,
-                                    avgTTFT: p.avgTTFTMS ?? 0
-                                )
+                                .buttonStyle(.plain)
+                                Divider().background(LapwingTheme.border(scheme).opacity(0.4))
                             }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 10)
-                            .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
-                        Divider().background(LapwingTheme.border(scheme).opacity(0.4))
                     }
                 }
+                .frame(width: w, alignment: .leading)
             }
         }
+        .frame(height: rowCount == 0 ? 190 : CGFloat(rowCount) * 40 + 42)
     }
 
     private var modelsTable: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                sortHeader(model.t("logs.col_model", fallback: "Model"), field: .name, isProvider: false, flex: true, alignment: .leading)
-                sortHeader(model.t("overview.tab_requests", fallback: "Requests"), field: .requests, isProvider: false, width: 84, alignment: .trailing)
-                sortHeader(model.t("overview.tab_tokens", fallback: "Total Tokens"), field: .totalTokens, isProvider: false, width: 96, alignment: .trailing)
-                sortHeader(model.t("logs.col_cached_hit", fallback: "Cache Hit"), field: .cacheHitRate, isProvider: false, width: 80, alignment: .trailing)
-                sortHeader(model.t("logs.kpi_success_rate", fallback: "Success Rate"), field: .successRate, isProvider: false, width: 94, alignment: .trailing)
-                sortHeader(model.t("logs.col_speed", fallback: "Avg Speed"), field: .avgTPS, isProvider: false, width: 94, alignment: .trailing)
-                sortHeader(model.t("logs.col_ttft", fallback: "Avg TTFT"), field: .avgTTFT, isProvider: false, width: 80, alignment: .trailing)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 9)
-            .background(LapwingTheme.surface(scheme).opacity(0.65))
-            Divider().background(LapwingTheme.borderSubtle(scheme))
+        let cols = statsColumns(nameTitle: model.t("logs.col_model", fallback: "Model"))
+        let contentWidth = statsColumnStore.totalWidth(for: cols, spacing: 10, horizontalPadding: 14)
+        let nameSpec = uCol("name", in: cols)
+        let rowCount = sortedModels.count
 
-            if sortedModels.isEmpty {
-                Text("No model metrics yet.").font(.system(size: 12.5)).foregroundStyle(LapwingTheme.mutedText(scheme)).frame(maxWidth: .infinity, minHeight: 150)
-            } else {
-                LazyVStack(spacing: 0) {
-                    ForEach(sortedModels) { m in
-                        Button {
-                            selectedModel = m.model
-                            listTab = .logs
-                            Task { await refreshData(page: 1) }
-                        } label: {
-                            HStack(spacing: 10) {
-                                Text(m.model)
-                                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(LapwingTheme.text900(scheme))
-                                    .lineLimit(1)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                statRowCells(
-                                    requests: m.requests ?? 0,
-                                    tokens: m.totalTokens ?? 0,
-                                    cacheHit: m.cacheHitRate ?? 0,
-                                    successRate: m.successRate ?? 0,
-                                    avgTPS: m.avgTPS ?? 0,
-                                    avgTTFT: m.avgTTFTMS ?? 0
-                                )
+        return GeometryReader { geo in
+            let w = max(geo.size.width, contentWidth)
+            let extra = max(0, w - contentWidth)
+            ScrollView(.horizontal, showsIndicators: contentWidth > geo.size.width) {
+                VStack(spacing: 0) {
+                    statsTableHeader(tab: .models, cols: cols, extra: extra)
+                    Divider().background(LapwingTheme.borderSubtle(scheme))
+
+                    if sortedModels.isEmpty {
+                        Text("No model metrics yet.").font(.system(size: 12.5)).foregroundStyle(LapwingTheme.mutedText(scheme)).frame(maxWidth: .infinity, minHeight: 150)
+                    } else {
+                        LazyVStack(spacing: 0) {
+                            ForEach(sortedModels) { m in
+                                Button {
+                                    selectedModel = m.model
+                                    listTab = .logs
+                                    Task { await refreshData(page: 1) }
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        Text(m.model)
+                                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                            .foregroundStyle(LapwingTheme.text900(scheme))
+                                            .lineLimit(1)
+                                            .frame(width: statsColumnStore.width(for: nameSpec) + extra, alignment: .leading)
+                                            .clipped()
+                                        statRowCells(
+                                            cols: cols,
+                                            requests: m.requests ?? 0,
+                                            tokens: m.totalTokens ?? 0,
+                                            cacheHit: m.cacheHitRate ?? 0,
+                                            successRate: m.successRate ?? 0,
+                                            avgTPS: m.avgTPS ?? 0,
+                                            avgTTFT: m.avgTTFTMS ?? 0
+                                        )
+                                    }
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 10)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                Divider().background(LapwingTheme.border(scheme).opacity(0.4))
                             }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 10)
-                            .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
-                        Divider().background(LapwingTheme.border(scheme).opacity(0.4))
                     }
                 }
+                .frame(width: w, alignment: .leading)
             }
         }
+        .frame(height: rowCount == 0 ? 190 : CGFloat(rowCount) * 40 + 42)
     }
 
     @ViewBuilder
-    private func statRowCells(requests: Int, tokens: Int, cacheHit: Double, successRate: Double, avgTPS: Double, avgTTFT: Double) -> some View {
+    private func statRowCells(cols: [TableColumnSpec], requests: Int, tokens: Int, cacheHit: Double, successRate: Double, avgTPS: Double, avgTTFT: Double) -> some View {
         let rateColor = successRate >= 95 ? LapwingTheme.emerald : (successRate >= 80 ? LapwingTheme.amber : LapwingTheme.rose)
-        Text("\(requests.formatted())")
-            .font(.system(size: 11.5, design: .monospaced))
-            .foregroundStyle(LapwingTheme.text700(scheme))
-            .frame(width: 84, alignment: .trailing)
-        Text(LapwingTheme.formatCompact(tokens))
-            .font(.system(size: 11.5, design: .monospaced))
-            .foregroundStyle(LapwingTheme.text700(scheme))
-            .frame(width: 96, alignment: .trailing)
-        Text(String(format: "%.1f%%", cacheHit))
-            .font(.system(size: 11.5, design: .monospaced))
-            .foregroundStyle(LapwingTheme.mutedText(scheme))
-            .frame(width: 80, alignment: .trailing)
-        Text(String(format: "%.1f%%", successRate))
-            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-            .foregroundStyle(LapwingTheme.labelColor(rateColor, scheme))
-            .padding(.horizontal, 7).padding(.vertical, 2.5)
-            .background(RoundedRectangle(cornerRadius: 6).fill(LapwingTheme.tint50(rateColor, scheme)))
-            .frame(width: 94, alignment: .trailing)
-        Text(avgTPS > 0 ? String(format: "≈%.0f tok/s", avgTPS) : "—")
-            .font(.system(size: 11.5, design: .monospaced))
-            .foregroundStyle(LapwingTheme.mutedText(scheme))
-            .frame(width: 94, alignment: .trailing)
-        Text(avgTTFT > 0 ? String(format: "%.0f ms", avgTTFT) : "—")
-            .font(.system(size: 11.5, design: .monospaced))
-            .foregroundStyle(LapwingTheme.mutedText(scheme))
-            .frame(width: 80, alignment: .trailing)
+        let reqSpec = uCol("requests", in: cols)
+        let tokSpec = uCol("tokens", in: cols)
+        let cacheSpec = uCol("cache", in: cols)
+        let sucSpec = uCol("success", in: cols)
+        let speedSpec = uCol("speed", in: cols)
+        let ttftSpec = uCol("ttft", in: cols)
+
+        if statsColumnStore.isVisible(reqSpec) {
+            Text("\(requests.formatted())")
+                .font(.system(size: 11.5, design: .monospaced))
+                .foregroundStyle(LapwingTheme.text700(scheme))
+                .lineLimit(1)
+                .frame(width: statsColumnStore.width(for: reqSpec), alignment: .trailing)
+                .clipped()
+        }
+        if statsColumnStore.isVisible(tokSpec) {
+            Text(LapwingTheme.formatCompact(tokens))
+                .font(.system(size: 11.5, design: .monospaced))
+                .foregroundStyle(LapwingTheme.text700(scheme))
+                .lineLimit(1)
+                .frame(width: statsColumnStore.width(for: tokSpec), alignment: .trailing)
+                .clipped()
+        }
+        if statsColumnStore.isVisible(cacheSpec) {
+            Text(String(format: "%.1f%%", cacheHit))
+                .font(.system(size: 11.5, design: .monospaced))
+                .foregroundStyle(LapwingTheme.mutedText(scheme))
+                .lineLimit(1)
+                .frame(width: statsColumnStore.width(for: cacheSpec), alignment: .trailing)
+                .clipped()
+        }
+        if statsColumnStore.isVisible(sucSpec) {
+            Text(String(format: "%.1f%%", successRate))
+                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                .foregroundStyle(LapwingTheme.labelColor(rateColor, scheme))
+                .padding(.horizontal, 7).padding(.vertical, 2.5)
+                .background(RoundedRectangle(cornerRadius: 6).fill(LapwingTheme.tint50(rateColor, scheme)))
+                .lineLimit(1)
+                .frame(width: statsColumnStore.width(for: sucSpec), alignment: .trailing)
+                .clipped()
+        }
+        if statsColumnStore.isVisible(speedSpec) {
+            Text(avgTPS > 0 ? String(format: "≈%.0f tok/s", avgTPS) : "—")
+                .font(.system(size: 11.5, design: .monospaced))
+                .foregroundStyle(LapwingTheme.mutedText(scheme))
+                .lineLimit(1)
+                .frame(width: statsColumnStore.width(for: speedSpec), alignment: .trailing)
+                .clipped()
+        }
+        if statsColumnStore.isVisible(ttftSpec) {
+            Text(avgTTFT > 0 ? formatCompactMS(Int(avgTTFT.rounded())) : "—")
+                .font(.system(size: 11.5, design: .monospaced))
+                .foregroundStyle(LapwingTheme.mutedText(scheme))
+                .lineLimit(1)
+                .frame(width: statsColumnStore.width(for: ttftSpec), alignment: .trailing)
+                .clipped()
+        }
     }
 
     private func sortHeader(_ title: String, field: SortField, isProvider: Bool, flex: Bool = false, width: CGFloat = 80, alignment: Alignment) -> some View {
@@ -1280,7 +1532,7 @@ struct UsageLogsView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 11) {
                         detailRow("ID", "#\(r.id)", mono: true)
-                        detailRow(model.t("logs.detail_time", fallback: "Timestamp"), r.timestamp ?? "-", mono: true)
+                        detailRow(model.t("logs.detail_time", fallback: "Timestamp"), formatLocalTimestamp(r.timestamp), mono: true)
                         HStack {
                             Text(model.t("logs.col_app", fallback: "App")).font(.system(size: 12)).foregroundStyle(LapwingTheme.mutedText(scheme))
                             Spacer()
@@ -1301,8 +1553,8 @@ struct UsageLogsView: View {
                                 dot: true
                             )
                         }
-                        detailRow(model.t("logs.detail_duration", fallback: "Duration"), r.durationMS.map { LapwingTheme.formatLatency($0) } ?? "—", mono: true)
-                        detailRow(model.t("logs.col_ttft", fallback: "TTFT"), r.ttftMS.map { LapwingTheme.formatLatency($0) } ?? "—", mono: true)
+                        detailRow(model.t("logs.detail_duration", fallback: "Duration"), r.durationMS.map { formatCompactMS($0) } ?? "—", mono: true)
+                        detailRow(model.t("logs.col_ttft", fallback: "TTFT"), r.ttftMS.map { formatCompactMS($0) } ?? "—", mono: true)
                         detailRow(model.t("logs.col_speed", fallback: "Speed"), r.outputTPS.map { $0 > 0 ? String(format: "≈%.0f tok/s", $0) : "—" } ?? "—", mono: true)
 
                         Divider().background(LapwingTheme.borderSubtle(scheme)).padding(.vertical, 4)
@@ -1311,23 +1563,24 @@ struct UsageLogsView: View {
                         HStack {
                             Text(model.t("logs.token_count", fallback: "Tokens")).font(.system(size: 12, weight: .medium)).foregroundStyle(LapwingTheme.mutedText(scheme))
                             Spacer()
-                            Text("\((r.totalTokens ?? 0).formatted())")
+                            Text(LapwingTheme.formatCompact(r.totalTokens ?? 0))
                                 .font(.system(size: 13, weight: .bold, design: .monospaced))
+                                .help("\((r.totalTokens ?? 0).formatted())")
                         }
                         VStack(spacing: 6) {
-                            breakdownRow(model.t("logs.col_uncached_input", fallback: "New Input"), uncachedIn)
-                            breakdownRow(model.t("logs.col_output", fallback: "Output"), outTok)
-                            breakdownRow(model.t("logs.col_cached_hit", fallback: "Cache Hit"), cachedTok)
+                            breakdownRow(model.t("logs.col_uncached_input", fallback: "New Input"), uncachedIn, compact: true)
+                            breakdownRow(model.t("logs.col_output", fallback: "Output"), outTok, compact: true)
+                            breakdownRow(model.t("logs.col_cached_hit", fallback: "Cache Hit"), cachedTok, compact: true)
                             if reasoningTok > 0 {
-                                breakdownRow(model.t("logs.reasoning_tokens", fallback: "Reasoning"), reasoningTok)
+                                breakdownRow(model.t("logs.reasoning_tokens", fallback: "Reasoning"), reasoningTok, compact: true)
                             }
                         }
                         .padding(12)
                         .background(RoundedRectangle(cornerRadius: 11).fill(LapwingTheme.surface(scheme)))
                         .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(LapwingTheme.borderSubtle(scheme), lineWidth: 1))
 
-                        // Fallback Attempts timeline
-                        if let attempts = r.attempts, !attempts.isEmpty {
+                        // Fallback Attempts timeline (only when multiple attempts occurred)
+                        if let attempts = r.attempts, attempts.count > 1 {
                             Divider().background(LapwingTheme.borderSubtle(scheme)).padding(.vertical, 4)
                             HStack {
                                 Text(model.t("logs.attempts_title", fallback: "Fallback Attempts"))
@@ -1449,26 +1702,91 @@ struct UsageLogsView: View {
         }
     }
 
+    // MARK: - Formatting
+
+    private func formatCompactMS(_ ms: Int) -> String {
+        if ms <= 0 { return "—" }
+        if ms >= 1000 { return String(format: "%.1fs", Double(ms) / 1000.0) }
+        return "\(ms)ms"
+    }
+
+    private func formatLocalTimestamp(_ iso: String?) -> String {
+        guard let iso, !iso.isEmpty else { return "-" }
+        let frac = ISO8601DateFormatter()
+        frac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let plain = ISO8601DateFormatter()
+        plain.formatOptions = [.withInternetDateTime]
+        let sqliteUTC = DateFormatter()
+        sqliteUTC.locale = Locale(identifier: "en_US_POSIX")
+        sqliteUTC.timeZone = TimeZone(secondsFromGMT: 0)
+        sqliteUTC.dateFormat = "yyyy-MM-dd HH:mm:ss"
+
+        let parsed = frac.date(from: iso) ?? plain.date(from: iso) ?? sqliteUTC.date(from: iso)
+        guard let date = parsed else { return iso }
+        let local = DateFormatter()
+        local.locale = .current
+        local.timeZone = .current
+        local.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return local.string(from: date)
+    }
+
     // MARK: - Actions
 
     private func refreshData(page: Int) async {
         let cFilter = selectedClient == "all" ? nil : selectedClient
         let pFilter = selectedProvider == "all" ? nil : selectedProvider
         let mFilter = selectedModel == "all" ? nil : selectedModel
-        let sFilter = selectedStatus == "all" ? nil : selectedStatus
-        let kw = debouncedSearch.trimmingCharacters(in: .whitespacesAndNewlines)
-        async let a: Void = model.fetchLogsAnalytics(range: range, client: cFilter, provider: pFilter, model: mFilter)
-        async let l: Void = model.loadLogs(page: page, client: cFilter, provider: pFilter, model: mFilter, status: sFilter, range: range, keyword: kw.isEmpty ? nil : kw)
-        _ = await (a, l)
+        let modFilter = selectedModality == "all" ? nil : selectedModality
+        let statusParams = resolvedStatusParams
+        let kwRaw = debouncedSearch.trimmingCharacters(in: .whitespacesAndNewlines)
+        let kw: String? = kwRaw.isEmpty ? nil : kwRaw
+
+        async let a: LogsAnalyticsResponse? = try? model.admin.logsAnalytics(
+            range: range,
+            client: cFilter,
+            provider: pFilter,
+            model: mFilter,
+            status: statusParams.status,
+            statusCode: statusParams.statusCode,
+            modality: modFilter,
+            keyword: kw
+        )
+        async let l: Void = loadLogsOnly(page: page)
+        let (analyticsResult, _) = await (a, l)
+        if let analyticsResult {
+            model.logsAnalytics = analyticsResult
+        }
     }
 
     private func loadLogsOnly(page: Int) async {
         let cFilter = selectedClient == "all" ? nil : selectedClient
         let pFilter = selectedProvider == "all" ? nil : selectedProvider
         let mFilter = selectedModel == "all" ? nil : selectedModel
-        let sFilter = selectedStatus == "all" ? nil : selectedStatus
-        let kw = debouncedSearch.trimmingCharacters(in: .whitespacesAndNewlines)
-        await model.loadLogs(page: page, client: cFilter, provider: pFilter, model: mFilter, status: sFilter, range: range, keyword: kw.isEmpty ? nil : kw)
+        let modFilter = selectedModality == "all" ? nil : selectedModality
+        let statusParams = resolvedStatusParams
+        let kwRaw = debouncedSearch.trimmingCharacters(in: .whitespacesAndNewlines)
+        let kw: String? = kwRaw.isEmpty ? nil : kwRaw
+
+        do {
+            let result = try await model.admin.logs(
+                page: max(1, page),
+                pageSize: 50,
+                client: cFilter,
+                provider: pFilter,
+                model: mFilter,
+                status: statusParams.status,
+                statusCode: statusParams.statusCode,
+                modality: modFilter,
+                range: range,
+                keyword: kw
+            )
+            model.logs = result.items
+            model.logsTotal = result.total
+            model.logsPage = result.page
+            model.endpointErrors.removeValue(forKey: "logs")
+        } catch {
+            model.endpointErrors["logs"] = error.localizedDescription
+        }
     }
 
     private func confirmClearLogs() async {

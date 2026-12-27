@@ -16,8 +16,24 @@ struct OverviewView: View {
     @State private var expandedLogError: Int? = nil
     @State private var unfreezingProvider: String? = nil
     @State private var copiedEndpoint = false
+    @State private var copiedMCP = false
     @State private var quickVerifying = false
     @State private var isReloading = false
+    @StateObject private var recentColumnStore = TableColumnStore(tableID: "overview_recent")
+
+    private var recentColumns: [TableColumnSpec] {
+        [
+            TableColumnSpec(id: "time", title: model.t("overview.th_time", fallback: "Time"), defaultWidth: 66, minWidth: 50, maxWidth: 160),
+            TableColumnSpec(id: "model", title: model.t("overview.th_model", fallback: "Model"), defaultWidth: 180, minWidth: 110, maxWidth: 520, hideable: false),
+            TableColumnSpec(id: "upstream", title: model.t("overview.th_upstream", fallback: "Upstream"), defaultWidth: 104, minWidth: 64, maxWidth: 260),
+            TableColumnSpec(id: "status", title: model.t("overview.th_status", fallback: "Status"), defaultWidth: 68, minWidth: 52, maxWidth: 140),
+            TableColumnSpec(id: "latency", title: model.t("overview.th_duration", fallback: "Latency"), defaultWidth: 66, minWidth: 50, maxWidth: 160),
+        ]
+    }
+
+    private func rCol(_ id: String, in cols: [TableColumnSpec]) -> TableColumnSpec {
+        cols.first(where: { $0.id == id }) ?? cols[0]
+    }
 
     private enum ChartMetricKind: String, CaseIterable, Identifiable {
         case requests, tokens, cache, latency
@@ -70,6 +86,7 @@ struct OverviewView: View {
     private var gatewayURL: String { "http://\(gatewayEndpoint)" }
     private var statusUnknown: Bool { model.health == nil && model.stats == nil }
     private var paused: Bool { model.health?.paused ?? model.stats?.paused ?? false }
+    private var pendingRestart: Bool { model.health?.pendingRestart ?? model.config?.pendingRestart ?? false }
 
     private var providers: [ProviderRecord] { model.config?.config.providers ?? [] }
 
@@ -343,10 +360,14 @@ struct OverviewView: View {
     }
 
     private var statusCopyPill: some View {
-        let color: Color = statusUnknown ? LapwingTheme.text400(scheme) : (paused ? LapwingTheme.amber : LapwingTheme.emerald)
+        let color: Color = statusUnknown
+            ? LapwingTheme.text400(scheme)
+            : (pendingRestart || paused ? LapwingTheme.amber : LapwingTheme.emerald)
         let label: String = statusUnknown
             ? model.t("overview.unknown_status", fallback: "Unknown")
-            : (paused ? model.t("overview.paused_status", fallback: "Paused") : model.t("overview.running_status", fallback: "Running"))
+            : (pendingRestart
+                ? model.t("settings.runtime_pending_restart", fallback: "Restart Required")
+                : (paused ? model.t("overview.paused_status", fallback: "Paused") : model.t("overview.running_status", fallback: "Running")))
 
         return Button {
             model.copyToClipboard(gatewayURL)
@@ -414,10 +435,15 @@ struct OverviewView: View {
 
                 Button {
                     model.copyToClipboard("\(gatewayURL)/mcp")
+                    copiedMCP = true
+                    Task {
+                        try? await Task.sleep(nanoseconds: 1_800_000_000)
+                        copiedMCP = false
+                    }
                 } label: {
-                    Image(systemName: "doc.on.doc")
+                    Image(systemName: copiedMCP ? "checkmark" : "doc.on.doc")
                         .font(.system(size: 11))
-                        .foregroundStyle(LapwingTheme.text400(scheme))
+                        .foregroundStyle(copiedMCP ? LapwingTheme.labelColor(LapwingTheme.emerald, scheme) : LapwingTheme.text400(scheme))
                         .padding(3)
                 }
                 .buttonStyle(.plain)
@@ -1613,87 +1639,147 @@ struct OverviewView: View {
                     .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.violet500, scheme))
                 }
 
-                // Table header
-                HStack(spacing: 8) {
-                    Text(model.t("overview.th_time", fallback: "Time")).frame(width: 62, alignment: .leading)
-                    Text(model.t("overview.th_model", fallback: "Model")).frame(maxWidth: .infinity, alignment: .leading)
-                    Text(model.t("overview.th_upstream", fallback: "Upstream")).frame(width: 96, alignment: .leading)
-                    Text(model.t("overview.th_status", fallback: "Status")).frame(width: 64, alignment: .center)
-                    Text(model.t("overview.th_duration", fallback: "Latency")).frame(width: 60, alignment: .trailing)
-                }
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(LapwingTheme.text400(scheme))
-                .padding(.bottom, 4)
+                // Table header + rows (resizable, horizontally scrollable, right-click column menu)
+                let cols = recentColumns
+                let spacing: CGFloat = 8
+                let contentWidth = recentColumnStore.totalWidth(for: cols, spacing: spacing, horizontalPadding: 0)
+                let timeSpec = rCol("time", in: cols)
+                let modelSpec = rCol("model", in: cols)
+                let upstreamSpec = rCol("upstream", in: cols)
+                let statusSpec = rCol("status", in: cols)
+                let latencySpec = rCol("latency", in: cols)
+                let visibleRows = Array(model.recentLogs.prefix(6))
 
-                Divider().background(LapwingTheme.borderSubtle(scheme))
+                GeometryReader { geo in
+                    let tableWidth = max(geo.size.width, contentWidth)
+                    let extra = max(0, tableWidth - contentWidth)
+                    ScrollView(.horizontal, showsIndicators: contentWidth > geo.size.width) {
+                        VStack(alignment: .leading, spacing: 0) {
+                            HStack(spacing: spacing) {
+                                if recentColumnStore.isVisible(timeSpec) {
+                                    ResizableColumnHeaderCell(store: recentColumnStore, spec: timeSpec, alignment: .leading) {
+                                        Text(timeSpec.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                                    }
+                                }
+                                ResizableColumnHeaderCell(store: recentColumnStore, spec: modelSpec, alignment: .leading) {
+                                    Text(modelSpec.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                if extra > 0 { Spacer().frame(width: extra) }
+                                if recentColumnStore.isVisible(upstreamSpec) {
+                                    ResizableColumnHeaderCell(store: recentColumnStore, spec: upstreamSpec, alignment: .leading) {
+                                        Text(upstreamSpec.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                                    }
+                                }
+                                if recentColumnStore.isVisible(statusSpec) {
+                                    ResizableColumnHeaderCell(store: recentColumnStore, spec: statusSpec, alignment: .center) {
+                                        Text(statusSpec.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .center)
+                                    }
+                                }
+                                if recentColumnStore.isVisible(latencySpec) {
+                                    ResizableColumnHeaderCell(store: recentColumnStore, spec: latencySpec, alignment: .trailing) {
+                                        Text(latencySpec.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .trailing)
+                                    }
+                                }
+                            }
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(LapwingTheme.text400(scheme))
+                            .padding(.bottom, 4)
+                            .columnVisibilityMenu(store: recentColumnStore, columns: cols)
 
-                if model.logs.isEmpty {
-                    Text(model.t("overview.no_requests", fallback: "No requests recorded yet."))
-                        .font(.system(size: 12))
-                        .foregroundStyle(LapwingTheme.text400(scheme))
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.vertical, 22)
-                } else {
-                    VStack(spacing: 0) {
-                        ForEach(Array(model.logs.prefix(6).enumerated()), id: \.element.id) { idx, log in
-                            if idx > 0 { Divider().background(LapwingTheme.borderSubtle(scheme).opacity(0.6)) }
-                            recentRequestRow(log)
+                            Divider().background(LapwingTheme.borderSubtle(scheme))
+
+                            if visibleRows.isEmpty {
+                                Text(model.t("overview.no_requests", fallback: "No requests recorded yet."))
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(LapwingTheme.text400(scheme))
+                                    .frame(maxWidth: .infinity, alignment: .center)
+                                    .padding(.vertical, 22)
+                            } else {
+                                VStack(spacing: 0) {
+                                    ForEach(Array(visibleRows.enumerated()), id: \.element.id) { idx, log in
+                                        if idx > 0 { Divider().background(LapwingTheme.borderSubtle(scheme).opacity(0.6)) }
+                                        recentRequestRow(log, cols: cols, extraModelWidth: extra)
+                                    }
+                                }
+                            }
                         }
+                        .frame(width: tableWidth, alignment: .leading)
                     }
                 }
+                .frame(height: visibleRows.isEmpty ? 96 : CGFloat(visibleRows.count) * 38 + 32)
             }
             .frame(maxWidth: .infinity, alignment: .topLeading)
         }
     }
 
-    private func recentRequestRow(_ log: RequestMetric) -> some View {
+    private func recentRequestRow(_ log: RequestMetric, cols: [TableColumnSpec], extraModelWidth: CGFloat) -> some View {
         let isSuccess = log.success ?? true
         let statusCode = log.statusCode ?? (isSuccess ? 200 : 500)
         let errText = (log.errorMsg ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let errOpen = expandedLogError == log.id
+        let timeSpec = rCol("time", in: cols)
+        let modelSpec = rCol("model", in: cols)
+        let upstreamSpec = rCol("upstream", in: cols)
+        let statusSpec = rCol("status", in: cols)
+        let latencySpec = rCol("latency", in: cols)
 
         return VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 8) {
-                Text(LapwingTheme.shortTime(log.timestamp))
-                    .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(LapwingTheme.text500(scheme))
-                    .frame(width: 62, alignment: .leading)
+                if recentColumnStore.isVisible(timeSpec) {
+                    Text(LapwingTheme.shortTime(log.timestamp))
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(LapwingTheme.text500(scheme))
+                        .lineLimit(1)
+                        .frame(width: recentColumnStore.width(for: timeSpec), alignment: .leading)
+                        .clipped()
+                }
 
                 Text(log.requestedModel ?? log.model ?? "—")
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
                     .foregroundStyle(LapwingTheme.text900(scheme))
                     .lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(width: recentColumnStore.width(for: modelSpec) + extraModelWidth, alignment: .leading)
+                    .clipped()
 
-                Text(log.provider ?? "—")
-                    .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(LapwingTheme.text500(scheme))
-                    .lineLimit(1)
-                    .frame(width: 96, alignment: .leading)
-
-                Group {
-                    if !isSuccess && !errText.isEmpty {
-                        Button {
-                            expandedLogError = errOpen ? nil : log.id
-                        } label: {
-                            StatusPill(text: "\(statusCode)", color: LapwingTheme.rose, dot: true)
-                        }
-                        .buttonStyle(.plain)
-                        .help(model.t("providers.tip_toggle_error_detail", fallback: "Click to toggle error details"))
-                    } else {
-                        StatusPill(
-                            text: "\(statusCode)",
-                            color: isSuccess ? LapwingTheme.emerald : LapwingTheme.rose,
-                            dot: true
-                        )
-                    }
+                if recentColumnStore.isVisible(upstreamSpec) {
+                    Text(log.provider ?? "—")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(LapwingTheme.text500(scheme))
+                        .lineLimit(1)
+                        .frame(width: recentColumnStore.width(for: upstreamSpec), alignment: .leading)
+                        .clipped()
                 }
-                .frame(width: 64, alignment: .center)
 
-                Text(LapwingTheme.formatLatency(log.durationMS))
-                    .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(LapwingTheme.text500(scheme))
-                    .frame(width: 60, alignment: .trailing)
+                if recentColumnStore.isVisible(statusSpec) {
+                    Group {
+                        if !isSuccess && !errText.isEmpty {
+                            Button {
+                                expandedLogError = errOpen ? nil : log.id
+                            } label: {
+                                StatusPill(text: "\(statusCode)", color: LapwingTheme.rose, dot: true)
+                            }
+                            .buttonStyle(.plain)
+                            .help(model.t("providers.tip_toggle_error_detail", fallback: "Click to toggle error details"))
+                        } else {
+                            StatusPill(
+                                text: "\(statusCode)",
+                                color: isSuccess ? LapwingTheme.emerald : LapwingTheme.rose,
+                                dot: true
+                            )
+                        }
+                    }
+                    .frame(width: recentColumnStore.width(for: statusSpec), alignment: .center)
+                    .clipped()
+                }
+
+                if recentColumnStore.isVisible(latencySpec) {
+                    Text(LapwingTheme.formatLatency(log.durationMS))
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(LapwingTheme.text500(scheme))
+                        .lineLimit(1)
+                        .frame(width: recentColumnStore.width(for: latencySpec), alignment: .trailing)
+                        .clipped()
+                }
             }
 
             if !isSuccess && errOpen && !errText.isEmpty {

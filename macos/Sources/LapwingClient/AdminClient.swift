@@ -99,9 +99,35 @@ public struct AdminClient: Sendable {
     }
 
     public func saveRoutes(_ routes: [RouteConfig]) async throws -> GatewayWriteResponse {
+        // Legacy helper kept for compatibility; prefer createRoute/updateRoute/deleteRoute.
         let wrapper: [String: [RouteConfig]] = ["routes": routes]
         let body = try JSONEncoder().encode(wrapper)
         return try await send(method: "PUT", path: "/api/routes", body: body)
+    }
+
+    public func createRoute(_ route: RouteConfig) async throws -> GatewayWriteResponse {
+        let body = try JSONEncoder().encode(route)
+        return try await send(method: "POST", path: "/api/routes", body: body)
+    }
+
+    public func updateRoute(originalID: String, route: RouteConfig) async throws -> GatewayWriteResponse {
+        struct PutPayload: Encodable {
+            let original_id: String
+            let route: RouteConfig
+        }
+        let body = try JSONEncoder().encode(PutPayload(original_id: originalID, route: route))
+        return try await send(method: "PUT", path: "/api/routes", body: body)
+    }
+
+    public func deleteRoute(id: String) async throws -> GatewayWriteResponse {
+        let data = try await requestData(
+            method: "DELETE",
+            path: "/api/routes",
+            query: [URLQueryItem(name: "id", value: id)],
+            body: nil,
+            timeout: 15
+        )
+        return try JSONDecoder().decode(GatewayWriteResponse.self, from: data)
     }
 
     public func models(
@@ -109,7 +135,8 @@ public struct AdminClient: Sendable {
         limit: Int = 100,
         q: String? = nil,
         provider: String? = nil,
-        free: Bool? = nil
+        free: Bool? = nil,
+        all: Bool = false
     ) async throws -> ModelsPage {
         var query = [
             URLQueryItem(name: "offset", value: String(offset)),
@@ -120,6 +147,7 @@ public struct AdminClient: Sendable {
             query.append(URLQueryItem(name: "provider", value: provider))
         }
         if let free { query.append(URLQueryItem(name: "free", value: free ? "true" : "false")) }
+        if all { query.append(URLQueryItem(name: "all", value: "true")) }
         return try await get("/api/models", query: query)
     }
 
@@ -135,8 +163,12 @@ public struct AdminClient: Sendable {
         try await get("/api/stats")
     }
 
-    public func chart(range: String = "24h") async throws -> ChartData {
-        try await get("/api/chart", query: [URLQueryItem(name: "range", value: range)])
+    public func chart(range: String = "24h", source: String? = "gateway") async throws -> ChartData {
+        var query = [URLQueryItem(name: "range", value: range)]
+        if let source, !source.isEmpty {
+            query.append(URLQueryItem(name: "source", value: source))
+        }
+        return try await get("/api/chart", query: query)
     }
 
     public func checkHealth() async throws -> [String: String] {
@@ -165,7 +197,7 @@ public struct AdminClient: Sendable {
 
     public func testModel(provider: String, model: String) async throws -> TestProbeResponse {
         let body = try JSONSerialization.data(withJSONObject: ["provider": provider, "model": model])
-        return try await send(method: "POST", path: "/api/models/test", body: body, timeout: 30)
+        return try await send(method: "POST", path: "/api/models/test", body: body, timeout: 45)
     }
 
     public func unfreezeProvider(_ name: String?) async throws -> UnfreezeResponse {
@@ -184,12 +216,16 @@ public struct AdminClient: Sendable {
         ]
         if let projectID = provider.projectID { payload["project_id"] = projectID }
         if let location = provider.location { payload["location"] = location }
+        if let creds = provider.credentialsJSON, !creds.isEmpty { payload["credentials_json"] = creds }
+        if let authType = provider.authType, !authType.isEmpty { payload["auth_type"] = authType }
+        if let headers = provider.customHeaders, !headers.isEmpty { payload["custom_headers"] = headers }
         let body = try JSONSerialization.data(withJSONObject: payload)
         return try await send(method: "POST", path: "/api/providers/fetch-models", body: body, timeout: 30)
     }
 
     public func revealProviderSecret(_ name: String) async throws -> String {
-        let res: [String: String] = try await get("/api/providers/secret", query: [URLQueryItem(name: "name", value: name)])
+        let body = try JSONSerialization.data(withJSONObject: ["provider": name])
+        let res: [String: String] = try await send(method: "POST", path: "/api/providers/secret", body: body)
         return res["api_key"] ?? res["secret"] ?? ""
     }
 
@@ -211,6 +247,8 @@ public struct AdminClient: Sendable {
         provider: String? = nil,
         model: String? = nil,
         status: String? = nil,
+        statusCode: String? = nil,
+        modality: String? = nil,
         range: String? = nil,
         keyword: String? = nil
     ) async throws -> LogsResponse {
@@ -222,6 +260,8 @@ public struct AdminClient: Sendable {
         if let provider, !provider.isEmpty { query.append(URLQueryItem(name: "provider", value: provider)) }
         if let model, !model.isEmpty { query.append(URLQueryItem(name: "model", value: model)) }
         if let status, !status.isEmpty { query.append(URLQueryItem(name: "status", value: status)) }
+        if let statusCode, !statusCode.isEmpty { query.append(URLQueryItem(name: "status_code", value: statusCode)) }
+        if let modality, !modality.isEmpty { query.append(URLQueryItem(name: "modality", value: modality)) }
         if let range, !range.isEmpty { query.append(URLQueryItem(name: "range", value: range)) }
         if let keyword, !keyword.isEmpty { query.append(URLQueryItem(name: "keyword", value: keyword)) }
         return try await get("/api/logs", query: query)
@@ -231,12 +271,20 @@ public struct AdminClient: Sendable {
         range: String = "today",
         client: String? = nil,
         provider: String? = nil,
-        model: String? = nil
+        model: String? = nil,
+        status: String? = nil,
+        statusCode: String? = nil,
+        modality: String? = nil,
+        keyword: String? = nil
     ) async throws -> LogsAnalyticsResponse {
         var query = [URLQueryItem(name: "range", value: range)]
         if let client, !client.isEmpty { query.append(URLQueryItem(name: "client", value: client)) }
         if let provider, !provider.isEmpty { query.append(URLQueryItem(name: "provider", value: provider)) }
         if let model, !model.isEmpty { query.append(URLQueryItem(name: "model", value: model)) }
+        if let status, !status.isEmpty { query.append(URLQueryItem(name: "status", value: status)) }
+        if let statusCode, !statusCode.isEmpty { query.append(URLQueryItem(name: "status_code", value: statusCode)) }
+        if let modality, !modality.isEmpty { query.append(URLQueryItem(name: "modality", value: modality)) }
+        if let keyword, !keyword.isEmpty { query.append(URLQueryItem(name: "keyword", value: keyword)) }
         return try await get("/api/logs/analytics", query: query)
     }
 
@@ -301,19 +349,19 @@ public struct AdminClient: Sendable {
     }
 
     public func applyAgent(agentID: String, model: String? = nil) async throws -> GatewayWriteResponse {
-        var payload: [String: Any] = ["agent_id": agentID, "id": agentID]
+        var payload: [String: Any] = ["agent": agentID]
         if let model, !model.isEmpty { payload["model"] = model }
         let body = try JSONSerialization.data(withJSONObject: payload)
         return try await send(method: "POST", path: "/api/agents/apply", body: body, timeout: 20)
     }
 
     public func restoreAgent(agentID: String) async throws -> GatewayWriteResponse {
-        let body = try JSONSerialization.data(withJSONObject: ["agent_id": agentID, "id": agentID])
+        let body = try JSONSerialization.data(withJSONObject: ["agent": agentID])
         return try await send(method: "POST", path: "/api/agents/restore", body: body, timeout: 20)
     }
 
     public func launchAgentTerminal(agentID: String) async throws -> GatewayWriteResponse {
-        let body = try JSONSerialization.data(withJSONObject: ["agent_id": agentID, "id": agentID])
+        let body = try JSONSerialization.data(withJSONObject: ["agent": agentID])
         return try await send(method: "POST", path: "/api/agents/launch-terminal", body: body)
     }
 
@@ -322,12 +370,12 @@ public struct AdminClient: Sendable {
     }
 
     public func applyMCPAgent(agentID: String) async throws -> GatewayWriteResponse {
-        let body = try JSONSerialization.data(withJSONObject: ["agent_id": agentID, "id": agentID])
+        let body = try JSONSerialization.data(withJSONObject: ["agent": agentID])
         return try await send(method: "POST", path: "/api/agents/mcp/apply", body: body)
     }
 
     public func removeMCPAgent(agentID: String) async throws -> GatewayWriteResponse {
-        let body = try JSONSerialization.data(withJSONObject: ["agent_id": agentID, "id": agentID])
+        let body = try JSONSerialization.data(withJSONObject: ["agent": agentID])
         return try await send(method: "POST", path: "/api/agents/mcp/remove", body: body)
     }
 
@@ -417,15 +465,22 @@ public struct AdminClient: Sendable {
 
     // MARK: - Playground & Media
 
-    public func playgroundChat(model: String, messages: [[String: String]]) async throws -> (text: String, latencyMS: Int, usage: String) {
+    public func playgroundChat(
+        model: String,
+        messages: [[String: String]],
+        temperature: Double? = nil,
+        maxTokens: Int? = nil
+    ) async throws -> (text: String, latencyMS: Int, usage: String) {
         let start = Date()
-        let payload: [String: Any] = [
+        var payload: [String: Any] = [
             "model": model,
             "messages": messages,
             "stream": false
         ]
+        if let temperature { payload["temperature"] = temperature }
+        if let maxTokens, maxTokens > 0 { payload["max_tokens"] = maxTokens }
         let body = try JSONSerialization.data(withJSONObject: payload)
-        let data = try await requestData(method: "POST", path: "/v1/chat/completions", query: [], body: body, timeout: 120)
+        let data = try await requestData(method: "POST", path: "/api/playground/chat", query: [], body: body, timeout: 120)
         let ms = Int(Date().timeIntervalSince(start) * 1000)
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return (String(data: data, encoding: .utf8) ?? "", ms, "")
@@ -464,14 +519,14 @@ public struct AdminClient: Sendable {
     }
 
     public func applyAgentProvider(agentID: String, provider: String, model: String? = nil) async throws -> GatewayWriteResponse {
-        var payload: [String: Any] = ["agent_id": agentID, "id": agentID, "provider": provider]
+        var payload: [String: Any] = ["agent": agentID, "provider": provider]
         if let model, !model.isEmpty { payload["model"] = model }
         let body = try JSONSerialization.data(withJSONObject: payload)
         return try await send(method: "POST", path: "/api/agents/apply-provider", body: body, timeout: 20)
     }
 
     public func testAgent(agentID: String) async throws -> GatewayWriteResponse {
-        let body = try JSONSerialization.data(withJSONObject: ["agent_id": agentID, "id": agentID])
+        let body = try JSONSerialization.data(withJSONObject: ["agent": agentID])
         return try await send(method: "POST", path: "/api/agents/test", body: body, timeout: 30)
     }
 

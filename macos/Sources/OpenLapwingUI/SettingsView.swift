@@ -43,6 +43,7 @@ struct SettingsView: View {
     @State private var verboseLogging = false
     @State private var saving = false
     @State private var isDirty = false
+    @State private var suppressDirtyTracking = false
 
     // Proxy test
     @State private var testingProxy = false
@@ -158,11 +159,11 @@ struct SettingsView: View {
         }
         .onAppear {
             loadFromConfig()
-            if model.pendingSettingsSection == "about" {
-                section = .about
-                model.pendingSettingsSection = nil
-            }
+            consumePendingSection()
             Task { await fetchRuntimeInfo() }
+        }
+        .onChange(of: model.pendingSettingsSection) { _, _ in
+            consumePendingSection()
         }
         .onChange(of: model.config?.config) { _, _ in
             if !isDirty { loadFromConfig() }
@@ -451,16 +452,38 @@ struct SettingsView: View {
                     }
                     .textFieldStyle(.plain)
                     .font(.system(size: 12, design: .monospaced))
-                    .onChange(of: apiKey) { _, _ in isDirty = true }
+                    .onChange(of: apiKey) { _, _ in
+                        if !suppressDirtyTracking { isDirty = true }
+                    }
 
                     if !apiKey.isEmpty {
                         Button {
-                            model.copyToClipboard(apiKey)
-                            showToast(.success, model.t("common.copied", fallback: "Copied API key"))
+                            Task {
+                                var val = apiKey
+                                if val.contains("•") {
+                                    guard let plain = await resolvePlainGatewayKey() else {
+                                        showToast(.error, model.t("settings.reveal_key_failed", fallback: "Failed to reveal gateway API key"))
+                                        return
+                                    }
+                                    val = plain
+                                }
+                                model.copyToClipboard(val)
+                                showToast(.success, model.t("common.copied", fallback: "Copied API key"))
+                            }
                         } label: { Image(systemName: "doc.on.doc").foregroundStyle(LapwingTheme.mutedText(scheme)) }
                         .buttonStyle(.plain)
                     }
-                    Button { showAPIKey.toggle() } label: {
+                    Button {
+                        Task {
+                            if !showAPIKey && apiKey.contains("•") {
+                                guard await resolvePlainGatewayKey() != nil else {
+                                    showToast(.error, model.t("settings.reveal_key_failed", fallback: "Failed to reveal gateway API key"))
+                                    return
+                                }
+                            }
+                            showAPIKey.toggle()
+                        }
+                    } label: {
                         Image(systemName: showAPIKey ? "eye.slash" : "eye").foregroundStyle(LapwingTheme.mutedText(scheme))
                     }
                     .buttonStyle(.plain)
@@ -496,8 +519,16 @@ struct SettingsView: View {
                             .font(.system(size: 11)).foregroundStyle(LapwingTheme.mutedText(scheme))
                     }
                     Spacer()
-                    LapwingSwitch(isOn: $allowLan, activeColor: LapwingTheme.violet)
-                        .onChange(of: allowLan) { _, _ in isDirty = true }
+                    LapwingSwitch(
+                        isOn: Binding(
+                            get: { allowLan },
+                            set: { val in
+                                allowLan = val
+                                Task { await saveInstantLan(val) }
+                            }
+                        ),
+                        activeColor: LapwingTheme.violet
+                    )
                 }
 
                 if allowLan {
@@ -608,7 +639,13 @@ struct SettingsView: View {
                             .font(.system(size: 11)).foregroundStyle(LapwingTheme.mutedText(scheme))
                     }
                     Spacer()
-                    Picker("", selection: $logRetentionDays) {
+                    Picker("", selection: Binding(
+                        get: { logRetentionDays },
+                        set: { days in
+                            logRetentionDays = days
+                            Task { await saveInstantRetention(days) }
+                        }
+                    )) {
                         Text(model.t("settings.retention_30d", fallback: "Last 30 Days")).tag(30)
                         Text(model.t("settings.retention_90d", fallback: "Last 90 Days")).tag(90)
                         Text(model.t("settings.retention_180d", fallback: "Last 180 Days")).tag(180)
@@ -617,7 +654,6 @@ struct SettingsView: View {
                     }
                     .pickerStyle(.menu)
                     .frame(width: 230)
-                    .onChange(of: logRetentionDays) { _, _ in isDirty = true }
                 }
 
                 Divider().background(LapwingTheme.borderSubtle(scheme))
@@ -671,17 +707,25 @@ struct SettingsView: View {
                     .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(LapwingTheme.border(scheme), lineWidth: 1))
 
                     VStack(alignment: .leading, spacing: 5) {
+                        let passPlaceholder = includeSecrets
+                            ? model.t("settings.backup_passphrase_placeholder_req", fallback: "Enter passphrase (min 4 characters)")
+                            : model.t("settings.backup_passphrase_placeholder_opt", fallback: "Optional passphrase (leave blank for unencrypted JSON)")
                         HStack {
                             Text(model.t("settings.backup_passphrase_label", fallback: "Encryption Passphrase")).font(.system(size: 11.5, weight: .semibold))
                             Spacer()
-                            StatusPill(text: model.t("settings.backup_passphrase_required_tag", fallback: "Required · min 4 chars"), color: LapwingTheme.violet500)
+                            StatusPill(
+                                text: includeSecrets
+                                    ? model.t("settings.backup_passphrase_required_tag", fallback: "Required · min 4 chars")
+                                    : model.t("settings.backup_passphrase_optional_tag", fallback: "Optional"),
+                                color: includeSecrets ? LapwingTheme.violet500 : LapwingTheme.text400(scheme)
+                            )
                         }
                         HStack {
                             Group {
                                 if showExportPass {
-                                    TextField(model.t("settings.backup_passphrase_placeholder_req", fallback: "Enter passphrase (min 4 characters)"), text: $exportPassphrase)
+                                    TextField(passPlaceholder, text: $exportPassphrase)
                                 } else {
-                                    SecureField(model.t("settings.backup_passphrase_placeholder_req", fallback: "Enter passphrase (min 4 characters)"), text: $exportPassphrase)
+                                    SecureField(passPlaceholder, text: $exportPassphrase)
                                 }
                             }
                             .textFieldStyle(.plain)
@@ -704,7 +748,7 @@ struct SettingsView: View {
                             Label(exportBusy ? model.t("settings.backup_exporting", fallback: "Exporting…") : model.t("settings.backup_export_btn", fallback: "Export Backup (.lapwing-backup)"), systemImage: "square.and.arrow.down")
                         }
                         .buttonStyle(PrimaryVioletButtonStyle())
-                        .disabled(exportBusy || (includeSecrets && exportPassphrase.count < 4))
+                        .disabled(exportBusy || (includeSecrets && exportPassphrase.count < 4) || (!includeSecrets && !exportPassphrase.isEmpty && exportPassphrase.count < 4))
                     }
                 }
                 .padding(14)
@@ -808,6 +852,8 @@ struct SettingsView: View {
         let rawBuildTime = (model.health?.buildTime ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let buildTime = rawBuildTime.isEmpty ? "—" : rawBuildTime
         let online = model.health?.status == "ok" || model.health?.status == "healthy" || model.health != nil
+        let pendingRestart = model.health?.pendingRestart ?? model.config?.pendingRestart ?? false
+        let paused = model.health?.paused ?? model.stats?.paused ?? false
 
         return VStack(alignment: .leading, spacing: 14) {
             Text(model.t("settings.sec_about", fallback: "About")).font(.system(size: 15, weight: .bold))
@@ -844,9 +890,19 @@ struct SettingsView: View {
 
                 Spacer()
 
+                let statusText: String = !online
+                    ? model.t("common.offline", fallback: "Daemon Offline")
+                    : (pendingRestart
+                        ? model.t("settings.runtime_pending_restart", fallback: "Restart Required")
+                        : (paused
+                            ? model.t("nav.paused", fallback: "Paused")
+                            : model.t("settings.runtime_online", fallback: "Core Daemon Online")))
+                let statusColor: Color = !online
+                    ? LapwingTheme.rose
+                    : (pendingRestart || paused ? LapwingTheme.amber : LapwingTheme.emerald)
                 StatusPill(
-                    text: online ? model.t("settings.runtime_online", fallback: "Core Daemon Online") : model.t("common.offline", fallback: "Daemon Offline"),
-                    color: online ? LapwingTheme.emerald : LapwingTheme.rose,
+                    text: statusText,
+                    color: statusColor,
                     dot: true
                 )
             }
@@ -972,8 +1028,39 @@ struct SettingsView: View {
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(LapwingTheme.border(scheme), lineWidth: 1))
     }
 
+    private func consumePendingSection() {
+        guard let pending = model.pendingSettingsSection else { return }
+        switch pending {
+        case "about": section = .about
+        case "storage", "backup": section = .backup
+        case "network": section = .network
+        case "general": section = .general
+        default: return
+        }
+        model.pendingSettingsSection = nil
+    }
+
+    private func resolvePlainGatewayKey() async -> String? {
+        if !apiKey.contains("•") {
+            return apiKey
+        }
+        do {
+            let plain = try await model.admin.revealProviderSecret("__gateway__")
+            if !plain.isEmpty && !plain.contains("•") {
+                suppressDirtyTracking = true
+                apiKey = plain
+                suppressDirtyTracking = false
+                return plain
+            }
+        } catch {
+            // Surface caller-provided toast
+        }
+        return nil
+    }
+
     private func loadFromConfig() {
         guard let cfg = model.config?.config else { return }
+        suppressDirtyTracking = true
         port = cfg.port ?? model.health?.port ?? "8399"
         proxyURL = cfg.proxyURL ?? ""
         apiKey = cfg.apiKey ?? ""
@@ -982,6 +1069,7 @@ struct SettingsView: View {
         launchAtLogin = cfg.launchAtLogin ?? false
         minimizeToTray = cfg.minimizeToTray ?? true
         verboseLogging = cfg.verboseLogging ?? false
+        suppressDirtyTracking = false
         isDirty = false
     }
 
@@ -994,11 +1082,38 @@ struct SettingsView: View {
         if ok { showToast(.success, "Preferences updated") }
     }
 
+    private func saveInstantLan(_ value: Bool) async {
+        guard var cfg = model.config?.config else { return }
+        cfg.allowLan = value
+        let ok = await model.saveDeviceConfig(cfg)
+        if ok {
+            showToast(.success, model.t("settings.saved_success", fallback: "Settings saved successfully!"))
+        } else {
+            showToast(.error, model.errorMessage ?? model.t("common.error", fallback: "Failed to save settings"))
+        }
+    }
+
+    private func saveInstantRetention(_ days: Int) async {
+        guard var cfg = model.config?.config else { return }
+        cfg.logRetentionDays = days
+        let ok = await model.saveDeviceConfig(cfg)
+        if ok {
+            showToast(.success, model.t("settings.saved_success", fallback: "Settings saved successfully!"))
+        } else {
+            showToast(.error, model.errorMessage ?? model.t("common.error", fallback: "Failed to save settings"))
+        }
+    }
+
     private func saveSettings() async {
         guard var cfg = model.config?.config else { return }
+        let trimmedPort = port.trimmingCharacters(in: .whitespaces)
+        guard let portNum = Int(trimmedPort), (1...65535).contains(portNum) else {
+            showToast(.error, model.t("settings.port_invalid", fallback: "Port must be an integer between 1 and 65535"))
+            return
+        }
         saving = true
         defer { saving = false }
-        cfg.port = port.trimmingCharacters(in: .whitespaces)
+        cfg.port = String(portNum)
         cfg.proxyURL = proxyURL.trimmingCharacters(in: .whitespaces)
         cfg.apiKey = apiKey.trimmingCharacters(in: .whitespaces)
         cfg.allowLan = allowLan
@@ -1009,6 +1124,7 @@ struct SettingsView: View {
         let ok = await model.saveDeviceConfig(cfg)
         if ok {
             isDirty = false
+            showAPIKey = false
             showToast(.success, model.t("settings.saved_success", fallback: "Settings saved successfully!"))
         } else {
             showToast(.error, model.errorMessage ?? model.t("common.error", fallback: "Failed to save settings"))

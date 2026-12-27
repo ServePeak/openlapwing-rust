@@ -65,6 +65,7 @@ final class DashboardModel: ObservableObject {
     @Published var modelScores: [String: ModelScoreEntry] = [:]
 
     @Published var logs: [RequestMetric] = []
+    @Published var recentLogs: [RequestMetric] = []
     @Published var logsTotal = 0
     @Published var logsPage = 1
     @Published var logsAnalytics: LogsAnalyticsResponse?
@@ -142,8 +143,9 @@ final class DashboardModel: ObservableObject {
         async let mTask: Void = loadModels(offset: 0)
         async let scTask: Void = fetchModelScores()
         async let lTask: Void = loadLogs(page: 1)
+        async let rlTask: Void = fetchRecentLogs()
         async let aTask: Void = fetchLogsAnalytics(range: "today")
-        _ = await (hTask, sTask, cTask, cfgTask, rTask, mTask, scTask, lTask, aTask)
+        _ = await (hTask, sTask, cTask, cfgTask, rTask, mTask, scTask, lTask, rlTask, aTask)
 
         // Secondary tabs (best-effort; do not raise global banner if daemon hasn't registered them yet)
         await fetchAgents(reportError: false)
@@ -180,9 +182,7 @@ final class DashboardModel: ObservableObject {
         do {
             let s = try await admin.stats()
             stats = s
-            if let fp = s.frozenProviders, !fp.isEmpty {
-                frozenProviders = fp
-            }
+            frozenProviders = s.frozenProviders ?? []
             endpointErrors.removeValue(forKey: "stats")
         } catch {
             recordError("stats", error)
@@ -213,9 +213,7 @@ final class DashboardModel: ObservableObject {
             let res = try await admin.routes()
             routes = res.routes
             mediaPools = res.mediaPools
-            if let fp = res.frozenProviders {
-                frozenProviders = fp
-            }
+            frozenProviders = res.frozenProviders ?? []
             endpointErrors.removeValue(forKey: "routes")
         } catch {
             recordError("routes", error)
@@ -231,9 +229,9 @@ final class DashboardModel: ObservableObject {
         }
     }
 
-    func loadModels(offset: Int, q: String? = nil, provider: String? = nil, free: Bool? = nil) async {
+    func loadModels(offset: Int, q: String? = nil, provider: String? = nil, free: Bool? = nil, all: Bool = true) async {
         do {
-            let page = try await admin.models(offset: max(0, offset), limit: pageSize, q: q, provider: provider, free: free)
+            let page = try await admin.models(offset: max(0, offset), limit: pageSize, q: q, provider: provider, free: free, all: all)
             models = page.data
             modelsTotal = page.total
             modelsOffset = page.offset
@@ -244,9 +242,39 @@ final class DashboardModel: ObservableObject {
         }
     }
 
-    func loadLogs(page: Int, client: String? = nil, provider: String? = nil, model: String? = nil, status: String? = nil, range: String? = nil, keyword: String? = nil) async {
+    func fetchRecentLogs() async {
         do {
-            let result = try await admin.logs(page: max(1, page), pageSize: 50, client: client, provider: provider, model: model, status: status, range: range, keyword: keyword)
+            let result = try await admin.logs(page: 1, pageSize: 10)
+            recentLogs = result.items
+        } catch {
+            // Keep existing recent snapshot if transient failure occurs
+        }
+    }
+
+    func loadLogs(
+        page: Int,
+        client: String? = nil,
+        provider: String? = nil,
+        model: String? = nil,
+        status: String? = nil,
+        range: String? = nil,
+        keyword: String? = nil,
+        statusCode: String? = nil,
+        modality: String? = nil
+    ) async {
+        do {
+            let result = try await admin.logs(
+                page: max(1, page),
+                pageSize: 50,
+                client: client,
+                provider: provider,
+                model: model,
+                status: status,
+                statusCode: statusCode,
+                modality: modality,
+                range: range,
+                keyword: keyword
+            )
             logs = result.items
             logsTotal = result.total
             logsPage = result.page
@@ -256,9 +284,27 @@ final class DashboardModel: ObservableObject {
         }
     }
 
-    func fetchLogsAnalytics(range: String, client: String? = nil, provider: String? = nil, model: String? = nil) async {
+    func fetchLogsAnalytics(
+        range: String,
+        client: String? = nil,
+        provider: String? = nil,
+        model: String? = nil,
+        status: String? = nil,
+        statusCode: String? = nil,
+        modality: String? = nil,
+        keyword: String? = nil
+    ) async {
         do {
-            logsAnalytics = try await admin.logsAnalytics(range: range, client: client, provider: provider, model: model)
+            logsAnalytics = try await admin.logsAnalytics(
+                range: range,
+                client: client,
+                provider: provider,
+                model: model,
+                status: status,
+                statusCode: statusCode,
+                modality: modality,
+                keyword: keyword
+            )
         } catch {
             // Keep UI responsive
         }
@@ -356,6 +402,51 @@ final class DashboardModel: ObservableObject {
         }
     }
 
+    func createRoute(_ route: RouteConfig) async -> String? {
+        do {
+            let res = try await admin.createRoute(route)
+            statusMessage = res.message ?? "Route created"
+            errorMessage = nil
+            await fetchRoutes()
+            await fetchConfig()
+            await loadModels(offset: 0)
+            await fetchHealth()
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    func updateRoute(originalID: String, route: RouteConfig) async -> String? {
+        do {
+            let res = try await admin.updateRoute(originalID: originalID, route: route)
+            statusMessage = res.message ?? "Route updated"
+            errorMessage = nil
+            await fetchRoutes()
+            await fetchConfig()
+            await loadModels(offset: 0)
+            await fetchHealth()
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    func deleteRoute(id: String) async -> String? {
+        do {
+            let res = try await admin.deleteRoute(id: id)
+            statusMessage = res.message ?? "Route deleted"
+            errorMessage = nil
+            await fetchRoutes()
+            await fetchConfig()
+            await loadModels(offset: 0)
+            await fetchHealth()
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
     func saveRoutes(_ updated: [RouteConfig]) async -> String? {
         do {
             let res = try await admin.saveRoutes(updated)
@@ -363,6 +454,7 @@ final class DashboardModel: ObservableObject {
             errorMessage = nil
             await fetchRoutes()
             await fetchConfig()
+            await loadModels(offset: 0)
             await fetchHealth()
             return nil
         } catch {
@@ -381,6 +473,7 @@ final class DashboardModel: ObservableObject {
             _ = try await admin.clearLogs()
             statusMessage = "Logs cleared"
             await loadLogs(page: 1)
+            await fetchRecentLogs()
             await fetchLogsAnalytics(range: "today")
             await fetchStats()
             await fetchChart(range: chartRange)

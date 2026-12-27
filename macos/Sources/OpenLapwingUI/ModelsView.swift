@@ -8,6 +8,8 @@ struct ModelsView: View {
 
     // Filters & sorting
     @State private var searchText = ""
+    @State private var appliedSearch = ""
+    @State private var searchTask: Task<Void, Never>? = nil
     @State private var statusFilter: StatusFilter = .available
     @State private var selectedProvider: String = "all"
     @State private var selectedModality: ModalityFilter = .all
@@ -23,6 +25,8 @@ struct ModelsView: View {
     @State private var fullCatalog: [ModelEntry] = []
     @State private var catalogLoaded = false
     @State private var catalogLoading = false
+    @State private var cachedRows: [EnrichedRow] = []
+    @State private var snap = FilterSnapshot()
 
     // UI popovers & expanders
     @State private var moreProvidersOpen = false
@@ -30,6 +34,21 @@ struct ModelsView: View {
     @State private var expandedRowIDs: Set<String> = []
     @State private var capabilityPopoverID: String? = nil
     @State private var pulsingAuto = false
+    @StateObject private var columnStore = TableColumnStore(tableID: "models")
+
+    private var modelColumns: [TableColumnSpec] {
+        [
+            TableColumnSpec(id: "model", title: model.t("models.th_model_name", fallback: "Model Name"), defaultWidth: 260, minWidth: 160, maxWidth: 680, hideable: false),
+            TableColumnSpec(id: "score", title: model.t("models.th_aa_score", fallback: "AA Score"), defaultWidth: 78, minWidth: 60, maxWidth: 180),
+            TableColumnSpec(id: "latency", title: model.t("models.th_latency", fallback: "Latency"), defaultWidth: 74, minWidth: 56, maxWidth: 180),
+            TableColumnSpec(id: "provider", title: model.t("models.th_source_provider", fallback: "Source Provider"), defaultWidth: 158, minWidth: 96, maxWidth: 360),
+            TableColumnSpec(id: "price", title: model.t("models.th_price", fallback: "Price / 1M"), defaultWidth: 96, minWidth: 68, maxWidth: 220),
+            TableColumnSpec(id: "context", title: model.t("models.th_context", fallback: "Context"), defaultWidth: 64, minWidth: 50, maxWidth: 160),
+            TableColumnSpec(id: "capability", title: model.t("models.th_capability", fallback: "Capability"), defaultWidth: 92, minWidth: 64, maxWidth: 240),
+            TableColumnSpec(id: "status", title: model.t("models.th_status", fallback: "Status"), defaultWidth: 88, minWidth: 64, maxWidth: 200),
+            TableColumnSpec(id: "actions", title: model.t("models.th_actions", fallback: "Actions"), defaultWidth: 152, minWidth: 112, maxWidth: 280, hideable: false),
+        ]
+    }
 
     // MARK: - Types
 
@@ -85,13 +104,13 @@ struct ModelsView: View {
     }
 
     private enum CategoryFilter: String, CaseIterable, Identifiable {
-        case all, coding, agent, reasoning, vision, fast
+        case all, coding, agentic, reasoning, vision, fast
         var id: String { rawValue }
         var localizedKey: String {
             switch self {
             case .all: return "models.tab_all"
             case .coding: return "models.score_cat_coding"
-            case .agent: return "models.score_cat_agentic"
+            case .agentic: return "models.score_cat_agentic"
             case .reasoning: return "models.score_cat_reasoning"
             case .vision: return "models.score_cat_vision"
             case .fast: return "models.score_cat_fast"
@@ -101,7 +120,7 @@ struct ModelsView: View {
             switch self {
             case .all: return "All"
             case .coding: return "Coding"
-            case .agent: return "Agent"
+            case .agentic: return "Agent"
             case .reasoning: return "Reasoning"
             case .vision: return "Vision"
             case .fast: return "Fast"
@@ -121,6 +140,8 @@ struct ModelsView: View {
         let id: String
         let entry: ModelEntry
         let providers: [(id: String, name: String)]
+        let providerIDsLower: Set<String>
+        let searchKey: String
         let available: Bool
         let latencyMS: Int?
         let contextWindow: Int?
@@ -132,6 +153,15 @@ struct ModelsView: View {
         let capabilities: [String]
         let score: ModelScoreEntry?
         let categories: Set<String>
+    }
+
+    private struct FilterSnapshot {
+        var statusCounts: (available: Int, all: Int, disabled: Int) = (0, 0, 0)
+        var afterStatusAndSearchCount: Int = 0
+        var providerCounts: [(id: String, name: String, count: Int, active: Bool)] = []
+        var modalityCounts: [ModalityFilter: Int] = [:]
+        var priceCounts: (all: Int, free: Int, paid: Int) = (0, 0, 0)
+        var filteredRows: [EnrichedRow] = []
     }
 
     // MARK: - Derived Data
@@ -255,8 +285,7 @@ struct ModelsView: View {
     }
 
     private func isExplicitFreeID(_ id: String) -> Bool {
-        let lower = id.lowercased()
-        return lower.hasSuffix(":free") || lower.contains("/free") || lower.hasSuffix("-free")
+        id.lowercased().contains("free")
     }
 
     private func buildRow(_ entry: ModelEntry) -> EnrichedRow {
@@ -295,13 +324,16 @@ struct ModelsView: View {
             freeFlag = true
         }
 
-        var cats: Set<String> = Set((score?.categories ?? []).map { $0.lowercased() })
+        var cats: Set<String> = Set((score?.categories ?? []).map {
+            let c = $0.lowercased()
+            return c == "agent" ? "agentic" : c
+        })
         let lower = entry.id.lowercased()
         if caps.contains("Code") || (score?.aaCoding ?? 0) >= 55 || (score?.aaEngineering ?? 0) >= 55 {
             cats.insert("coding")
         }
         if (score?.aaAgentic ?? 0) >= 55 || lower.contains("agent") {
-            cats.insert("agent")
+            cats.insert("agentic")
         }
         if caps.contains("Reasoning") || lower.contains("r1") || lower.contains("think") {
             cats.insert("reasoning")
@@ -313,10 +345,18 @@ struct ModelsView: View {
             cats.insert("fast")
         }
 
+        let provIDsLower = Set(provIDs.map { $0.lowercased() })
+        let searchKey = (
+            [entry.id.lowercased()]
+            + provPairs.flatMap { [$0.id.lowercased(), $0.name.lowercased()] }
+        ).joined(separator: "\0")
+
         return EnrichedRow(
             id: entry.id,
             entry: entry,
             providers: provPairs,
+            providerIDsLower: provIDsLower,
+            searchKey: searchKey,
             available: isAvail,
             latencyMS: bestLatency,
             contextWindow: bestContext,
@@ -331,124 +371,97 @@ struct ModelsView: View {
         )
     }
 
-    private var allRows: [EnrichedRow] {
-        sourceEntries.map(buildRow)
+    private func recomputeCachedRows() {
+        cachedRows = sourceEntries.map(buildRow)
+        recomputeFilterSnapshot()
     }
 
-    private var statusCounts: (available: Int, all: Int, disabled: Int) {
-        let rows = allRows
-        let avail = rows.filter(\.available).count
-        let disabled = rows.count - avail
-        let autoBonus = autoEntry != nil ? 1 : 0
-        let autoAvail = (autoEntry?.available != false && autoEntry != nil) ? 1 : 0
-        return (
-            available: avail + autoAvail,
-            all: rows.count + autoBonus,
-            disabled: disabled + (autoBonus - autoAvail)
-        )
-    }
+    private func recomputeFilterSnapshot() {
+        let rows = cachedRows
+        var availCount = 0
+        let q = appliedSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let selectedProvLower = selectedProvider.lowercased()
 
-    private var rowsAfterStatusAndSearch: [EnrichedRow] {
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return allRows.filter { row in
+        var afterStatusAndSearch: [EnrichedRow] = []
+        afterStatusAndSearch.reserveCapacity(rows.count)
+        var provCountMap: [String: Int] = [:]
+
+        for row in rows {
+            if row.available { availCount += 1 }
             switch statusFilter {
-            case .available: if !row.available { return false }
-            case .disabled: if row.available { return false }
+            case .available: if !row.available { continue }
+            case .disabled: if row.available { continue }
             case .all: break
             }
-            if !q.isEmpty {
-                let idMatch = row.id.lowercased().contains(q)
-                let provMatch = row.providers.contains { $0.id.lowercased().contains(q) || $0.name.lowercased().contains(q) }
-                if !idMatch && !provMatch { return false }
+            if !q.isEmpty && !row.searchKey.contains(q) {
+                continue
             }
-            return true
+            afterStatusAndSearch.append(row)
+            if !row.isRoute {
+                for p in row.providers {
+                    provCountMap[p.id, default: 0] += 1
+                }
+            }
         }
-    }
 
-    private var providerCounts: [(id: String, name: String, count: Int, active: Bool)] {
-        var counts: [String: Int] = [:]
-        for row in rowsAfterStatusAndSearch {
-            for p in row.providers {
-                counts[p.id, default: 0] += 1
-            }
-        }
-        var items: [(id: String, name: String, count: Int, active: Bool)] = []
+        let autoBonus = autoEntry != nil ? 1 : 0
+        let autoAvail = (autoEntry?.available != false && autoEntry != nil) ? 1 : 0
+        let sCounts = (
+            available: availCount + autoAvail,
+            all: rows.count + autoBonus,
+            disabled: (rows.count - availCount) + (autoBonus - autoAvail)
+        )
+
+        var provItems: [(id: String, name: String, count: Int, active: Bool)] = []
+        provItems.reserveCapacity(providerRecords.count + provCountMap.count)
         var seen: Set<String> = []
         for p in providerRecords {
             seen.insert(p.name)
-            items.append((
+            provItems.append((
                 id: p.name,
                 name: displayName(for: p.name),
-                count: counts[p.name] ?? 0,
+                count: provCountMap[p.name] ?? 0,
                 active: activeProviderSet.contains(p.name.lowercased())
             ))
         }
-        for (pid, cnt) in counts where !seen.contains(pid) {
-            items.append((id: pid, name: displayName(for: pid), count: cnt, active: true))
+        for (pid, cnt) in provCountMap where !seen.contains(pid) {
+            provItems.append((id: pid, name: displayName(for: pid), count: cnt, active: true))
         }
-        return items.sorted {
+        provItems.sort {
             if $0.active != $1.active { return $0.active && !$1.active }
             if $0.count != $1.count { return $0.count > $1.count }
             return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
         }
-    }
 
-    private var rowsAfterProvider: [EnrichedRow] {
-        guard selectedProvider != "all" else { return rowsAfterStatusAndSearch }
-        return rowsAfterStatusAndSearch.filter { row in
-            row.providers.contains { $0.id.lowercased() == selectedProvider.lowercased() }
-        }
-    }
+        var modCounts: [ModalityFilter: Int] = [.all: 0]
+        var freeCount = 0
+        var modTotal = 0
+        var filtered: [EnrichedRow] = []
 
-    private var modalityCounts: [ModalityFilter: Int] {
-        var map: [ModalityFilter: Int] = [.all: rowsAfterProvider.count]
-        for r in rowsAfterProvider {
-            map[r.modality, default: 0] += 1
-        }
-        return map
-    }
-
-    private var rowsAfterModality: [EnrichedRow] {
-        guard selectedModality != .all else { return rowsAfterProvider }
-        return rowsAfterProvider.filter { $0.modality == selectedModality }
-    }
-
-    private var priceCounts: (all: Int, free: Int, paid: Int) {
-        let base = rowsAfterModality
-        let free = base.filter(\.isFree).count
-        return (all: base.count, free: free, paid: base.count - free)
-    }
-
-    private var showPinnedAuto: Bool {
-        guard selectedProvider == "all",
-              selectedModality == .all || selectedModality == .chat,
-              selectedPrice == .all,
-              selectedCategory == .all else { return false }
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if !q.isEmpty && !"auto".contains(q) && !"smart".contains(q) { return false }
-        let autoAvail = autoEntry?.available != false
-        switch statusFilter {
-        case .available: return autoAvail
-        case .disabled: return !autoAvail
-        case .all: return true
-        }
-    }
-
-    private var filteredAndSortedRows: [EnrichedRow] {
-        var list = rowsAfterModality.filter { row in
+        for row in afterStatusAndSearch {
+            if selectedProvider != "all" && !row.providerIDsLower.contains(selectedProvLower) {
+                continue
+            }
+            modCounts[.all, default: 0] += 1
+            modCounts[row.modality, default: 0] += 1
+            if selectedModality != .all && row.modality != selectedModality {
+                continue
+            }
+            modTotal += 1
+            if row.isFree { freeCount += 1 }
             switch selectedPrice {
-            case .free: if !row.isFree { return false }
-            case .paid: if row.isFree { return false }
+            case .free: if !row.isFree { continue }
+            case .paid: if row.isFree { continue }
             case .all: break
             }
-            if selectedCategory != .all {
-                if !row.categories.contains(selectedCategory.rawValue) { return false }
+            if selectedCategory != .all && !row.categories.contains(selectedCategory.rawValue) {
+                continue
             }
-            return true
+            filtered.append(row)
         }
 
         if sortScore != .none {
-            list.sort { a, b in
+            filtered.sort { a, b in
                 let av = a.score?.aaIntelligence ?? -1
                 let bv = b.score?.aaIntelligence ?? -1
                 if av != bv {
@@ -459,7 +472,7 @@ struct ModelsView: View {
                 return a.id.localizedCaseInsensitiveCompare(b.id) == .orderedAscending
             }
         } else if sortLatency != .none {
-            list.sort { a, b in
+            filtered.sort { a, b in
                 let av = a.latencyMS ?? Int.max
                 let bv = b.latencyMS ?? Int.max
                 if av != bv {
@@ -468,7 +481,50 @@ struct ModelsView: View {
                 return a.id.localizedCaseInsensitiveCompare(b.id) == .orderedAscending
             }
         }
-        return list
+
+        snap = FilterSnapshot(
+            statusCounts: sCounts,
+            afterStatusAndSearchCount: afterStatusAndSearch.count,
+            providerCounts: provItems,
+            modalityCounts: modCounts,
+            priceCounts: (all: modTotal, free: freeCount, paid: modTotal - freeCount),
+            filteredRows: filtered
+        )
+    }
+
+    private var statusCounts: (available: Int, all: Int, disabled: Int) {
+        snap.statusCounts
+    }
+
+    private var providerCounts: [(id: String, name: String, count: Int, active: Bool)] {
+        snap.providerCounts
+    }
+
+    private var modalityCounts: [ModalityFilter: Int] {
+        snap.modalityCounts
+    }
+
+    private var priceCounts: (all: Int, free: Int, paid: Int) {
+        snap.priceCounts
+    }
+
+    private var showPinnedAuto: Bool {
+        guard selectedProvider == "all",
+              selectedModality == .all || selectedModality == .chat,
+              selectedPrice == .all,
+              selectedCategory == .all else { return false }
+        let q = appliedSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !q.isEmpty && !"auto".contains(q) && !"smart".contains(q) { return false }
+        let autoAvail = autoEntry?.available != false
+        switch statusFilter {
+        case .available: return autoAvail
+        case .disabled: return !autoAvail
+        case .all: return true
+        }
+    }
+
+    private var filteredAndSortedRows: [EnrichedRow] {
+        snap.filteredRows
     }
 
     private var displayedRows: [EnrichedRow] {
@@ -485,6 +541,37 @@ struct ModelsView: View {
 
     private var totalPages: Int {
         max(1, Int(ceil(Double(filteredAndSortedRows.count) / 100.0)))
+    }
+
+    private var filterTriggerKey: String {
+        "\(statusFilter.rawValue)|\(selectedProvider)|\(selectedModality.rawValue)|\(selectedPrice.rawValue)|\(selectedCategory.rawValue)|\(sortScore)|\(sortLatency)"
+    }
+
+    private var dataTriggerKey: String {
+        "\(fullCatalog.count)|\(model.models.count)|\(model.config?.config.providers?.count ?? 0)|\(model.modelScores.count)|\(catalogLoaded ? 1 : 0)"
+    }
+
+    private func handleSearchChanged(_ newValue: String) {
+        searchTask?.cancel()
+        if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            appliedSearch = ""
+            currentPage = 0
+            displayLimit = 100
+            paginationMode = .loadMore
+            recomputeFilterSnapshot()
+            return
+        }
+        searchTask = Task {
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            if Task.isCancelled { return }
+            await MainActor.run {
+                appliedSearch = newValue
+                currentPage = 0
+                displayLimit = 100
+                paginationMode = .loadMore
+                recomputeFilterSnapshot()
+            }
+        }
     }
 
     // MARK: - Body
@@ -504,15 +591,18 @@ struct ModelsView: View {
             withAnimation(.easeInOut(duration: 1.4).repeatForever(autoreverses: true)) {
                 pulsingAuto = true
             }
+            recomputeCachedRows()
             Task { await loadFullCatalog() }
         }
-        .onChange(of: searchText) { _, _ in
-            currentPage = 0
-            displayLimit = 100
-            paginationMode = .loadMore
+        .onChange(of: searchText) { _, newValue in
+            handleSearchChanged(newValue)
         }
-        .onChange(of: model.models.count) { _, _ in
-            if !catalogLoaded {
+        .onChange(of: filterTriggerKey) { _, _ in
+            recomputeFilterSnapshot()
+        }
+        .onChange(of: dataTriggerKey) { _, _ in
+            recomputeCachedRows()
+            if !catalogLoaded && !model.models.isEmpty {
                 Task { await loadFullCatalog() }
             }
         }
@@ -630,7 +720,7 @@ struct ModelsView: View {
                 // Provider chips row
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 7) {
-                        providerChip(id: "all", label: model.t("models.tab_all_providers", fallback: "All Providers"), count: rowsAfterStatusAndSearch.count, isAll: true)
+                        providerChip(id: "all", label: model.t("models.tab_all_providers", fallback: "All Providers"), count: snap.afterStatusAndSearchCount, isAll: true)
                         ForEach(topFour, id: \.id) { p in
                             providerChip(id: p.id, label: p.name, count: p.count, isAll: false)
                         }
@@ -729,6 +819,11 @@ struct ModelsView: View {
         }
         .buttonStyle(.plain)
         .fixedSize(horizontal: true, vertical: false)
+        .help(
+            model.t("models.tip_status_count", fallback: "{{name}} matching models: {{count}}")
+                .replacingOccurrences(of: "{{name}}", with: label)
+                .replacingOccurrences(of: "{{count}}", with: "\(count)")
+        )
     }
 
     private func moreProvidersPopover(_ provs: [(id: String, name: String, count: Int, active: Bool)]) -> some View {
@@ -890,17 +985,28 @@ struct ModelsView: View {
         }
         .buttonStyle(.plain)
         .fixedSize(horizontal: true, vertical: false)
+        .help(
+            model.t("models.tip_status_count", fallback: "{{name}} matching models: {{count}}")
+                .replacingOccurrences(of: "{{name}}", with: title)
+                .replacingOccurrences(of: "{{count}}", with: "\(count)")
+        )
     }
 
     // MARK: - 9-Column Table
 
     private var tableCard: some View {
-        LapwingCard(padding: 0, cornerRadius: 14) {
+        let cols = modelColumns
+        let spacing: CGFloat = 8
+        let hPad: CGFloat = 14
+        let contentWidth = columnStore.totalWidth(for: cols, spacing: spacing, horizontalPadding: hPad)
+
+        return LapwingCard(padding: 0, cornerRadius: 14) {
             GeometryReader { geo in
-                let tableWidth = max(geo.size.width, 980)
-                ScrollView(.horizontal, showsIndicators: geo.size.width < 980) {
+                let tableWidth = max(geo.size.width, contentWidth)
+                let extra = max(0, tableWidth - contentWidth)
+                ScrollView(.horizontal, showsIndicators: contentWidth > geo.size.width) {
                     VStack(spacing: 0) {
-                        tableHeader
+                        tableHeader(cols: cols, extraModelWidth: extra)
                         Divider().background(LapwingTheme.border(scheme))
 
                         if displayedRows.isEmpty && !showPinnedAuto {
@@ -917,11 +1023,11 @@ struct ModelsView: View {
                             ScrollView(.vertical) {
                                 LazyVStack(spacing: 0) {
                                     if showPinnedAuto {
-                                        pinnedAutoRow
+                                        pinnedAutoRow(cols: cols, extraModelWidth: extra)
                                         Divider().background(LapwingTheme.tint200(LapwingTheme.violet500, scheme))
                                     }
                                     ForEach(displayedRows) { row in
-                                        modelRow(row)
+                                        modelRow(row, cols: cols, extraModelWidth: extra)
                                         if expandedRowIDs.contains(row.id) {
                                             expandedProvidersDrawer(row)
                                         }
@@ -937,51 +1043,99 @@ struct ModelsView: View {
         }
     }
 
-    private var tableHeader: some View {
-        HStack(spacing: 8) {
-            Text(model.t("models.th_model_name", fallback: "Model Name"))
-                .lineLimit(1)
-                .frame(minWidth: 210, maxWidth: .infinity, alignment: .leading)
+    private func colSpec(_ id: String, in cols: [TableColumnSpec]) -> TableColumnSpec {
+        cols.first(where: { $0.id == id }) ?? cols[0]
+    }
 
-            sortableHeader(model.t("models.th_aa_score", fallback: "AA Score"), active: sortScore != .none, dir: sortScore, width: 72, alignment: .leading) {
-                sortLatency = .none
-                sortScore = sortScore == .desc ? .asc : (sortScore == .asc ? .none : .desc)
+    private func tableHeader(cols: [TableColumnSpec], extraModelWidth: CGFloat) -> some View {
+        let modelSpec = colSpec("model", in: cols)
+        let scoreSpec = colSpec("score", in: cols)
+        let latSpec = colSpec("latency", in: cols)
+        let provSpec = colSpec("provider", in: cols)
+        let priceSpec = colSpec("price", in: cols)
+        let ctxSpec = colSpec("context", in: cols)
+        let capSpec = colSpec("capability", in: cols)
+        let statusSpec = colSpec("status", in: cols)
+        let actionsSpec = colSpec("actions", in: cols)
+
+        return HStack(spacing: 8) {
+            ResizableColumnHeaderCell(store: columnStore, spec: modelSpec, alignment: .leading) {
+                Text(modelSpec.title).lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if extraModelWidth > 0 {
+                Spacer().frame(width: extraModelWidth)
             }
 
-            sortableHeader(model.t("models.th_latency", fallback: "Latency"), active: sortLatency != .none, dir: sortLatency, width: 66, alignment: .leading) {
-                sortScore = .none
-                sortLatency = sortLatency == .asc ? .desc : (sortLatency == .desc ? .none : .asc)
+            if columnStore.isVisible(scoreSpec) {
+                ResizableColumnHeaderCell(store: columnStore, spec: scoreSpec, alignment: .leading) {
+                    sortableHeader(scoreSpec.title, active: sortScore != .none, dir: sortScore, width: columnStore.width(for: scoreSpec), alignment: .leading) {
+                        sortLatency = .none
+                        sortScore = sortScore == .desc ? .asc : (sortScore == .asc ? .none : .desc)
+                    }
+                }
+                .help(model.t("models.tip_sort_aa_score", fallback: "Sort by Artificial Analysis Intelligence Index"))
             }
 
-            Text(model.t("models.th_source_provider", fallback: "Source Provider"))
-                .lineLimit(1)
-                .frame(width: 148, alignment: .leading)
+            if columnStore.isVisible(latSpec) {
+                ResizableColumnHeaderCell(store: columnStore, spec: latSpec, alignment: .leading) {
+                    sortableHeader(latSpec.title, active: sortLatency != .none, dir: sortLatency, width: columnStore.width(for: latSpec), alignment: .leading) {
+                        sortScore = .none
+                        sortLatency = sortLatency == .asc ? .desc : (sortLatency == .desc ? .none : .asc)
+                    }
+                }
+                .help(model.t("models.tip_sort_latency", fallback: "Click to toggle latency sort (Asc / Desc / Default)"))
+            }
 
-            Text(model.t("models.th_price", fallback: "Price / 1M"))
-                .lineLimit(1)
-                .frame(width: 88, alignment: .leading)
+            if columnStore.isVisible(provSpec) {
+                ResizableColumnHeaderCell(store: columnStore, spec: provSpec, alignment: .leading) {
+                    Text(provSpec.title).lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
 
-            Text(model.t("models.th_context", fallback: "Context"))
-                .lineLimit(1)
-                .frame(width: 56, alignment: .leading)
+            if columnStore.isVisible(priceSpec) {
+                ResizableColumnHeaderCell(store: columnStore, spec: priceSpec, alignment: .leading) {
+                    Text(priceSpec.title).lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .help(model.t("models.tip_price_per_1m", fallback: "Cheapest input / output price per 1M tokens across providers"))
+            }
 
-            Text(model.t("models.th_capability", fallback: "Capability"))
-                .lineLimit(1)
-                .frame(width: 82, alignment: .leading)
+            if columnStore.isVisible(ctxSpec) {
+                ResizableColumnHeaderCell(store: columnStore, spec: ctxSpec, alignment: .leading) {
+                    Text(ctxSpec.title).lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .help(model.t("models.tip_context_window", fallback: "Context window size in tokens"))
+            }
 
-            Text(model.t("models.th_status", fallback: "Status"))
-                .lineLimit(1)
-                .frame(width: 80, alignment: .leading)
+            if columnStore.isVisible(capSpec) {
+                ResizableColumnHeaderCell(store: columnStore, spec: capSpec, alignment: .leading) {
+                    Text(capSpec.title).lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .help(model.t("models.th_capability", fallback: "Model capabilities and modalities"))
+            }
 
-            Text(model.t("models.th_actions", fallback: "Actions"))
-                .lineLimit(1)
-                .frame(width: 152, alignment: .trailing)
+            if columnStore.isVisible(statusSpec) {
+                ResizableColumnHeaderCell(store: columnStore, spec: statusSpec, alignment: .leading) {
+                    Text(statusSpec.title).lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+
+            ResizableColumnHeaderCell(store: columnStore, spec: actionsSpec, alignment: .trailing) {
+                Text(actionsSpec.title).lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            }
         }
         .font(.system(size: 11, weight: .semibold))
         .foregroundStyle(LapwingTheme.mutedText(scheme))
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .background(LapwingTheme.surface(scheme).opacity(0.72))
+        .columnVisibilityMenu(store: columnStore, columns: cols)
     }
 
     private func sortableHeader(_ title: String, active: Bool, dir: SortDirection, width: CGFloat, alignment: Alignment, onTap: @escaping () -> Void) -> some View {
@@ -993,15 +1147,24 @@ struct ModelsView: View {
                     .foregroundStyle(active ? LapwingTheme.violet500 : LapwingTheme.mutedText(scheme).opacity(0.7))
             }
             .foregroundStyle(active ? LapwingTheme.text900(scheme) : LapwingTheme.mutedText(scheme))
-            .frame(width: width, alignment: alignment)
+            .frame(maxWidth: .infinity, alignment: alignment)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
 
-    private var pinnedAutoRow: some View {
+    private func pinnedAutoRow(cols: [TableColumnSpec], extraModelWidth: CGFloat) -> some View {
         let isDef = defaultModel == "auto"
         let avail = autoEntry?.available != false
+        let modelSpec = colSpec("model", in: cols)
+        let scoreSpec = colSpec("score", in: cols)
+        let latSpec = colSpec("latency", in: cols)
+        let statusSpec = colSpec("status", in: cols)
+        let actionsSpec = colSpec("actions", in: cols)
+        let middleSpecs = ["provider", "price", "context", "capability"].map { colSpec($0, in: cols) }.filter { columnStore.isVisible($0) }
+        let middleSpan: CGFloat = middleSpecs.isEmpty ? 0 : (
+            middleSpecs.reduce(CGFloat(0)) { $0 + columnStore.width(for: $1) } + CGFloat(middleSpecs.count - 1) * 8
+        )
 
         return HStack(spacing: 8) {
             HStack(spacing: 7) {
@@ -1016,46 +1179,65 @@ struct ModelsView: View {
                     StatusPill(text: model.t("models.badge_default", fallback: "Default"), color: LapwingTheme.violet500, dot: true)
                 }
             }
-            .frame(minWidth: 210, maxWidth: .infinity, alignment: .leading)
+            .frame(width: columnStore.width(for: modelSpec) + extraModelWidth, alignment: .leading)
+            .clipped()
 
-            Text("-").font(.system(size: 11.5)).foregroundStyle(LapwingTheme.mutedText(scheme))
-                .frame(width: 72, alignment: .leading)
-            Text("-").font(.system(size: 11.5)).foregroundStyle(LapwingTheme.mutedText(scheme))
-                .frame(width: 66, alignment: .leading)
-
-            Text(model.t("models.auto_row_desc", fallback: "Gateway automatically picks from verified available models by health and latency"))
-                .font(.system(size: 11.5))
-                .foregroundStyle(LapwingTheme.mutedText(scheme))
-                .lineLimit(1)
-                .frame(width: 148 + 8 + 88 + 8 + 56 + 8 + 82, alignment: .leading)
-
-            HStack(spacing: 5) {
-                Circle().fill(avail ? LapwingTheme.emerald : LapwingTheme.rose).frame(width: 6, height: 6)
-                Text(avail ? model.t("models.status_available", fallback: "Available") : model.t("models.status_offline", fallback: "Disabled"))
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(LapwingTheme.labelColor(avail ? LapwingTheme.emerald : LapwingTheme.rose, scheme))
-                    .lineLimit(1)
+            if columnStore.isVisible(scoreSpec) {
+                Text("-").font(.system(size: 11.5)).foregroundStyle(LapwingTheme.mutedText(scheme))
+                    .frame(width: columnStore.width(for: scoreSpec), alignment: .leading)
             }
-            .frame(width: 80, alignment: .leading)
+            if columnStore.isVisible(latSpec) {
+                Text("-").font(.system(size: 11.5)).foregroundStyle(LapwingTheme.mutedText(scheme))
+                    .frame(width: columnStore.width(for: latSpec), alignment: .leading)
+            }
+            if middleSpan > 0 {
+                Text(model.t("models.auto_row_desc", fallback: "Gateway automatically picks from verified available models by health and latency"))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(LapwingTheme.mutedText(scheme))
+                    .lineLimit(1)
+                    .frame(width: middleSpan, alignment: .leading)
+                    .clipped()
+            }
+            if columnStore.isVisible(statusSpec) {
+                HStack(spacing: 5) {
+                    Circle().fill(avail ? LapwingTheme.emerald : LapwingTheme.rose).frame(width: 6, height: 6)
+                    Text(avail ? model.t("models.status_available", fallback: "Available") : model.t("models.status_offline", fallback: "Disabled"))
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(LapwingTheme.labelColor(avail ? LapwingTheme.emerald : LapwingTheme.rose, scheme))
+                        .lineLimit(1)
+                }
+                .frame(width: columnStore.width(for: statusSpec), alignment: .leading)
+                .clipped()
+            }
 
-            rowActions(modelID: "auto", firstProvider: nil, modality: .chat, isDefault: isDef)
-                .frame(width: 152, alignment: .trailing)
+            rowActions(modelID: "auto", firstProvider: nil, modality: .chat, isDefault: isDef, available: avail)
+                .frame(width: columnStore.width(for: actionsSpec), alignment: .trailing)
+                .clipped()
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .background(LapwingTheme.tint50(LapwingTheme.violet500, scheme))
     }
 
-    private func modelRow(_ row: EnrichedRow) -> some View {
+    private func modelRow(_ row: EnrichedRow, cols: [TableColumnSpec], extraModelWidth: CGFloat) -> some View {
         let isDef = defaultModel == row.id
         let firstProv = row.providers.first
         let extraProvCount = max(0, row.providers.count - 1)
         let isExpanded = expandedRowIDs.contains(row.id)
         let primaryCap = row.capabilities.first ?? "Chat"
         let extraCaps = max(0, row.capabilities.count - 1)
+        let modelSpec = colSpec("model", in: cols)
+        let scoreSpec = colSpec("score", in: cols)
+        let latSpec = colSpec("latency", in: cols)
+        let provSpec = colSpec("provider", in: cols)
+        let priceSpec = colSpec("price", in: cols)
+        let ctxSpec = colSpec("context", in: cols)
+        let capSpec = colSpec("capability", in: cols)
+        let statusSpec = colSpec("status", in: cols)
+        let actionsSpec = colSpec("actions", in: cols)
 
         return HStack(spacing: 8) {
-            // Model Name (generous width, never wraps vertically)
+            // Model Name
             HStack(spacing: 6) {
                 Text(row.id)
                     .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
@@ -1073,152 +1255,184 @@ struct ModelsView: View {
                     StatusPill(text: model.t("models.score_free_badge", fallback: "Free"), color: LapwingTheme.emerald)
                 }
             }
-            .frame(minWidth: 210, maxWidth: .infinity, alignment: .leading)
+            .frame(width: columnStore.width(for: modelSpec) + extraModelWidth, alignment: .leading)
+            .clipped()
 
             // AA Score
-            Group {
-                if let score = row.score, (score.aaIntelligence != nil || score.aaSpeed != nil) {
-                    ModelScoreBadgeView(entry: score)
-                } else {
-                    Text("-")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(LapwingTheme.mutedText(scheme))
+            if columnStore.isVisible(scoreSpec) {
+                Group {
+                    if let score = row.score, (score.aaIntelligence != nil || score.aaSpeed != nil) {
+                        ModelScoreBadgeView(entry: score)
+                            .help(scoreTooltip(score))
+                    } else {
+                        Text("-")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(LapwingTheme.mutedText(scheme))
+                    }
                 }
+                .frame(width: columnStore.width(for: scoreSpec), alignment: .leading)
+                .clipped()
             }
-            .frame(width: 72, alignment: .leading)
 
             // Latency
-            Text(row.latencyMS.map { LapwingTheme.formatLatency($0) } ?? "-")
-                .font(.system(size: 11.5, design: .monospaced))
-                .foregroundStyle(latencyColor(row.latencyMS))
-                .lineLimit(1)
-                .frame(width: 66, alignment: .leading)
+            if columnStore.isVisible(latSpec) {
+                Text(row.latencyMS.map { LapwingTheme.formatLatency($0) } ?? "-")
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(latencyColor(row.latencyMS))
+                    .lineLimit(1)
+                    .frame(width: columnStore.width(for: latSpec), alignment: .leading)
+                    .clipped()
+                    .help(
+                        row.latencyMS.flatMap { $0 > 0 ? model.t("models.tip_latency_ms", fallback: "Probed latency: {{ms}} ms").replacingOccurrences(of: "{{ms}}", with: "\($0)") : nil } ?? ""
+                    )
+            }
 
             // Source Provider + inline expander
-            HStack(spacing: 5) {
-                if let fp = firstProv {
-                    HStack(spacing: 5) {
-                        ProviderGlyph(name: fp.name, type: fp.id, size: 16)
-                        Text(shortDisplayName(for: fp.id))
-                            .font(.system(size: 11))
-                            .foregroundStyle(LapwingTheme.text700(scheme))
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3.5)
-                    .background(Capsule().fill(LapwingTheme.surface(scheme)))
-                    .overlay(Capsule().strokeBorder(LapwingTheme.border(scheme), lineWidth: 0.75))
-
-                    if extraProvCount > 0 {
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.16)) {
-                                if isExpanded { expandedRowIDs.remove(row.id) }
-                                else { expandedRowIDs.insert(row.id) }
-                            }
-                        } label: {
-                            Text(isExpanded ? "−\(extraProvCount)" : "+\(extraProvCount)")
-                                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                .foregroundStyle(isExpanded ? LapwingTheme.labelColor(LapwingTheme.violet500, scheme) : LapwingTheme.text700(scheme))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 3)
-                                .background(Capsule().fill(isExpanded ? LapwingTheme.tint100(LapwingTheme.violet500, scheme) : LapwingTheme.slate100(scheme)))
+            if columnStore.isVisible(provSpec) {
+                HStack(spacing: 5) {
+                    if let fp = firstProv {
+                        HStack(spacing: 5) {
+                            ProviderGlyph(name: fp.name, type: fp.id, size: 16)
+                            Text(shortDisplayName(for: fp.id))
+                                .font(.system(size: 11))
+                                .foregroundStyle(LapwingTheme.text700(scheme))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
                         }
-                        .buttonStyle(.plain)
-                        .fixedSize()
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3.5)
+                        .background(Capsule().fill(LapwingTheme.surface(scheme)))
+                        .overlay(Capsule().strokeBorder(LapwingTheme.border(scheme), lineWidth: 0.75))
+
+                        if extraProvCount > 0 {
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.16)) {
+                                    if isExpanded { expandedRowIDs.remove(row.id) }
+                                    else { expandedRowIDs.insert(row.id) }
+                                }
+                            } label: {
+                                Text(isExpanded ? "−\(extraProvCount)" : "+\(extraProvCount)")
+                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(isExpanded ? LapwingTheme.labelColor(LapwingTheme.violet500, scheme) : LapwingTheme.text700(scheme))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 3)
+                                    .background(Capsule().fill(isExpanded ? LapwingTheme.tint100(LapwingTheme.violet500, scheme) : LapwingTheme.slate100(scheme)))
+                            }
+                            .buttonStyle(.plain)
+                            .fixedSize()
+                        }
+                    } else {
+                        Text("-").font(.system(size: 11.5)).foregroundStyle(LapwingTheme.mutedText(scheme))
                     }
-                } else {
-                    Text("-").font(.system(size: 11.5)).foregroundStyle(LapwingTheme.mutedText(scheme))
                 }
+                .frame(width: columnStore.width(for: provSpec), alignment: .leading)
+                .clipped()
             }
-            .frame(width: 148, alignment: .leading)
 
             // Price / 1M
-            Group {
-                if row.isFree {
-                    Text(model.t("models.score_free_badge", fallback: "Free"))
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.emerald, scheme))
-                } else if let inp = row.inPrice, let outp = row.outPrice {
-                    Text(String(format: "$%.2f/$%.2f", inp, outp))
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(LapwingTheme.text700(scheme))
-                        .lineLimit(1)
-                } else {
-                    Text("-")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(LapwingTheme.mutedText(scheme))
+            if columnStore.isVisible(priceSpec) {
+                Group {
+                    if row.isFree {
+                        Text(model.t("models.score_free_badge", fallback: "Free"))
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.emerald, scheme))
+                    } else if let inp = row.inPrice, let outp = row.outPrice {
+                        Text(String(format: "$%.2f/$%.2f", inp, outp))
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(LapwingTheme.text700(scheme))
+                            .lineLimit(1)
+                    } else {
+                        Text("-")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(LapwingTheme.mutedText(scheme))
+                    }
                 }
+                .frame(width: columnStore.width(for: priceSpec), alignment: .leading)
+                .clipped()
+                .help(priceTooltip(row))
             }
-            .frame(width: 88, alignment: .leading)
 
             // Context
-            Text(row.contextWindow.map { LapwingTheme.formatContext($0) } ?? "-")
-                .font(.system(size: 11.5, design: .monospaced))
-                .foregroundStyle(LapwingTheme.mutedText(scheme))
-                .lineLimit(1)
-                .frame(width: 56, alignment: .leading)
+            if columnStore.isVisible(ctxSpec) {
+                Text(row.contextWindow.map { LapwingTheme.formatContext($0) } ?? "-")
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(LapwingTheme.mutedText(scheme))
+                    .lineLimit(1)
+                    .frame(width: columnStore.width(for: ctxSpec), alignment: .leading)
+                    .clipped()
+                    .help(
+                        row.contextWindow.flatMap { $0 > 0 ? model.t("models.tip_context_tokens", fallback: "{{tokens}} tokens").replacingOccurrences(of: "{{tokens}}", with: "\($0.formatted())") : nil } ?? ""
+                    )
+            }
 
             // Capability w/ +N popover
-            HStack(spacing: 4) {
-                Text(primaryCap)
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(LapwingTheme.text700(scheme))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(LapwingTheme.surface(scheme)))
-                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(LapwingTheme.border(scheme), lineWidth: 0.75))
-                    .lineLimit(1)
+            if columnStore.isVisible(capSpec) {
+                HStack(spacing: 4) {
+                    Text(primaryCap)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(LapwingTheme.text700(scheme))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(LapwingTheme.surface(scheme)))
+                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(LapwingTheme.border(scheme), lineWidth: 0.75))
+                        .lineLimit(1)
+                        .help(row.capabilities.joined(separator: ", "))
 
-                if extraCaps > 0 {
-                    Button {
-                        capabilityPopoverID = capabilityPopoverID == row.id ? nil : row.id
-                    } label: {
-                        Text("+\(extraCaps)")
-                            .font(.system(size: 9.5, weight: .bold))
-                            .foregroundStyle(LapwingTheme.mutedText(scheme))
-                            .padding(.horizontal, 4.5)
-                            .padding(.vertical, 2.5)
-                            .background(RoundedRectangle(cornerRadius: 5).fill(LapwingTheme.slate100(scheme)))
-                    }
-                    .buttonStyle(.plain)
-                    .popover(isPresented: Binding(
-                        get: { capabilityPopoverID == row.id },
-                        set: { if !$0 { capabilityPopoverID = nil } }
-                    ), arrowEdge: .bottom) {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(model.t("models.th_capability", fallback: "Capabilities")).font(.system(size: 11, weight: .bold))
-                            HStack(spacing: 5) {
-                                ForEach(row.capabilities, id: \.self) { cap in
-                                    Text(cap)
-                                        .font(.system(size: 10.5, weight: .medium))
-                                        .padding(.horizontal, 7).padding(.vertical, 3)
-                                        .background(Capsule().fill(LapwingTheme.slate100(scheme)))
+                    if extraCaps > 0 {
+                        Button {
+                            capabilityPopoverID = capabilityPopoverID == row.id ? nil : row.id
+                        } label: {
+                            Text("+\(extraCaps)")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundStyle(LapwingTheme.mutedText(scheme))
+                                .padding(.horizontal, 4.5)
+                                .padding(.vertical, 2.5)
+                                .background(RoundedRectangle(cornerRadius: 5).fill(LapwingTheme.slate100(scheme)))
+                        }
+                        .buttonStyle(.plain)
+                        .popover(isPresented: Binding(
+                            get: { capabilityPopoverID == row.id },
+                            set: { if !$0 { capabilityPopoverID = nil } }
+                        ), arrowEdge: .bottom) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(model.t("models.th_capability", fallback: "Capabilities")).font(.system(size: 11, weight: .bold))
+                                HStack(spacing: 5) {
+                                    ForEach(row.capabilities, id: \.self) { cap in
+                                        Text(cap)
+                                            .font(.system(size: 10.5, weight: .medium))
+                                            .padding(.horizontal, 7).padding(.vertical, 3)
+                                            .background(Capsule().fill(LapwingTheme.slate100(scheme)))
+                                    }
                                 }
                             }
+                            .padding(10)
+                            .background(LapwingTheme.panel(scheme))
                         }
-                        .padding(10)
-                        .background(LapwingTheme.panel(scheme))
                     }
                 }
+                .frame(width: columnStore.width(for: capSpec), alignment: .leading)
+                .clipped()
             }
-            .frame(width: 82, alignment: .leading)
 
             // Status
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(row.available ? LapwingTheme.emerald : LapwingTheme.rose)
-                    .frame(width: 6, height: 6)
-                Text(row.available ? model.t("models.status_available", fallback: "Available") : model.t("models.status_offline", fallback: "Disabled"))
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(LapwingTheme.labelColor(row.available ? LapwingTheme.emerald : LapwingTheme.rose, scheme))
-                    .lineLimit(1)
+            if columnStore.isVisible(statusSpec) {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(row.available ? LapwingTheme.emerald : LapwingTheme.rose)
+                        .frame(width: 6, height: 6)
+                    Text(row.available ? model.t("models.status_available", fallback: "Available") : model.t("models.status_offline", fallback: "Disabled"))
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(LapwingTheme.labelColor(row.available ? LapwingTheme.emerald : LapwingTheme.rose, scheme))
+                        .lineLimit(1)
+                }
+                .frame(width: columnStore.width(for: statusSpec), alignment: .leading)
+                .clipped()
             }
-            .frame(width: 80, alignment: .leading)
 
             // Actions
-            rowActions(modelID: row.id, firstProvider: firstProv?.id, modality: row.modality, isDefault: isDef)
-                .frame(width: 152, alignment: .trailing)
+            rowActions(modelID: row.id, firstProvider: firstProv?.id, modality: row.modality, isDefault: isDef, available: row.available)
+                .frame(width: columnStore.width(for: actionsSpec), alignment: .trailing)
+                .clipped()
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
@@ -1282,8 +1496,23 @@ struct ModelsView: View {
         .background(LapwingTheme.surface(scheme).opacity(0.65))
     }
 
-    private func rowActions(modelID: String, firstProvider: String?, modality: ModalityFilter, isDefault: Bool) -> some View {
-        HStack(spacing: 6) {
+    private func rowActions(modelID: String, firstProvider: String?, modality: ModalityFilter, isDefault: Bool, available: Bool) -> some View {
+        let canSetDefault = available && modality == .chat
+        let canPlay = available
+        let setDefaultTip: String = {
+            if !available {
+                return model.t("models.tip_action_unavailable", fallback: "Unavailable models cannot be set as default or tested in Playground.")
+            }
+            if modality != .chat {
+                return model.t("models.tip_action_non_chat", fallback: "Non-chat models cannot be set as the default chat model (use the play icon to test in Playground)")
+            }
+            return model.t("models.set_default", fallback: "Set Default")
+        }()
+        let playTip = available
+            ? model.t("models.test_in_playground", fallback: "Test in Playground")
+            : model.t("models.tip_action_unavailable", fallback: "Unavailable models cannot be set as default or tested in Playground.")
+
+        return HStack(spacing: 6) {
             if isDefault {
                 HStack(spacing: 3) {
                     Image(systemName: "checkmark").font(.system(size: 9.5, weight: .bold))
@@ -1310,6 +1539,9 @@ struct ModelsView: View {
                     .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(LapwingTheme.border(scheme), lineWidth: 0.85))
                 }
                 .buttonStyle(.plain)
+                .disabled(!canSetDefault)
+                .opacity(canSetDefault ? 1 : 0.45)
+                .help(setDefaultTip)
                 .fixedSize()
             }
 
@@ -1326,7 +1558,9 @@ struct ModelsView: View {
                     .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(LapwingTheme.border(scheme), lineWidth: 0.85))
             }
             .buttonStyle(.plain)
-            .help(model.t("models.test_in_playground", fallback: "Test in Playground"))
+            .disabled(!canPlay)
+            .opacity(canPlay ? 1 : 0.45)
+            .help(playTip)
 
             Menu {
                 if !isDefault {
@@ -1335,6 +1569,7 @@ struct ModelsView: View {
                     } label: {
                         Label(model.t("models.set_default", fallback: "Set Default"), systemImage: "sparkles")
                     }
+                    .disabled(!canSetDefault)
                 }
                 Button {
                     model.pendingPlaygroundModel = modelID
@@ -1343,6 +1578,7 @@ struct ModelsView: View {
                 } label: {
                     Label(model.t("models.test_in_playground", fallback: "Test in Playground"), systemImage: "play")
                 }
+                .disabled(!canPlay)
                 Button {
                     model.copyToClipboard(modelID)
                 } label: {
@@ -1373,6 +1609,29 @@ struct ModelsView: View {
             .menuIndicator(.hidden)
             .frame(width: 24)
         }
+    }
+
+    private func scoreTooltip(_ score: ModelScoreEntry) -> String {
+        var parts: [String] = []
+        if let v = score.aaIntelligence { parts.append(String(format: "Intelligence: %.1f", v)) }
+        if let v = score.aaCoding { parts.append(String(format: "Coding: %.1f", v)) }
+        if let v = score.aaAgentic { parts.append(String(format: "Agent: %.1f", v)) }
+        if let v = score.aaSpeed { parts.append(String(format: "Speed: %.0f tok/s", v)) }
+        return parts.isEmpty ? model.t("models.tip_sort_aa_score", fallback: "Artificial Analysis benchmark score") : parts.joined(separator: " · ")
+    }
+
+    private func priceTooltip(_ row: EnrichedRow) -> String {
+        if row.isFree {
+            return model.t("models.score_free_badge", fallback: "Free")
+        }
+        if row.inPrice != nil && row.outPrice != nil {
+            if row.providers.count > 1 {
+                return model.t("models.tip_price_multi_provider", fallback: "Cheapest of {{providers}} providers · expand the provider column for the full breakdown")
+                    .replacingOccurrences(of: "{{providers}}", with: "\(row.providers.count)")
+            }
+            return model.t("models.tip_price_per_1m", fallback: "Cheapest input / output price per 1M tokens across providers")
+        }
+        return model.t("models.tip_price_unknown", fallback: "Provider API returned no pricing")
     }
 
     // MARK: - Pagination Footer
@@ -1492,7 +1751,7 @@ struct ModelsView: View {
         let batch = 1000
         for _ in 0..<8 {
             do {
-                let page = try await model.admin.models(offset: offset, limit: batch)
+                let page = try await model.admin.models(offset: offset, limit: batch, all: true)
                 collected.append(contentsOf: page.data)
                 if !page.hasMore || page.data.isEmpty { break }
                 offset += page.data.count
@@ -1503,6 +1762,7 @@ struct ModelsView: View {
         if !collected.isEmpty {
             fullCatalog = collected
             catalogLoaded = true
+            recomputeCachedRows()
         }
     }
 }

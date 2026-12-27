@@ -99,6 +99,7 @@ struct PlaygroundView: View {
     // Models Preview
     @State private var modelsPreviewJSON = ""
     @State private var modelsPreviewFilter = ""
+    @State private var cachedGatewayKey: String? = nil
 
     @State private var toast: (kind: ToastPillView.Kind, text: String)?
 
@@ -195,6 +196,9 @@ struct PlaygroundView: View {
             } else if newMode == .mcp {
                 Task { await model.fetchMCP(reportError: false) }
             }
+        }
+        .onChange(of: model.config?.config.apiKey) { _, _ in
+            cachedGatewayKey = nil
         }
     }
 
@@ -461,7 +465,7 @@ struct PlaygroundView: View {
                         if running && outputText.isEmpty {
                             HStack(spacing: 8) {
                                 ProgressView().controlSize(.small)
-                                Text("Waiting for \(selectedModel) via \(mode == .responses ? "/v1/responses" : "/v1/chat/completions")…")
+                                Text("Waiting for \(selectedModel) via \(mode == .responses ? "/api/playground/responses" : "/api/playground/chat")…")
                                     .font(.system(size: 12))
                                     .foregroundStyle(LapwingTheme.mutedText(scheme))
                             }
@@ -741,8 +745,7 @@ struct PlaygroundView: View {
                             .lineLimit(1)
                         Spacer()
                         Button(model.t("multimodal.copy_curl_btn", fallback: "Copy cURL")) {
-                            let curl = "curl -X POST \(gatewayBaseURL)\(multimodalEndpoint) -H 'Content-Type: application/json' -d '{\"model\":\"\(selectedModel)\",\"prompt\":\"\(prompt)\"}'"
-                            model.copyToClipboard(curl)
+                            model.copyToClipboard(buildMultimodalCurl())
                             showToast(.success, model.t("multimodal.copied_curl_btn", fallback: "Copied cURL"))
                         }
                         .buttonStyle(SecondaryGhostButtonStyle())
@@ -825,7 +828,7 @@ struct PlaygroundView: View {
                                             .font(.system(size: 11.5))
                                             .lineLimit(1)
                                         Spacer()
-                                        StatusPill(text: task.status ?? "unknown", color: task.status == "succeeded" ? LapwingTheme.emerald : (task.status == "failed" ? LapwingTheme.rose : LapwingTheme.amber))
+                                        StatusPill(text: task.status ?? "unknown", color: task.status == "completed" ? LapwingTheme.emerald : (task.status == "failed" ? LapwingTheme.rose : LapwingTheme.amber))
                                         Button {
                                             Task { await pollTask(task.id) }
                                         } label: {
@@ -994,6 +997,141 @@ struct PlaygroundView: View {
 
     // MARK: - Execution
 
+    private func resolveGatewayBearerKey() async -> String? {
+        if let cachedGatewayKey {
+            return cachedGatewayKey.isEmpty ? nil : cachedGatewayKey
+        }
+        let configured = (model.config?.config.apiKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !configured.isEmpty else { return nil }
+        if !configured.contains("•") {
+            cachedGatewayKey = configured
+            return configured
+        }
+        if let plain = try? await model.admin.revealProviderSecret("__gateway__") {
+            let trimmed = plain.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && !trimmed.contains("•") {
+                cachedGatewayKey = trimmed
+                return trimmed
+            }
+        }
+        return nil
+    }
+
+    private func shellSingleQuote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private func buildMultimodalCurl() -> String {
+        let endpointURL = gatewayBaseURL + multimodalEndpoint
+        if mode == .audio && audioSub == .stt {
+            let filePart = sttFilePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? "/path/to/audio.mp3"
+                : sttFilePath.trimmingCharacters(in: .whitespacesAndNewlines)
+            var parts = [
+                "curl -X POST \(shellSingleQuote(endpointURL))",
+                "-F \(shellSingleQuote("model=" + selectedModel))",
+                "-F \(shellSingleQuote("file=@" + filePart))"
+            ]
+            let lang = sttLanguage.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !lang.isEmpty { parts.append("-F \(shellSingleQuote("language=" + lang))") }
+            return parts.joined(separator: " ")
+        }
+
+        var payload: [String: Any] = ["model": selectedModel]
+        switch mode {
+        case .image:
+            payload["prompt"] = prompt
+            let sz = imgSize.trimmingCharacters(in: .whitespaces)
+            let q = imgQuality.trimmingCharacters(in: .whitespaces)
+            let neg = imgNegPrompt.trimmingCharacters(in: .whitespaces)
+            let ref = imgRefURL.trimmingCharacters(in: .whitespaces)
+            if !sz.isEmpty { payload["size"] = sz }
+            if !q.isEmpty { payload["quality"] = q }
+            if !neg.isEmpty { payload["negative_prompt"] = neg }
+            if !ref.isEmpty { payload["image_url"] = ref }
+        case .audio where audioSub == .tts:
+            payload["input"] = prompt
+            let v = ttsVoice.trimmingCharacters(in: .whitespaces)
+            let f = ttsFormat.trimmingCharacters(in: .whitespaces)
+            if !v.isEmpty { payload["voice"] = v }
+            if !f.isEmpty { payload["response_format"] = f }
+        case .audio where audioSub == .music:
+            payload["prompt"] = prompt
+            if let dur = Int(musicDuration), dur > 0 { payload["duration_seconds"] = dur }
+        case .video:
+            payload["prompt"] = prompt
+            if let dur = Int(videoDuration), dur > 0 { payload["duration_seconds"] = dur }
+            let res = videoResolution.trimmingCharacters(in: .whitespaces)
+            let ar = videoAspect.trimmingCharacters(in: .whitespaces)
+            if !res.isEmpty { payload["resolution"] = res }
+            if !ar.isEmpty { payload["aspect_ratio"] = ar }
+        default:
+            payload["prompt"] = prompt
+        }
+        let jsonData = (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])) ?? Data("{}".utf8)
+        let jsonStr = String(data: jsonData, encoding: .utf8) ?? "{}"
+        return "curl -X POST \(shellSingleQuote(endpointURL)) -H 'Content-Type: application/json' -d \(shellSingleQuote(jsonStr))"
+    }
+
+    private func parseResponsesPayload(_ data: Data) -> (text: String, usage: String, error: String?) {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return (String(data: data, encoding: .utf8) ?? "", "", nil)
+        }
+        if let errObj = obj["error"] as? [String: Any], let msg = errObj["message"] as? String, !msg.isEmpty {
+            return ("", "", msg)
+        }
+        if let errStr = obj["error"] as? String, !errStr.isEmpty {
+            return ("", "", errStr)
+        }
+
+        var usageStr = ""
+        let usageObj = (obj["usage"] as? [String: Any]) ?? ((obj["response"] as? [String: Any])?["usage"] as? [String: Any])
+        if let u = usageObj {
+            let inTok = (u["input_tokens"] as? Int) ?? (u["prompt_tokens"] as? Int) ?? 0
+            let outTok = (u["output_tokens"] as? Int) ?? (u["completion_tokens"] as? Int) ?? 0
+            let totalTok = (u["total_tokens"] as? Int) ?? (inTok + outTok)
+            if totalTok > 0 || inTok > 0 || outTok > 0 {
+                usageStr = "\(inTok) in / \(outTok) out / \(totalTok) total"
+            }
+        }
+
+        if let outText = obj["output_text"] as? String, !outText.isEmpty {
+            return (outText, usageStr, nil)
+        }
+        if let outputArr = obj["output"] as? [[String: Any]] {
+            var texts: [String] = []
+            for item in outputArr {
+                if let contentArr = item["content"] as? [[String: Any]] {
+                    for part in contentArr {
+                        if let t = part["text"] as? String, !t.isEmpty {
+                            texts.append(t)
+                        }
+                    }
+                }
+            }
+            if !texts.isEmpty {
+                return (texts.joined(separator: "\n"), usageStr, nil)
+            }
+        }
+        if let outputDict = obj["output"] as? [String: Any], let text = outputDict["text"] as? String, !text.isEmpty {
+            return (text, usageStr, nil)
+        }
+        if let choices = obj["choices"] as? [[String: Any]], let msg = choices.first?["message"] as? [String: Any] {
+            let reasoning = (msg["reasoning_content"] as? String) ?? ""
+            let content = (msg["content"] as? String) ?? ""
+            if !reasoning.isEmpty && !content.isEmpty {
+                return ("\(reasoning)\n\n\(content)", usageStr, nil)
+            }
+            if !content.isEmpty { return (content, usageStr, nil) }
+            if !reasoning.isEmpty { return (reasoning, usageStr, nil) }
+        }
+        if let pretty = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
+           let str = String(data: pretty, encoding: .utf8) {
+            return (str, usageStr, nil)
+        }
+        return (String(data: data, encoding: .utf8) ?? "", usageStr, nil)
+    }
+
     private func runChatOrResponses() {
         let userText = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !userText.isEmpty else { return }
@@ -1005,32 +1143,76 @@ struct PlaygroundView: View {
         let targetModel = selectedModel
         let sys = systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         let isResp = mode == .responses
+        let temp = temperature
+        let maxTokParsed = Int(maxTokens.trimmingCharacters(in: .whitespacesAndNewlines))
+        let maxTokArg = (maxTokParsed ?? 0) > 0 ? maxTokParsed : nil
 
         activeTask = Task {
             defer { running = false }
             let start = Date()
             do {
                 if isResp {
-                    var payload: [String: Any] = ["model": targetModel, "input": userText, "stream": false]
+                    var payload: [String: Any] = [
+                        "model": targetModel,
+                        "input": userText,
+                        "stream": false,
+                        "temperature": temp
+                    ]
+                    if let maxTokArg { payload["max_tokens"] = maxTokArg }
                     if !sys.isEmpty { payload["instructions"] = sys }
                     let body = try JSONSerialization.data(withJSONObject: payload)
-                    var req = URLRequest(url: model.admin.baseURL.appendingPathComponent("/v1/responses"))
+                    var req = URLRequest(url: model.admin.baseURL.appendingPathComponent("/api/playground/responses"))
                     req.httpMethod = "POST"
                     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                    if let key = model.config?.config.apiKey, !key.isEmpty {
+                    if let key = await resolveGatewayBearerKey() {
                         req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
                     }
                     if let tok = model.admin.readAdminToken() { req.setValue(tok, forHTTPHeaderField: "X-Lapwing-Token") }
                     req.httpBody = body
-                    let (data, _) = try await URLSession.shared.data(for: req)
+                    let (data, response) = try await URLSession.shared.data(for: req)
                     outputLatencyMS = Int(Date().timeIntervalSince(start) * 1000)
-                    outputText = String(data: data, encoding: .utf8) ?? ""
-                    outputProvider = targetModel
+
+                    if let http = response as? HTTPURLResponse {
+                        let upstream = http.value(forHTTPHeaderField: "X-Gateway-Upstream")
+                            ?? http.value(forHTTPHeaderField: "X-Provider")
+                            ?? ""
+                        let resolvedModel = http.value(forHTTPHeaderField: "X-Gateway-Model") ?? ""
+                        if !upstream.isEmpty {
+                            outputProvider = (!resolvedModel.isEmpty && resolvedModel != targetModel)
+                                ? "\(upstream) / \(resolvedModel)"
+                                : upstream
+                        } else if !resolvedModel.isEmpty {
+                            outputProvider = resolvedModel
+                        } else {
+                            outputProvider = targetModel
+                        }
+
+                        if !(200..<300).contains(http.statusCode) {
+                            let parsed = parseResponsesPayload(data)
+                            outputError = parsed.error ?? (String(data: data, encoding: .utf8) ?? "HTTP \(http.statusCode)")
+                            return
+                        }
+                    } else {
+                        outputProvider = targetModel
+                    }
+
+                    let parsed = parseResponsesPayload(data)
+                    if let err = parsed.error {
+                        outputError = err
+                    } else {
+                        outputText = parsed.text
+                        outputTokens = parsed.usage
+                    }
                 } else {
                     var msgs: [[String: String]] = []
                     if !sys.isEmpty { msgs.append(["role": "system", "content": sys]) }
                     msgs.append(["role": "user", "content": userText])
-                    let res = try await model.admin.playgroundChat(model: targetModel, messages: msgs)
+                    let res = try await model.admin.playgroundChat(
+                        model: targetModel,
+                        messages: msgs,
+                        temperature: temp,
+                        maxTokens: maxTokArg
+                    )
                     outputText = res.text
                     outputLatencyMS = res.latencyMS
                     outputTokens = res.usage
@@ -1138,6 +1320,9 @@ struct PlaygroundView: View {
     private func loadModelsJSON() async {
         do {
             var req = URLRequest(url: model.admin.baseURL.appendingPathComponent("/v1/models"))
+            if let key = await resolveGatewayBearerKey() {
+                req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+            }
             if let tok = model.admin.readAdminToken() { req.setValue(tok, forHTTPHeaderField: "X-Lapwing-Token") }
             let (data, _) = try await URLSession.shared.data(for: req)
             if let obj = try? JSONSerialization.jsonObject(with: data),

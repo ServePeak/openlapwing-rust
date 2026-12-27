@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import LapwingClient
 import SwiftUI
 
@@ -8,6 +9,9 @@ extension Notification.Name {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var parentExitSource: DispatchSourceProcess?
+    private var parentTrayPID: pid_t?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Spawned as a helper executable from the tray; promote to regular app
         // and activate so the window always comes to the front.
@@ -16,6 +20,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let icon = LapwingTheme.loadAppIcon() {
             NSApp.applicationIconImage = icon
         }
+        watchParentTrayIfNeeded()
         DispatchQueue.main.async {
             if let window = NSApp.windows.first {
                 window.setContentSize(NSSize(width: 1320, height: 860))
@@ -24,8 +29,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        parentExitSource?.cancel()
+        parentExitSource = nil
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         true
+    }
+
+    /// Exit automatically if the parent tray process terminates (even via SIGKILL).
+    private func watchParentTrayIfNeeded() {
+        guard let raw = ProcessInfo.processInfo.environment["LAPWING_TRAY_PID"],
+              let pid = pid_t(raw),
+              pid > 1
+        else { return }
+        parentTrayPID = pid
+        if kill(pid, 0) != 0 && errno == ESRCH {
+            NSApp.terminate(nil)
+            return
+        }
+        let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .main)
+        source.setEventHandler {
+            NSApp.terminate(nil)
+        }
+        source.resume()
+        parentExitSource = source
     }
 }
 

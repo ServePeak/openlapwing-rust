@@ -51,6 +51,7 @@ struct AgentsView: View {
     @State private var busyAgent: String?
     @State private var selectedModes: [String: AgentModeChoice] = [:]
     @State private var selectedModels: [String: String] = [:]
+    @State private var selectedProviders: [String: String] = [:]
     @State private var expandNotInstalled = true
     @State private var toast: (kind: ToastPillView.Kind, text: String)?
 
@@ -60,7 +61,7 @@ struct AgentsView: View {
     @State private var pickerTarget: AgentPickerTarget?
     @State private var showAgyCredsModal = false
     @State private var agyInspection: AgyConfigInspection?
-    @State private var agyAuthMode = "oauth"
+    @State private var agyAuthMode = "oauth-personal"
     @State private var agyAPIKey = ""
     @State private var agyProject = ""
     @State private var agyRegion = "us-central1"
@@ -74,6 +75,8 @@ struct AgentsView: View {
     @State private var showPromptDrawer = false
     @State private var promptLang = "EN"
     @State private var promptIncludeKey = false
+    @State private var plainGatewayKey = ""
+    @State private var loadingGatewayKey = false
 
     private struct AgentPickerTarget: Identifiable {
         let id: String
@@ -111,7 +114,14 @@ struct AgentsView: View {
 
     private var builtinSkillEnabled: Bool {
         guard let skills = model.skillsView?.skills else { return false }
-        return skills.contains { $0.builtin == true && ($0.enabled ?? false) }
+        return skills.contains { skill in
+            guard skill.builtin == true, let cells = skill.cells else { return false }
+            return cells.values.contains { $0.present == true && $0.broken != true }
+        }
+    }
+
+    private var gatewayHasAPIKey: Bool {
+        !(model.config?.config.apiKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty
     }
 
     var body: some View {
@@ -199,6 +209,19 @@ struct AgentsView: View {
             }
         }
         .onChange(of: model.agents) { _, _ in syncLocalAgentDefaults() }
+        .onChange(of: model.config?.config.providers) { _, _ in syncLocalAgentDefaults() }
+        .onChange(of: model.config?.config.activeProviders) { _, _ in syncLocalAgentDefaults() }
+        .onChange(of: model.config?.config.apiKey) { _, _ in plainGatewayKey = "" }
+        .onChange(of: promptIncludeKey) { _, enabled in
+            if enabled && gatewayHasAPIKey {
+                Task { _ = await fetchPlainGatewayKey() }
+            }
+        }
+        .onChange(of: showPromptDrawer) { _, open in
+            if open && promptIncludeKey && gatewayHasAPIKey {
+                Task { _ = await fetchPlainGatewayKey() }
+            }
+        }
     }
 
     // MARK: - Header
@@ -394,7 +417,21 @@ struct AgentsView: View {
         let chosenMode = selectedModes[agent.id] ?? (isDirectActive ? .direct : .gateway)
         let chosenModel = selectedModels[agent.id] ?? (agent.activeModel?.isEmpty == false ? agent.activeModel! : "auto")
         let isAgy = agent.id == "agy" || agent.id == "antigravity"
-        let needsSwitch = connected && ((isGatewayActive && chosenMode == .direct) || (isDirectActive && chosenMode == .gateway))
+        let compatibleProviders = compatibleDirectProviders(for: agent.id)
+        let chosenProvider: String = {
+            if let sel = selectedProviders[agent.id], compatibleProviders.contains(where: { $0.name == sel }) {
+                return sel
+            }
+            if let active = agent.activeProvider, compatibleProviders.contains(where: { $0.name == active }) {
+                return active
+            }
+            return compatibleProviders.first?.name ?? ""
+        }()
+        let needsSwitch = connected && (
+            (isGatewayActive && chosenMode == .direct)
+            || (isDirectActive && chosenMode == .gateway)
+            || (isDirectActive && chosenMode == .direct && !chosenProvider.isEmpty && chosenProvider != (agent.activeProvider ?? ""))
+        )
 
         return LapwingCard(padding: 14, cornerRadius: 14) {
             HStack(spacing: 14) {
@@ -448,6 +485,11 @@ struct AgentsView: View {
                 HStack(spacing: 8) {
                     // Gateway | Direct segmented toggle
                     modeSegmentedControl(agent: agent, chosenMode: chosenMode, connected: connected)
+
+                    // Direct mode compatible provider picker
+                    if chosenMode == .direct {
+                        directProviderMenu(agent: agent, compatibleProviders: compatibleProviders, selected: chosenProvider)
+                    }
 
                     // auto > model picker pill
                     Button {
@@ -816,9 +858,7 @@ struct AgentsView: View {
                         .buttonStyle(SecondaryGhostButtonStyle())
 
                         Button {
-                            let text = buildSetupPrompt()
-                            model.copyToClipboard(text)
-                            showToast(.success, model.t("agents.custom_prompt_copied_toast", fallback: "Copied universal setup prompt"))
+                            Task { await copySetupPrompt() }
                         } label: {
                             HStack(spacing: 5) {
                                 Image(systemName: "doc.on.doc")
@@ -827,6 +867,7 @@ struct AgentsView: View {
                             }
                         }
                         .buttonStyle(PrimaryVioletButtonStyle())
+                        .disabled(loadingGatewayKey)
                     }
                 }
 
@@ -964,25 +1005,25 @@ struct AgentsView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
                         agyRadioCard(
-                            id: "oauth",
+                            id: "oauth-personal",
                             title: model.t("agents.auth_mode_oauth", fallback: "Google OAuth (Recommended)"),
                             subtitle: model.t("agents.agy_source_oauth_desc", fallback: "Use your official signed-in Google account credentials."),
                             badge: agyInspection?.hasOAuthCreds == true ? "Detected" : nil
                         )
                         agyRadioCard(
-                            id: "api_key",
+                            id: "gemini-api-key",
                             title: model.t("agents.auth_mode_api_key", fallback: "Gemini API Key (AI Studio)"),
                             subtitle: model.t("agents.agy_source_manual_desc", fallback: "Official GEMINI_API_KEY written directly into agy settings."),
                             badge: agyInspection?.hasAPIKey == true ? (agyInspection?.maskedAPIKey ?? "Configured") : nil
                         )
                         agyRadioCard(
-                            id: "vertex",
+                            id: "vertex-ai",
                             title: model.t("agents.auth_mode_vertex", fallback: "Google Cloud Vertex AI"),
                             subtitle: "Authenticate via Application Default Credentials with Project ID & Region.",
                             badge: nil
                         )
 
-                        if agyAuthMode == "api_key" {
+                        if agyAuthMode == "gemini-api-key" {
                             VStack(alignment: .leading, spacing: 5) {
                                 Text(model.t("agents.api_key_label", fallback: "Gemini API Key")).font(.system(size: 11.5, weight: .semibold))
                                 SecureField("AIzaSy...", text: $agyAPIKey)
@@ -992,7 +1033,7 @@ struct AgentsView: View {
                                     .background(RoundedRectangle(cornerRadius: 8).fill(LapwingTheme.surface(scheme)))
                                     .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(LapwingTheme.border(scheme), lineWidth: 1))
                             }
-                        } else if agyAuthMode == "vertex" {
+                        } else if agyAuthMode == "vertex-ai" {
                             HStack(spacing: 10) {
                                 VStack(alignment: .leading, spacing: 5) {
                                     Text(model.t("agents.vertex_project_label", fallback: "GCP Project ID")).font(.system(size: 11.5, weight: .semibold))
@@ -1139,6 +1180,17 @@ struct AgentsView: View {
                         Text(model.t("agents.custom_prompt_toggle_include_key", fallback: "Include API Key"))
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(LapwingTheme.text700(scheme))
+                        if loadingGatewayKey {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else if promptIncludeKey && gatewayHasAPIKey && (plainGatewayKey.isEmpty || plainGatewayKey.contains("•")) {
+                            Button("Retry") {
+                                Task { _ = await fetchPlainGatewayKey() }
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(LapwingTheme.amber)
+                        }
                     }
                     Spacer()
                 }
@@ -1152,7 +1204,7 @@ struct AgentsView: View {
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(16)
-                        .background(RoundedRectangle(cornerRadius: 12).fill(Color(hex: 0x0F1319)))
+                        .background(RoundedRectangle(cornerRadius: 12).fill(LapwingTheme.surface(scheme)))
                         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(LapwingTheme.border(scheme), lineWidth: 1))
                         .padding(20)
                 }
@@ -1163,12 +1215,12 @@ struct AgentsView: View {
                         .buttonStyle(SecondaryGhostButtonStyle())
                     Spacer()
                     Button {
-                        model.copyToClipboard(text)
-                        showToast(.success, model.t("agents.custom_prompt_copied_toast", fallback: "Copied setup prompt"))
+                        Task { await copySetupPrompt() }
                     } label: {
                         Label(model.t("agents.custom_prompt_copy", fallback: "Copy Setup Prompt"), systemImage: "doc.on.doc")
                     }
                     .buttonStyle(PrimaryVioletButtonStyle())
+                    .disabled(loadingGatewayKey)
                 }
                 .padding(.horizontal, 20).padding(.vertical, 12)
             }
@@ -1189,6 +1241,143 @@ struct AgentsView: View {
             if selectedModels[agent.id] == nil {
                 selectedModels[agent.id] = (agent.activeModel?.isEmpty == false ? agent.activeModel! : "auto")
             }
+            let compatible = compatibleDirectProviders(for: agent.id)
+            if let existing = selectedProviders[agent.id], compatible.contains(where: { $0.name == existing }) {
+                continue
+            }
+            if let active = agent.activeProvider, compatible.contains(where: { $0.name == active }) {
+                selectedProviders[agent.id] = active
+            } else {
+                selectedProviders[agent.id] = compatible.first?.name
+            }
+        }
+    }
+
+    private func directProviderMenu(agent: AgentInfo, compatibleProviders: [ProviderRecord], selected: String) -> some View {
+        Group {
+            if compatibleProviders.isEmpty {
+                HStack(spacing: 5) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.system(size: 10))
+                        .foregroundStyle(LapwingTheme.amber)
+                    Text(model.t("agents.no_compatible_provider", fallback: "No compatible provider"))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.amber, scheme))
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(LapwingTheme.tint50(LapwingTheme.amber, scheme)))
+                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(LapwingTheme.tint200(LapwingTheme.amber, scheme), lineWidth: 1))
+                .help("Configure a provider matching \(agentProtocolHint(agent.id)) to use Direct Mode.")
+            } else {
+                Menu {
+                    ForEach(compatibleProviders, id: \.name) { prov in
+                        Button {
+                            selectedProviders[agent.id] = prov.name
+                        } label: {
+                            HStack {
+                                Text(prov.label?.isEmpty == false ? "\(prov.label!) (\(prov.name))" : prov.name)
+                                if prov.name == selected {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "server.rack")
+                            .font(.system(size: 10))
+                            .foregroundStyle(LapwingTheme.sky)
+                        Text(selected.isEmpty ? compatibleProviders[0].name : selected)
+                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(LapwingTheme.text900(scheme))
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8.5, weight: .bold))
+                            .foregroundStyle(LapwingTheme.mutedText(scheme))
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(LapwingTheme.surface(scheme)))
+                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(LapwingTheme.border(scheme), lineWidth: 1))
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("Select compatible upstream provider for Direct Mode")
+            }
+        }
+    }
+
+    private func isVertexProvider(_ p: ProviderRecord) -> Bool {
+        let t = (p.type ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return t == "gcp_vertex_ai" || t == "vertex_ai" || t == "gcp"
+    }
+
+    private func isAIStudioProvider(_ p: ProviderRecord) -> Bool {
+        let t = (p.type ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return t == "google_ai_studio" || t == "ai_studio"
+    }
+
+    private func isOpenAIResponsesProvider(_ p: ProviderRecord) -> Bool {
+        let t = (p.type ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return t == "openai_responses" || t == "responses"
+    }
+
+    private func isOpenAIChatCompatibleProvider(_ p: ProviderRecord) -> Bool {
+        let t = (p.type ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return t == "openai_chat" || t == "openai_compatible" || t == "openrouter" || t == "nvidia"
+    }
+
+    private func isAnthropicProvider(_ p: ProviderRecord) -> Bool {
+        let t = (p.type ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return t == "anthropic" || t == "anthropic_messages" || t == "anthropic_compatible"
+    }
+
+    private func isLocalNoAuthURL(_ raw: String?) -> Bool {
+        let s = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return false }
+        let normalized = s.contains("://") ? s : "http://\(s)"
+        guard let host = URL(string: normalized)?.host?.lowercased() else { return false }
+        return host == "localhost" || host == "127.0.0.1" || host == "0.0.0.0" || host == "::1" || host == "[::1]" || host == "host.docker.internal" || host.hasSuffix(".local")
+    }
+
+    private func isProviderEnabledWithCredentials(_ p: ProviderRecord, activeProviders: [String]?) -> Bool {
+        let nameLower = p.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let active = activeProviders, !active.contains(where: { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == nameLower }) {
+            return false
+        }
+        let hasKey = !(p.apiKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasCreds = !(p.credentialsJSON ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if isVertexProvider(p) || nameLower == "gcp" || nameLower.hasPrefix("gcp-") {
+            let authType = (p.authType ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let useCreds = authType == "credentials_json" || (authType.isEmpty && hasCreds && !hasKey)
+            return useCreds ? hasCreds : hasKey
+        }
+        if hasKey || hasCreds { return true }
+        if isAIStudioProvider(p) { return false }
+        return isLocalNoAuthURL(p.baseURL)
+    }
+
+    private func compatibleDirectProviders(for agentID: String) -> [ProviderRecord] {
+        let all = model.config?.config.providers ?? []
+        let activeList = model.config?.config.activeProviders
+        let enabled = all.filter { isProviderEnabledWithCredentials($0, activeProviders: activeList) }
+        switch agentID.lowercased() {
+        case "codex":
+            return enabled.filter(isOpenAIResponsesProvider)
+        case "claude", "claude-code":
+            return enabled.filter(isAnthropicProvider)
+        case "opencode":
+            return enabled.filter(isOpenAIChatCompatibleProvider)
+        case "openclaw", "hermes":
+            return enabled.filter { isOpenAIChatCompatibleProvider($0) || isAnthropicProvider($0) }
+        case "pi":
+            return enabled.filter { isOpenAIChatCompatibleProvider($0) || isOpenAIResponsesProvider($0) || isAnthropicProvider($0) }
+        case "agy", "antigravity":
+            return enabled.filter { isVertexProvider($0) || isAIStudioProvider($0) }
+        default:
+            return []
         }
     }
 
@@ -1240,11 +1429,39 @@ struct AgentsView: View {
         }
     }
 
-    private func buildSetupPrompt() -> String {
+    private func fetchPlainGatewayKey() async -> String {
+        let cached = plainGatewayKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cached.isEmpty && !cached.contains("•") {
+            return cached
+        }
+        guard gatewayHasAPIKey else { return "" }
+        loadingGatewayKey = true
+        defer { loadingGatewayKey = false }
+        do {
+            let secret = try await model.admin.revealProviderSecret("__gateway__")
+            let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && !trimmed.contains("•") {
+                plainGatewayKey = trimmed
+                return trimmed
+            }
+        } catch {
+            // Fall through to empty string; caller will show placeholder/warning instead of masked value.
+        }
+        return ""
+    }
+
+    private func buildSetupPrompt(resolvedKey: String? = nil) -> String {
         let keyLine: String
-        if promptIncludeKey, let key = model.config?.config.apiKey, !key.isEmpty {
-            keyLine = key
-        } else if let key = model.config?.config.apiKey, !key.isEmpty {
+        if promptIncludeKey {
+            let candidate = (resolvedKey ?? plainGatewayKey).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !candidate.isEmpty && !candidate.contains("•") {
+                keyLine = candidate
+            } else if gatewayHasAPIKey {
+                keyLine = "<YOUR_LAPWING_API_KEY>"
+            } else {
+                keyLine = "not-required"
+            }
+        } else if gatewayHasAPIKey {
             keyLine = "<YOUR_LAPWING_API_KEY>"
         } else {
             keyLine = "not-required"
@@ -1285,13 +1502,40 @@ struct AgentsView: View {
         """
     }
 
+    private func copySetupPrompt() async {
+        var resolved: String?
+        if promptIncludeKey && gatewayHasAPIKey {
+            let key = await fetchPlainGatewayKey()
+            if key.isEmpty || key.contains("•") {
+                showToast(.info, model.t("agents.custom_prompt_key_unavailable", fallback: "Could not reveal plaintext API key; copied with placeholder instead."))
+            } else {
+                resolved = key
+            }
+        }
+        let text = buildSetupPrompt(resolvedKey: resolved)
+        model.copyToClipboard(text)
+        showToast(.success, model.t("agents.custom_prompt_copied_toast", fallback: "Copied setup prompt"))
+    }
+
     private func performApply(_ agent: AgentInfo, mode: AgentModeChoice, modelID: String) async {
         busyAgent = agent.id
         defer { busyAgent = nil }
         do {
-            if mode == .direct, let provider = model.config?.config.activeProviders?.first ?? model.config?.config.providers?.first?.name {
+            if mode == .direct {
+                let compatible = compatibleDirectProviders(for: agent.id)
+                let chosen: String?
+                if let sel = selectedProviders[agent.id], compatible.contains(where: { $0.name == sel }) {
+                    chosen = sel
+                } else {
+                    chosen = compatible.first?.name
+                }
+                guard let provider = chosen else {
+                    showToast(.error, "No compatible Direct Mode provider configured for \(agent.name) (\(agentProtocolHint(agent.id))). Use Local Gateway instead.")
+                    return
+                }
+                selectedProviders[agent.id] = provider
                 let res = try await model.admin.applyAgentProvider(agentID: agent.id, provider: provider, model: modelID)
-                showToast(.success, res.message ?? "Connected \(agent.name) in Direct Mode")
+                showToast(.success, res.message ?? "Connected \(agent.name) in Direct Mode (\(provider))")
             } else {
                 let res = try await model.admin.applyAgent(agentID: agent.id, model: modelID)
                 showToast(.success, res.message ?? "Connected \(agent.name) via Local Gateway")
@@ -1359,7 +1603,14 @@ struct AgentsView: View {
             let (data, _) = try await URLSession.shared.data(for: req)
             if let decoded = try? JSONDecoder().decode(AgyConfigInspection.self, from: data) {
                 agyInspection = decoded
-                if let m = decoded.authMode, !m.isEmpty { agyAuthMode = m }
+                if let m = decoded.authMode, !m.isEmpty {
+                    switch m {
+                    case "oauth-personal", "gemini-api-key", "vertex-ai":
+                        agyAuthMode = m
+                    default:
+                        agyAuthMode = "oauth-personal"
+                    }
+                }
                 if let mdl = decoded.model, !mdl.isEmpty { agyModel = mdl }
                 if let p = decoded.vertexProject ?? decoded.googleProject { agyProject = p }
                 if let r = decoded.vertexRegion ?? decoded.googleRegion, !r.isEmpty { agyRegion = r }
@@ -1373,13 +1624,13 @@ struct AgentsView: View {
         agySaving = true
         defer { agySaving = false }
         var payload: [String: Any] = [
-            "agent_id": "agy",
+            "agent": "agy",
             "auth_mode": agyAuthMode,
             "model": agyModel
         ]
-        if agyAuthMode == "api_key" && !agyAPIKey.isEmpty {
+        if agyAuthMode == "gemini-api-key" && !agyAPIKey.isEmpty {
             payload["api_key"] = agyAPIKey
-        } else if agyAuthMode == "vertex" {
+        } else if agyAuthMode == "vertex-ai" {
             payload["vertex_project"] = agyProject
             payload["vertex_region"] = agyRegion
         }

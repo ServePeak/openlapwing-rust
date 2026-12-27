@@ -16,17 +16,45 @@ private struct MCPAgentColumn: Codable, Identifiable, Sendable {
     }
 }
 
+private struct MCPAgentSpecPreviewDTO: Codable, Sendable {
+    let name: String?
+    let transport: String?
+    let command: String?
+    let args: [String]?
+    let env: [String: String]?
+    let url: String?
+    let headers: [String: String]?
+}
+
 private struct MCPMatrixCell: Codable, Sendable {
     let desired: Bool?
     let actual: Bool?
     let inSync: Bool?
     let error: String?
-    let conflict: Bool?
+    let actualSpec: MCPAgentSpecPreviewDTO?
+
+    var isMismatch: Bool {
+        let actualPresent = actual ?? false
+        let synced = inSync ?? ((desired ?? false) == actualPresent)
+        return (actualPresent && !synced) || (!synced && actualSpec != nil)
+    }
 
     enum CodingKeys: String, CodingKey {
-        case desired, actual, error, conflict
+        case desired, actual, error
         case inSync = "in_sync"
+        case actualSpec = "actual_spec"
     }
+}
+
+private struct MCPConflictTarget: Identifiable {
+    var id: String { "\(name):\(agentID)" }
+    let name: String
+    let agentID: String
+    let agentName: String
+    let isBuiltin: Bool
+    let message: String
+    let actualSpec: MCPAgentSpecPreviewDTO?
+    let librarySummary: String?
 }
 
 private struct MCPMatrixBuiltin: Codable, Sendable {
@@ -130,6 +158,22 @@ struct MCPView: View {
     @State private var templates: [MCPTemplateDTO] = []
     @State private var toolsRich: [MCPToolRich] = []
     @State private var showConfigPaths = false
+    @StateObject private var columnStore = TableColumnStore(tableID: "mcp_matrix")
+
+    private var matrixColumns: [TableColumnSpec] {
+        var cols: [TableColumnSpec] = [
+            TableColumnSpec(id: "server", title: model.t("mcplib.col_server", fallback: "Server"), defaultWidth: 260, minWidth: 160, maxWidth: 640, hideable: false),
+        ]
+        for col in agentColumns {
+            cols.append(TableColumnSpec(id: "agent.\(col.id)", title: col.name, defaultWidth: 94, minWidth: 66, maxWidth: 200))
+        }
+        cols.append(TableColumnSpec(id: "actions", title: model.t("providers.col_actions", fallback: "Actions"), defaultWidth: 80, minWidth: 64, maxWidth: 160, hideable: false))
+        return cols
+    }
+
+    private func mCol(_ id: String, in cols: [TableColumnSpec]) -> TableColumnSpec {
+        cols.first(where: { $0.id == id }) ?? cols[0]
+    }
     @State private var syncingAll = false
     @State private var busyCellKey: String?
     @State private var toast: (kind: ToastPillView.Kind, text: String)?
@@ -160,6 +204,8 @@ struct MCPView: View {
     @State private var regHits: [MCPRegistryHitDTO] = []
     @State private var regLoading = false
     @State private var deleteTarget: MCPMatrixServerSpec?
+    @State private var conflictTarget: MCPConflictTarget?
+    @State private var resolvingConflict = false
 
     private static let defaultAgents: [MCPAgentColumn] = [
         .init(id: "codex", name: "Codex", configPath: "~/.codex/config.toml", detected: false),
@@ -203,6 +249,9 @@ struct MCPView: View {
             }
             if showServerDrawer {
                 serverEditorDrawer
+            }
+            if let conflict = conflictTarget {
+                conflictResolutionModal(conflict)
             }
             if let del = deleteTarget {
                 CenteredModal(width: 440, onClose: { deleteTarget = nil }) {
@@ -360,63 +409,90 @@ struct MCPView: View {
 
             Divider().background(LapwingTheme.borderSubtle(scheme))
 
-            // Table Header
-            HStack(spacing: 0) {
-                Text(model.t("mcplib.col_server", fallback: "Server"))
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(LapwingTheme.mutedText(scheme))
-                    .frame(minWidth: 220, maxWidth: .infinity, alignment: .leading)
+            // Table Header + Rows (resizable, horizontally scrollable, right-click column menu)
+            let cols = matrixColumns
+            let serverSpec = mCol("server", in: cols)
+            let actionsSpec = mCol("actions", in: cols)
+            let rows = matrix?.servers ?? []
+            let contentWidth = columnStore.totalWidth(for: cols, spacing: 0, horizontalPadding: 18)
 
-                ForEach(agentColumns) { col in
-                    VStack(spacing: 1) {
-                        Text(col.name)
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(LapwingTheme.text900(scheme))
-                            .lineLimit(1)
-                        if col.detected != true {
-                            Text(model.t("mcplib.undetected", fallback: "Not detected"))
-                                .font(.system(size: 9.5))
-                                .foregroundStyle(LapwingTheme.mutedText(scheme))
-                                .lineLimit(1)
+            GeometryReader { geo in
+                let tableWidth = max(geo.size.width, contentWidth)
+                let extra = max(0, tableWidth - contentWidth)
+                ScrollView(.horizontal, showsIndicators: contentWidth > geo.size.width) {
+                    VStack(spacing: 0) {
+                        HStack(spacing: 0) {
+                            ResizableColumnHeaderCell(store: columnStore, spec: serverSpec, alignment: .leading) {
+                                Text(serverSpec.title)
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(LapwingTheme.mutedText(scheme))
+                                    .lineLimit(1)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            if extra > 0 { Spacer().frame(width: extra) }
+
+                            ForEach(agentColumns) { col in
+                                let spec = mCol("agent.\(col.id)", in: cols)
+                                if columnStore.isVisible(spec) {
+                                    ResizableColumnHeaderCell(store: columnStore, spec: spec, alignment: .center) {
+                                        VStack(spacing: 1) {
+                                            Text(col.name)
+                                                .font(.system(size: 11, weight: .bold))
+                                                .foregroundStyle(LapwingTheme.text900(scheme))
+                                                .lineLimit(1)
+                                            if col.detected != true {
+                                                Text(model.t("mcplib.undetected", fallback: "Not detected"))
+                                                    .font(.system(size: 9.5))
+                                                    .foregroundStyle(LapwingTheme.mutedText(scheme))
+                                                    .lineLimit(1)
+                                            }
+                                        }
+                                        .frame(maxWidth: .infinity)
+                                    }
+                                }
+                            }
+
+                            ResizableColumnHeaderCell(store: columnStore, spec: actionsSpec, alignment: .trailing) {
+                                Color.clear.frame(height: 1)
+                            }
+                        }
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 10)
+                        .background(LapwingTheme.surface(scheme).opacity(0.45))
+                        .columnVisibilityMenu(store: columnStore, columns: cols)
+
+                        Divider().background(LapwingTheme.borderSubtle(scheme))
+
+                        // Pinned Built-in row
+                        builtinMatrixRow(cols: cols, extraServerWidth: extra)
+
+                        Divider().background(LapwingTheme.borderSubtle(scheme))
+
+                        // User Server Rows or Empty State
+                        if rows.isEmpty {
+                            HStack {
+                                Text(model.t("mcplib.empty_desc", fallback: "No MCP servers of your own yet. Import from installed agents, paste a config snippet, or add one manually."))
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(LapwingTheme.mutedText(scheme))
+                                Spacer()
+                                Button { openAddServer() } label: {
+                                    Label(model.t("mcplib.add", fallback: "Add server"), systemImage: "plus")
+                                }
+                                .buttonStyle(SecondaryGhostButtonStyle())
+                            }
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 16)
+                        } else {
+                            ForEach(rows) { row in
+                                userServerRow(row, cols: cols, extraServerWidth: extra)
+                                Divider().background(LapwingTheme.borderSubtle(scheme))
+                            }
                         }
                     }
-                    .frame(width: 90)
-                }
-
-                Color.clear.frame(width: 78)
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 10)
-            .background(LapwingTheme.surface(scheme).opacity(0.45))
-
-            Divider().background(LapwingTheme.borderSubtle(scheme))
-
-            // Pinned Built-in row
-            builtinMatrixRow
-
-            Divider().background(LapwingTheme.borderSubtle(scheme))
-
-            // User Server Rows or Empty State
-            let rows = matrix?.servers ?? []
-            if rows.isEmpty {
-                HStack {
-                    Text(model.t("mcplib.empty_desc", fallback: "No MCP servers of your own yet. Import from installed agents, paste a config snippet, or add one manually."))
-                        .font(.system(size: 12))
-                        .foregroundStyle(LapwingTheme.mutedText(scheme))
-                    Spacer()
-                    Button { openAddServer() } label: {
-                        Label(model.t("mcplib.add", fallback: "Add server"), systemImage: "plus")
-                    }
-                    .buttonStyle(SecondaryGhostButtonStyle())
-                }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 16)
-            } else {
-                ForEach(rows) { row in
-                    userServerRow(row)
-                    Divider().background(LapwingTheme.borderSubtle(scheme))
+                    .frame(width: tableWidth, alignment: .leading)
                 }
             }
+            .frame(height: 62 + 66 + CGFloat(rows.isEmpty ? 58 : rows.count * 62))
 
             Divider().background(LapwingTheme.borderSubtle(scheme))
 
@@ -436,8 +512,10 @@ struct MCPView: View {
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
-    private var builtinMatrixRow: some View {
-        HStack(spacing: 0) {
+    private func builtinMatrixRow(cols: [TableColumnSpec], extraServerWidth: CGFloat) -> some View {
+        let serverSpec = mCol("server", in: cols)
+        let actionsSpec = mCol("actions", in: cols)
+        return HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 7) {
                     Image(systemName: "lock")
@@ -453,44 +531,74 @@ struct MCPView: View {
                     .foregroundStyle(LapwingTheme.mutedText(scheme))
                     .lineLimit(1)
             }
-            .frame(minWidth: 220, maxWidth: .infinity, alignment: .leading)
+            .frame(width: columnStore.width(for: serverSpec) + extraServerWidth, alignment: .leading)
+            .clipped()
 
             ForEach(agentColumns) { col in
-                let cell = matrix?.builtin?.cells?[col.id]
-                let configured = cell?.actual ?? cell?.desired ?? (model.mcpAgentStatus?.agents?.first(where: { $0.id == col.id })?.configured ?? false)
-                VStack(spacing: 2) {
-                    LapwingSwitch(
-                        isOn: Binding(
-                            get: { configured },
-                            set: { on in Task { await toggleBuiltin(agentID: col.id, enable: on) } }
-                        ),
-                        activeColor: LapwingTheme.emerald,
-                        disabled: busyCellKey == "builtin:\(col.id)",
-                        width: 32,
-                        height: 18
-                    )
-                    if configured {
-                        Text(model.t("mcplib.state_ok", fallback: "Active"))
+                let spec = mCol("agent.\(col.id)", in: cols)
+                if columnStore.isVisible(spec) {
+                    let cell = matrix?.builtin?.cells?[col.id]
+                    let configured = cell?.actual ?? cell?.desired ?? (model.mcpAgentStatus?.agents?.first(where: { $0.id == col.id })?.configured ?? false)
+                    let cellError = cell?.error?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let isMismatch = cell?.isMismatch ?? false
+                    VStack(spacing: 2) {
+                        LapwingSwitch(
+                            isOn: Binding(
+                                get: { configured },
+                                set: { on in Task { await toggleBuiltin(agentID: col.id, enable: on) } }
+                            ),
+                            activeColor: isMismatch ? LapwingTheme.rose : LapwingTheme.emerald,
+                            disabled: busyCellKey == "builtin:\(col.id)",
+                            width: 32,
+                            height: 18
+                        )
+                        if isMismatch {
+                            Button(model.t("mcplib.state_conflict_fix", fallback: "Mismatch · Fix")) {
+                                conflictTarget = MCPConflictTarget(
+                                    name: "lapwing",
+                                    agentID: col.id,
+                                    agentName: col.name,
+                                    isBuiltin: true,
+                                    message: cellError ?? "\(col.name) already has a different \"lapwing\" MCP entry.",
+                                    actualSpec: cell?.actualSpec,
+                                    librarySummary: endpoint
+                                )
+                            }
+                            .buttonStyle(.plain)
                             .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.emerald, scheme))
+                            .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.rose, scheme))
+                        } else if let cellError, !cellError.isEmpty {
+                            Text(model.t("mcplib.state_error", fallback: "Error"))
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.rose, scheme))
+                        } else if configured {
+                            Text(model.t("mcplib.state_ok", fallback: "Active"))
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.emerald, scheme))
+                        }
                     }
+                    .frame(width: columnStore.width(for: spec))
+                    .clipped()
+                    .help(cellError?.isEmpty == false ? cellError! : "")
                 }
-                .frame(width: 90)
             }
 
             Button(model.t("mcplib.details", fallback: "Details")) { showBuiltinDrawer = true }
                 .buttonStyle(.plain)
                 .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(LapwingTheme.violetSoft)
-                .frame(width: 78, alignment: .trailing)
+                .frame(width: columnStore.width(for: actionsSpec), alignment: .trailing)
+                .clipped()
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 14)
         .background(LapwingTheme.tint50(LapwingTheme.violet500, scheme).opacity(0.42))
     }
 
-    private func userServerRow(_ row: MCPMatrixRow) -> some View {
+    private func userServerRow(_ row: MCPMatrixRow, cols: [TableColumnSpec], extraServerWidth: CGFloat) -> some View {
         let srv = row.server
+        let serverSpec = mCol("server", in: cols)
+        let actionsSpec = mCol("actions", in: cols)
         return HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
@@ -511,42 +619,62 @@ struct MCPView: View {
                         .lineLimit(1)
                 }
             }
-            .frame(minWidth: 220, maxWidth: .infinity, alignment: .leading)
+            .frame(width: columnStore.width(for: serverSpec) + extraServerWidth, alignment: .leading)
+            .clipped()
 
             ForEach(agentColumns) { col in
-                let cell = row.cells?[col.id]
-                let desired = cell?.desired ?? (srv.agents?[col.id] ?? false)
-                let inSync = cell?.inSync ?? true
-                let conflict = cell?.conflict ?? false
-                VStack(spacing: 2) {
-                    LapwingSwitch(
-                        isOn: Binding(
-                            get: { desired },
-                            set: { on in Task { await toggleLibraryCell(name: srv.name, agentID: col.id, enable: on, force: false) } }
-                        ),
-                        activeColor: conflict ? LapwingTheme.rose : (inSync ? LapwingTheme.emerald : LapwingTheme.amber),
-                        disabled: busyCellKey == "\(srv.name):\(col.id)",
-                        width: 32,
-                        height: 18
-                    )
-                    if conflict {
-                        Button(model.t("mcplib.state_conflict_fix", fallback: "Mismatch · Fix")) {
-                            Task { await resolveConflict(name: srv.name, agentID: col.id) }
+                let spec = mCol("agent.\(col.id)", in: cols)
+                if columnStore.isVisible(spec) {
+                    let cell = row.cells?[col.id]
+                    let desired = cell?.desired ?? (srv.agents?[col.id] ?? false)
+                    let inSync = cell?.inSync ?? (desired == (cell?.actual ?? desired))
+                    let isMismatch = cell?.isMismatch ?? false
+                    let cellError = cell?.error?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let libSummary = srv.transport == "http" ? srv.url : ([srv.command ?? ""] + (srv.args ?? [])).filter { !$0.isEmpty }.joined(separator: " ")
+                    VStack(spacing: 2) {
+                        LapwingSwitch(
+                            isOn: Binding(
+                                get: { desired },
+                                set: { on in Task { await toggleLibraryCell(name: srv.name, agentID: col.id, agentName: col.name, enable: on, force: false, librarySummary: libSummary, actualSpec: cell?.actualSpec) } }
+                            ),
+                            activeColor: isMismatch ? LapwingTheme.rose : (inSync ? LapwingTheme.emerald : LapwingTheme.amber),
+                            disabled: busyCellKey == "\(srv.name):\(col.id)",
+                            width: 32,
+                            height: 18
+                        )
+                        if isMismatch {
+                            Button(model.t("mcplib.state_conflict_fix", fallback: "Mismatch · Fix")) {
+                                conflictTarget = MCPConflictTarget(
+                                    name: srv.name,
+                                    agentID: col.id,
+                                    agentName: col.name,
+                                    isBuiltin: false,
+                                    message: cellError ?? "\(col.name) has a different \"\(srv.name)\" entry than the library.",
+                                    actualSpec: cell?.actualSpec,
+                                    librarySummary: libSummary
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.rose, scheme))
+                        } else if let cellError, !cellError.isEmpty {
+                            Text(model.t("mcplib.state_error", fallback: "Error"))
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.rose, scheme))
+                        } else if desired && !inSync {
+                            Text(model.t("mcplib.state_missing", fallback: "Needs sync"))
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.amber, scheme))
+                        } else if desired {
+                            Text(model.t("mcplib.state_ok", fallback: "Active"))
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.emerald, scheme))
                         }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.rose, scheme))
-                    } else if desired && !inSync {
-                        Text(model.t("mcplib.state_missing", fallback: "Needs sync"))
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.amber, scheme))
-                    } else if desired {
-                        Text(model.t("mcplib.state_ok", fallback: "Active"))
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.emerald, scheme))
                     }
+                    .frame(width: columnStore.width(for: spec))
+                    .clipped()
+                    .help(cellError?.isEmpty == false ? cellError! : "")
                 }
-                .frame(width: 90)
             }
 
             HStack(spacing: 6) {
@@ -567,7 +695,8 @@ struct MCPView: View {
                 .buttonStyle(.plain)
                 .help(model.t("mcplib.delete", fallback: "Delete"))
             }
-            .frame(width: 78, alignment: .trailing)
+            .frame(width: columnStore.width(for: actionsSpec), alignment: .trailing)
+            .clipped()
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 12)
@@ -922,7 +1051,7 @@ struct MCPView: View {
                                     srvArgsText = (tpl.args ?? []).joined(separator: "\n")
                                     srvEnvText = (tpl.env ?? [:]).map { "\($0.key)=\($0.value)" }.joined(separator: "\n")
                                     srvURL = tpl.url ?? ""
-                                    srvHeadersText = (tpl.headers ?? [:]).map { "\($0.key)=\($0.value)" }.joined(separator: "\n")
+                                    srvHeadersText = (tpl.headers ?? [:]).map { "\($0.key): \($0.value)" }.joined(separator: "\n")
                                     srvDesc = tpl.description ?? ""
                                 }
                                 .buttonStyle(.plain)
@@ -937,7 +1066,7 @@ struct MCPView: View {
                 }
             }
 
-            labeledField(model.t("mcplib.f_name", fallback: "Name"), placeholder: "e.g. filesystem", text: $srvName, mono: true)
+            labeledField(model.t("mcplib.f_name", fallback: "Name"), placeholder: "e.g. filesystem", text: $srvName, mono: true, disabled: editingServerName != nil)
 
             VStack(alignment: .leading, spacing: 6) {
                 Text(model.t("mcplib.f_transport", fallback: "Transport")).font(.system(size: 11.5, weight: .semibold))
@@ -962,7 +1091,7 @@ struct MCPView: View {
                 labeledTextArea(model.t("mcplib.f_env", fallback: "Env (KEY=VALUE per line)"), text: $srvEnvText, height: 68)
             } else {
                 labeledField(model.t("mcplib.f_url", fallback: "URL"), placeholder: "https://example.com/mcp", text: $srvURL, mono: true)
-                labeledTextArea(model.t("mcplib.f_headers", fallback: "Headers (KEY=VALUE per line)"), text: $srvHeadersText, height: 68)
+                labeledTextArea(model.t("mcplib.f_headers", fallback: "Headers (Key: Value per line)"), text: $srvHeadersText, height: 68)
             }
 
             labeledField(model.t("mcplib.f_desc", fallback: "Description"), placeholder: "Optional summary", text: $srvDesc, mono: false)
@@ -1036,7 +1165,7 @@ struct MCPView: View {
                             srvArgsText = (hit.args ?? []).joined(separator: "\n")
                             srvEnvText = (hit.env ?? [:]).map { "\($0.key)=\($0.value)" }.joined(separator: "\n")
                             srvURL = hit.url ?? ""
-                            srvHeadersText = (hit.headers ?? [:]).map { "\($0.key)=\($0.value)" }.joined(separator: "\n")
+                            srvHeadersText = (hit.headers ?? [:]).map { "\($0.key): \($0.value)" }.joined(separator: "\n")
                             srvDesc = hit.description ?? ""
                             drawerTab = "manual"
                         }
@@ -1051,15 +1180,113 @@ struct MCPView: View {
         .padding(20)
     }
 
-    private func labeledField(_ label: String, placeholder: String, text: Binding<String>, mono: Bool) -> some View {
+    private func labeledField(_ label: String, placeholder: String, text: Binding<String>, mono: Bool, disabled: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             Text(label).font(.system(size: 11.5, weight: .semibold))
             TextField(placeholder, text: text)
                 .textFieldStyle(.plain)
                 .font(.system(size: 12, design: mono ? .monospaced : .default))
+                .disabled(disabled)
                 .padding(9)
-                .background(RoundedRectangle(cornerRadius: 9).fill(LapwingTheme.surface(scheme)))
+                .background(RoundedRectangle(cornerRadius: 9).fill(LapwingTheme.surface(scheme).opacity(disabled ? 0.6 : 1.0)))
                 .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(LapwingTheme.border(scheme), lineWidth: 1))
+                .opacity(disabled ? 0.72 : 1.0)
+        }
+    }
+
+    private func conflictResolutionModal(_ conflict: MCPConflictTarget) -> some View {
+        let actualSummary: String? = {
+            guard let spec = conflict.actualSpec else { return nil }
+            if spec.transport == "http", let u = spec.url, !u.isEmpty { return u }
+            let cmd = ([spec.command ?? ""] + (spec.args ?? [])).filter { !$0.isEmpty }.joined(separator: " ")
+            return cmd.isEmpty ? spec.url : cmd
+        }()
+        return CenteredModal(width: 480, onClose: { conflictTarget = nil }) {
+            VStack(spacing: 0) {
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 16))
+                        .foregroundStyle(LapwingTheme.rose)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(model.t("mcplib.conflict_title", fallback: "MCP Config Conflict"))
+                            .font(.system(size: 14.5, weight: .bold))
+                        Text("\(conflict.name) · \(conflict.agentName)")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(LapwingTheme.mutedText(scheme))
+                    }
+                    Spacer()
+                    Button { conflictTarget = nil } label: {
+                        Image(systemName: "xmark").font(.system(size: 12, weight: .semibold)).foregroundStyle(LapwingTheme.mutedText(scheme)).padding(6)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 20).padding(.vertical, 14)
+                Divider().background(LapwingTheme.borderSubtle(scheme))
+
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(conflict.message)
+                        .font(.system(size: 12))
+                        .foregroundStyle(LapwingTheme.text700(scheme))
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if let lib = conflict.librarySummary, !lib.isEmpty {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(model.t("mcplib.conflict_library", fallback: "Library definition"))
+                                .font(.system(size: 10.5, weight: .bold))
+                                .foregroundStyle(LapwingTheme.violetSoft)
+                            Text(lib)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(LapwingTheme.text900(scheme))
+                                .textSelection(.enabled)
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(RoundedRectangle(cornerRadius: 9).fill(LapwingTheme.surface(scheme)))
+                        .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(LapwingTheme.border(scheme), lineWidth: 1))
+                    }
+
+                    if let act = actualSummary, !act.isEmpty {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(model.t("mcplib.conflict_agent", fallback: "Current entry in \(conflict.agentName)"))
+                                .font(.system(size: 10.5, weight: .bold))
+                                .foregroundStyle(LapwingTheme.amber)
+                            Text(act)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(LapwingTheme.text900(scheme))
+                                .textSelection(.enabled)
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(RoundedRectangle(cornerRadius: 9).fill(LapwingTheme.surface(scheme)))
+                        .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(LapwingTheme.border(scheme), lineWidth: 1))
+                    }
+                }
+                .padding(20)
+
+                Divider().background(LapwingTheme.borderSubtle(scheme))
+                HStack(spacing: 8) {
+                    Button(model.t("mcplib.cancel", fallback: "Cancel")) { conflictTarget = nil }
+                        .buttonStyle(SecondaryGhostButtonStyle())
+                    Spacer()
+                    if !conflict.isBuiltin {
+                        Button(model.t("mcplib.conflict_keep_agent", fallback: "Keep agent")) {
+                            let target = conflict
+                            conflictTarget = nil
+                            Task { await resolveConflict(name: target.name, agentID: target.agentID, prefer: "agent") }
+                        }
+                        .buttonStyle(SecondaryGhostButtonStyle(tint: LapwingTheme.amber))
+                        .disabled(resolvingConflict)
+                    }
+                    Button(model.t("mcplib.conflict_keep_library", fallback: "Use library")) {
+                        let target = conflict
+                        conflictTarget = nil
+                        Task { await resolveConflict(name: target.name, agentID: target.agentID, prefer: "library") }
+                    }
+                    .buttonStyle(PrimaryVioletButtonStyle())
+                    .disabled(resolvingConflict)
+                }
+                .padding(.horizontal, 20).padding(.vertical, 12)
+            }
         }
     }
 
@@ -1231,37 +1458,80 @@ struct MCPView: View {
         }
     }
 
-    private func toggleLibraryCell(name: String, agentID: String, enable: Bool, force: Bool) async {
+    private func toggleLibraryCell(
+        name: String,
+        agentID: String,
+        agentName: String,
+        enable: Bool,
+        force: Bool,
+        librarySummary: String?,
+        actualSpec: MCPAgentSpecPreviewDTO?
+    ) async {
         busyCellKey = "\(name):\(agentID)"
         defer { busyCellKey = nil }
         do {
             let req = try makeRequest(method: "POST", path: "/api/mcp/library/toggle", body: [
                 "name": name, "agent_id": agentID, "enabled": enable, "force": force
             ])
-            let (_, resp) = try await URLSession.shared.data(for: req)
-            if let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
-                await loadAll()
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            if let http = resp as? HTTPURLResponse {
+                if (200..<300).contains(http.statusCode) {
+                    await loadAll()
+                } else if http.statusCode == 409 {
+                    let msg = parseAPIError(from: data) ?? "\(agentName) already has a \"\(name)\" entry with different settings."
+                    conflictTarget = MCPConflictTarget(
+                        name: name,
+                        agentID: agentID,
+                        agentName: agentName,
+                        isBuiltin: name.lowercased() == "lapwing",
+                        message: msg,
+                        actualSpec: actualSpec,
+                        librarySummary: librarySummary
+                    )
+                } else {
+                    let msg = parseAPIError(from: data) ?? "Failed to update \(name) for \(agentName)"
+                    showToast(.error, msg)
+                }
             } else {
-                showToast(.error, "Failed to update \(name) for \(agentID)")
+                showToast(.error, "Failed to update \(name) for \(agentName)")
             }
         } catch {
             showToast(.error, error.localizedDescription)
         }
     }
 
-    private func resolveConflict(name: String, agentID: String) async {
+    private func resolveConflict(name: String, agentID: String, prefer: String) async {
+        resolvingConflict = true
         busyCellKey = "\(name):\(agentID)"
-        defer { busyCellKey = nil }
+        defer {
+            resolvingConflict = false
+            busyCellKey = nil
+        }
         do {
             let req = try makeRequest(method: "POST", path: "/api/mcp/library/resolve", body: [
-                "name": name, "agent_id": agentID, "prefer": "library"
+                "name": name, "agent_id": agentID, "prefer": prefer
             ])
-            _ = try await URLSession.shared.data(for: req)
-            showToast(.success, model.t("mcplib.toast_resolved", fallback: "Resolved conflict for \(name)").replacingOccurrences(of: "{{agent}}", with: agentID))
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                showToast(.error, parseAPIError(from: data) ?? "Failed to resolve conflict for \(name)")
+                return
+            }
+            showToast(.success, model.t("mcplib.toast_resolved", fallback: "Resolved conflict for \(name) (\(prefer))").replacingOccurrences(of: "{{agent}}", with: agentID))
             await loadAll()
         } catch {
             showToast(.error, error.localizedDescription)
         }
+    }
+
+    private func parseAPIError(from data: Data) -> String? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            let raw = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return raw?.isEmpty == false ? raw : nil
+        }
+        if let msg = obj["message"] as? String, !msg.isEmpty { return msg }
+        if let err = obj["error"] as? String, !err.isEmpty { return err }
+        if let nested = obj["error"] as? [String: Any], let msg = nested["message"] as? String, !msg.isEmpty { return msg }
+        return nil
     }
 
     private func addHubServer() async {
@@ -1332,19 +1602,19 @@ struct MCPView: View {
         srvArgsText = (srv.args ?? []).joined(separator: "\n")
         srvEnvText = (srv.env ?? [:]).map { "\($0.key)=\($0.value)" }.joined(separator: "\n")
         srvURL = srv.url ?? ""
-        srvHeadersText = (srv.headers ?? [:]).map { "\($0.key)=\($0.value)" }.joined(separator: "\n")
+        srvHeadersText = (srv.headers ?? [:]).map { "\($0.key): \($0.value)" }.joined(separator: "\n")
         srvDesc = srv.description ?? ""
         srvAgents = Set((srv.agents ?? [:]).filter { $0.value }.map(\.key))
         showServerDrawer = true
     }
 
-    private func parseKV(_ text: String) -> [String: String] {
+    private func parseKV(_ text: String, separator: Character = "=") -> [String: String] {
         var out: [String: String] = [:]
         for line in text.split(separator: "\n") {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
-            guard let eq = trimmed.firstIndex(of: "=") else { continue }
-            let k = String(trimmed[..<eq]).trimmingCharacters(in: .whitespaces)
-            let v = String(trimmed[trimmed.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty, let idx = trimmed.firstIndex(of: separator) else { continue }
+            let k = String(trimmed[..<idx]).trimmingCharacters(in: .whitespaces)
+            let v = String(trimmed[trimmed.index(after: idx)...]).trimmingCharacters(in: .whitespaces)
             if !k.isEmpty { out[k] = v }
         }
         return out
@@ -1366,11 +1636,11 @@ struct MCPView: View {
         if srvTransport == "stdio" {
             payload["command"] = srvCommand.trimmingCharacters(in: .whitespaces)
             payload["args"] = srvArgsText.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-            let env = parseKV(srvEnvText)
+            let env = parseKV(srvEnvText, separator: "=")
             if !env.isEmpty { payload["env"] = env }
         } else {
             payload["url"] = srvURL.trimmingCharacters(in: .whitespaces)
-            let headers = parseKV(srvHeadersText)
+            let headers = parseKV(srvHeadersText, separator: ":")
             if !headers.isEmpty { payload["headers"] = headers }
         }
         do {

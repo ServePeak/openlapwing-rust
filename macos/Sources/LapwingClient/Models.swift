@@ -1212,6 +1212,14 @@ public struct MCPRegistryHit: Codable, Equatable, Sendable, Identifiable {
     public let url: String?
 }
 
+public struct SkillCellInfo: Codable, Equatable, Sendable {
+    public let present: Bool?
+    public let kind: String?
+    public let target: String?
+    public let broken: Bool?
+    public let path: String?
+}
+
 public struct SkillInfo: Codable, Equatable, Sendable, Identifiable {
     public var id: String { name }
     public let name: String
@@ -1220,6 +1228,7 @@ public struct SkillInfo: Codable, Equatable, Sendable, Identifiable {
     public let enabled: Bool?
     public let source: String?
     public let path: String?
+    public let cells: [String: SkillCellInfo]?
 }
 
 public struct SkillsView: Codable, Equatable, Sendable {

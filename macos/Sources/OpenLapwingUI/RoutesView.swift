@@ -113,6 +113,10 @@ struct RoutesView: View {
         providers.filter { activeProviderSet.contains($0.name.lowercased()) }
     }
 
+    private var inactiveProviders: [ProviderRecord] {
+        providers.filter { !activeProviderSet.contains($0.name.lowercased()) }
+    }
+
     private var realModelLowerSet: Set<String> {
         var set: Set<String> = []
         for p in activeProviders {
@@ -491,9 +495,7 @@ struct RoutesView: View {
 
                     copyButton("auto")
 
-                    if defaultModel == "auto" {
-                        StatusPill(text: model.t("routes.badge_default", fallback: "Default"), color: LapwingTheme.indigo)
-                    }
+                    StatusPill(text: model.t("routes.badge_default", fallback: "Default"), color: LapwingTheme.violet500)
 
                     pillWithIcon(stratLabel, icon: "sparkles")
 
@@ -511,6 +513,7 @@ struct RoutesView: View {
                                 .replacingOccurrences(of: "{{context}}", with: LapwingTheme.formatContext(ctx)),
                             icon: "cpu"
                         )
+                        .help(model.t("routes.tip_context_window", fallback: "Lowest context window across this route's targets (targets with unknown context are ignored)."))
                     }
 
                     Spacer()
@@ -689,7 +692,11 @@ struct RoutesView: View {
         let avail = route.available == true
         let frozen = route.allFrozen == true
 
-        return LapwingCard(padding: 16, cornerRadius: 16) {
+        return LapwingCard(
+            padding: 16,
+            cornerRadius: 16,
+            borderColor: frozen ? LapwingTheme.tint200(LapwingTheme.amber, scheme) : LapwingTheme.border(scheme)
+        ) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     Text(route.id)
@@ -710,20 +717,37 @@ struct RoutesView: View {
 
                     if route.overridesModel == true || realModelLowerSet.contains(route.id.lowercased()) {
                         StatusPill(text: model.t("routes.badge_overrides", fallback: "Overrides model"), color: LapwingTheme.amber)
+                            .help(model.t("routes.tip_overrides_model", fallback: "Matches an existing model ID; requests for this ID will use this route first."))
                     }
 
                     if frozen {
+                        let remText = LapwingTheme.formatDuration(route.frozenRemainingMS ?? 0)
+                        HStack(spacing: 4) {
+                            Image(systemName: "snowflake")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text(
+                                model.t("routes.status_all_frozen", fallback: "Paused ({{remaining}})")
+                                    .replacingOccurrences(of: "{{remaining}}", with: remText)
+                            )
+                            .font(.system(size: 10.5, weight: .semibold))
+                        }
+                        .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.amber, scheme))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(LapwingTheme.tint50(LapwingTheme.amber, scheme)))
+                        .overlay(Capsule().strokeBorder(LapwingTheme.tint200(LapwingTheme.amber, scheme), lineWidth: 0.75))
+                        .help(targetReasonLabel("frozen", remainingMS: route.frozenRemainingMS))
+                    } else if route.enabled == false {
                         StatusPill(
-                            text: model.t("routes.status_all_frozen", fallback: "Frozen {{remaining}}")
-                                .replacingOccurrences(of: "{{remaining}}", with: LapwingTheme.formatDuration(route.frozenRemainingMS ?? 0)),
-                            color: LapwingTheme.amber,
+                            text: model.t("routes.status_disabled", fallback: "Disabled"),
+                            color: LapwingTheme.mutedText(scheme),
                             dot: true
                         )
                     } else {
                         StatusPill(
                             text: model.t("routes.status_targets_avail", fallback: "{{avail}}/{{total}} available")
                                 .replacingOccurrences(of: "{{avail}}", with: "\(route.availableTargets ?? 0)")
-                                .replacingOccurrences(of: "{{total}}", with: "\(route.totalTargets ?? targets.count)"),
+                                .replacingOccurrences(of: "{{total}}", with: "\(route.enabledTargets ?? route.totalTargets ?? 0)"),
                             color: avail ? LapwingTheme.emerald : LapwingTheme.amber,
                             dot: true
                         )
@@ -735,6 +759,7 @@ struct RoutesView: View {
                                 .replacingOccurrences(of: "{{context}}", with: LapwingTheme.formatContext(ctx)),
                             icon: "cpu"
                         )
+                        .help(model.t("routes.tip_context_window", fallback: "Lowest context window across this route's targets (targets with unknown context are ignored)."))
                     }
 
                     Spacer()
@@ -745,6 +770,11 @@ struct RoutesView: View {
                             set: { next in Task { await toggleRoute(route.id, enabled: next) } }
                         ),
                         activeColor: LapwingTheme.violet
+                    )
+                    .help(
+                        (route.enabled ?? true)
+                            ? model.t("routes.tip_disable_route", fallback: "Disable route")
+                            : model.t("routes.tip_enable_route", fallback: "Enable route")
                     )
 
                     if tab != .chat {
@@ -801,13 +831,30 @@ struct RoutesView: View {
     private func targetChipFlow(targets: [RouteTargetStatus], hiddenCount: Int, isExpanded: Bool, expandKey: String) -> some View {
         LapwingFlowLayout(spacing: 6) {
             ForEach(Array(targets.enumerated()), id: \.offset) { idx, t in
+                let isDisabled = t.enabled == false
+                let isFrozen = !isDisabled && (t.frozen == true)
+                let isAvail = !isDisabled && !isFrozen && (t.available ?? false)
+                let tip = targetTooltip(t)
+                let borderColor: Color = isFrozen
+                    ? LapwingTheme.tint200(LapwingTheme.amber, scheme)
+                    : (isDisabled ? LapwingTheme.borderSubtle(scheme) : LapwingTheme.border(scheme))
+                let bgColor: Color = isFrozen
+                    ? LapwingTheme.tint50(LapwingTheme.amber, scheme)
+                    : (isDisabled ? LapwingTheme.surface(scheme).opacity(0.5) : LapwingTheme.surface(scheme))
+
                 HStack(spacing: 5) {
                     Text("#\(idx + 1)")
                         .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                         .foregroundStyle(LapwingTheme.mutedText(scheme))
-                    Circle()
-                        .fill((t.frozen == true) ? LapwingTheme.amber : ((t.available ?? false) ? LapwingTheme.emerald : LapwingTheme.rose))
-                        .frame(width: 6, height: 6)
+                    if isFrozen {
+                        Image(systemName: "snowflake")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.amber, scheme))
+                    } else {
+                        Circle()
+                            .fill(isDisabled ? LapwingTheme.mutedText(scheme).opacity(0.45) : (isAvail ? LapwingTheme.emerald : LapwingTheme.rose))
+                            .frame(width: 6, height: 6)
+                    }
                     if let nested = t.route, !nested.isEmpty {
                         Text(model.t("routes.badge_route", fallback: "Route"))
                             .font(.system(size: 10, weight: .bold))
@@ -817,7 +864,8 @@ struct RoutesView: View {
                             .background(RoundedRectangle(cornerRadius: 4).fill(LapwingTheme.tint100(LapwingTheme.violet500, scheme)))
                         Text(nested)
                             .font(.system(size: 11, weight: .medium, design: .monospaced))
-                            .foregroundStyle(LapwingTheme.text900(scheme))
+                            .strikethrough(isDisabled)
+                            .foregroundStyle(isDisabled ? LapwingTheme.mutedText(scheme) : LapwingTheme.text900(scheme))
                     } else {
                         let pLabel: String = {
                             if let p = t.provider, !p.isEmpty { return displayName(for: p) }
@@ -827,14 +875,17 @@ struct RoutesView: View {
                         }()
                         Text("\(pLabel) / \(t.model ?? "")")
                             .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(LapwingTheme.text700(scheme))
+                            .strikethrough(isDisabled)
+                            .foregroundStyle(isDisabled ? LapwingTheme.mutedText(scheme) : LapwingTheme.text700(scheme))
                             .lineLimit(1)
                     }
                 }
                 .padding(.horizontal, 9)
                 .padding(.vertical, 5)
-                .background(RoundedRectangle(cornerRadius: 8).fill(LapwingTheme.surface(scheme)))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(LapwingTheme.border(scheme), lineWidth: 0.75))
+                .background(RoundedRectangle(cornerRadius: 8).fill(bgColor))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(borderColor, lineWidth: 0.75))
+                .opacity(isDisabled ? 0.65 : 1)
+                .help(tip)
 
                 if idx < targets.count - 1 {
                     Image(systemName: "arrow.right")
@@ -848,6 +899,167 @@ struct RoutesView: View {
                 expandChip(model.t("routes.btn_show_less", fallback: "Show less")) { expandedChains.remove(expandKey) }
             }
         }
+    }
+
+    private func targetReasonLabel(_ reason: String?, remainingMS: Int64?) -> String {
+        switch (reason ?? "").lowercased() {
+        case "disabled":
+            return model.t("routes.reason_disabled", fallback: "Paused in route")
+        case "provider_inactive":
+            return model.t("routes.reason_provider_inactive", fallback: "Provider is currently inactive")
+        case "model_disabled":
+            return model.t("routes.reason_model_disabled", fallback: "Model is disabled on this provider")
+        case "no_matching_provider":
+            return model.t("routes.reason_no_match", fallback: "No active provider matches this target")
+        case "frozen":
+            if let ms = remainingMS, ms > 0 {
+                return model.t("routes.reason_frozen_remaining", fallback: "Paused due to rate limits ({{remaining}} left)")
+                    .replacingOccurrences(of: "{{remaining}}", with: LapwingTheme.formatDuration(ms))
+            }
+            return model.t("routes.reason_frozen", fallback: "Paused due to repeated rate limits")
+        case "cooldown":
+            return model.t("routes.reason_cooldown", fallback: "Temporarily cooling down after an error")
+        default:
+            return reason ?? ""
+        }
+    }
+
+    private func normalizeModelID(_ raw: String) -> String {
+        var res = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if res.lowercased().hasPrefix("google/") {
+            res = String(res.dropFirst("google/".count))
+        }
+        if res.lowercased().hasPrefix("models/") {
+            res = String(res.dropFirst("models/".count))
+        }
+        return res
+    }
+
+    private func wildcardMatches(pattern: String, text: String) -> Bool {
+        let p = Array(pattern.lowercased())
+        let t = Array(text.lowercased())
+        var pi = 0
+        var ti = 0
+        var starPI: Int? = nil
+        var starTI = 0
+        while ti < t.count {
+            if pi < p.count && (p[pi] == "?" || p[pi] == t[ti]) {
+                pi += 1
+                ti += 1
+            } else if pi < p.count && p[pi] == "*" {
+                starPI = pi
+                starTI = ti
+                pi += 1
+            } else if let sp = starPI {
+                pi = sp + 1
+                starTI += 1
+                ti = starTI
+            } else {
+                return false
+            }
+        }
+        while pi < p.count && p[pi] == "*" { pi += 1 }
+        return pi == p.count
+    }
+
+    private func matchedModels(on p: ProviderRecord, target: String) -> [String] {
+        let trimmed = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let models = p.models ?? []
+        if trimmed.contains("*") || trimmed.contains("?") {
+            let clean = normalizeModelID(trimmed)
+            return models.filter {
+                wildcardMatches(pattern: trimmed, text: $0) ||
+                wildcardMatches(pattern: clean, text: normalizeModelID($0))
+            }
+        }
+        if let exact = models.first(where: { $0 == trimmed || $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+            return [exact]
+        }
+        let clean = normalizeModelID(trimmed)
+        if let norm = models.first(where: { normalizeModelID($0).caseInsensitiveCompare(clean) == .orderedSame }) {
+            return [norm]
+        }
+        return []
+    }
+
+    private func targetTooltip(_ t: RouteTargetStatus) -> String {
+        if t.enabled == false {
+            return model.t("routes.reason_disabled", fallback: "Paused in route")
+        }
+        if t.frozen == true {
+            let base = targetReasonLabel("frozen", remainingMS: t.frozenRemainingMS)
+            if let fr = t.frozenReason, !fr.isEmpty, !base.contains(fr) {
+                return "\(base) · \(fr)"
+            }
+            return base
+        }
+        if let mp = t.matchedProviders, !mp.isEmpty {
+            let names = mp.map { displayName(for: $0) }.joined(separator: ", ")
+            let matched = model.t("routes.tip_matched_providers", fallback: "Active providers: {{providers}}")
+                .replacingOccurrences(of: "{{providers}}", with: names)
+            if t.available == true {
+                return matched
+            }
+            let reason = targetReasonLabel(t.reason, remainingMS: t.frozenRemainingMS)
+            return reason.isEmpty ? matched : "\(matched) · \(reason)"
+        }
+        let reasonCode = (t.reason ?? "").lowercased()
+        let targetModel = (t.model ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !targetModel.isEmpty && (t.provider ?? "").isEmpty {
+            if reasonCode == "no_matching_provider" && t.freeMode == "provider" {
+                let nonFreeOffering = activeProviders
+                    .filter { p in
+                        let hits = matchedModels(on: p, target: targetModel)
+                        guard !hits.isEmpty else { return false }
+                        if p.free == true { return false }
+                        return !hits.contains(where: { isModelReallyFree(provider: p, modelID: $0) })
+                    }
+                    .map { displayName(for: $0.name) }
+                if !nonFreeOffering.isEmpty {
+                    return "Neither the provider nor the model is marked Free. Offered by: \(nonFreeOffering.joined(separator: ", ")) (toggle Free on the provider or model, or switch to Any provider)."
+                }
+            } else if reasonCode == "no_matching_provider" && t.freeMode == "model" {
+                let nonFreeOffering = activeProviders
+                    .filter { p in
+                        let hits = matchedModels(on: p, target: targetModel)
+                        guard !hits.isEmpty else { return false }
+                        return !hits.contains(where: { isModelReallyFree(provider: p, modelID: $0) })
+                    }
+                    .map { displayName(for: $0.name) }
+                if !nonFreeOffering.isEmpty {
+                    return "No active provider marks this model as free. Offered by: \(nonFreeOffering.joined(separator: ", "))."
+                }
+            } else if reasonCode == "model_disabled" {
+                let disabledOn = activeProviders
+                    .filter { p in
+                        let hits = matchedModels(on: p, target: targetModel)
+                        guard !hits.isEmpty else { return false }
+                        if t.freeMode == "provider" {
+                            return p.free == true || hits.contains(where: { isModelReallyFree(provider: p, modelID: $0) })
+                        }
+                        if t.freeMode == "model" {
+                            return hits.contains(where: { isModelReallyFree(provider: p, modelID: $0) })
+                        }
+                        return true
+                    }
+                    .map { displayName(for: $0.name) }
+                if !disabledOn.isEmpty {
+                    return "Model is disabled on: \(disabledOn.joined(separator: ", "))."
+                }
+            }
+        }
+        let reason = targetReasonLabel(t.reason, remainingMS: t.frozenRemainingMS)
+        if !reason.isEmpty {
+            return reason
+        }
+        if let nested = t.route, !nested.isEmpty {
+            return model.t("routes.hint_route_target", fallback: "Expands to this route's target chain")
+        }
+        if let p = t.provider, !p.isEmpty {
+            return displayName(for: p)
+        }
+        return ""
     }
 
     private func expandChip(_ title: String, action: @escaping () -> Void) -> some View {
@@ -1389,6 +1601,7 @@ struct RoutesView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(index == 0)
+                .help(model.t("routes.tip_move_up", fallback: "Move up"))
 
                 Button {
                     guard index < draftTargets.count - 1 else { return }
@@ -1401,6 +1614,7 @@ struct RoutesView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(index >= draftTargets.count - 1)
+                .help(model.t("routes.tip_move_down", fallback: "Move down"))
             }
 
             VStack(alignment: .leading, spacing: 7) {
@@ -1417,15 +1631,29 @@ struct RoutesView: View {
                         Picker("", selection: Binding(
                             get: { pickerValue },
                             set: { val in
+                                let nextProvider: String
+                                let nextFreeMode: String
                                 if val == Self.freeModeModelValue {
-                                    draftTargets[index].provider = ""
-                                    draftTargets[index].freeMode = "model"
+                                    nextProvider = ""
+                                    nextFreeMode = "model"
                                 } else if val == Self.freeModeProviderValue {
-                                    draftTargets[index].provider = ""
-                                    draftTargets[index].freeMode = "provider"
+                                    nextProvider = ""
+                                    nextFreeMode = "provider"
                                 } else {
-                                    draftTargets[index].provider = val
-                                    draftTargets[index].freeMode = ""
+                                    nextProvider = val
+                                    nextFreeMode = ""
+                                }
+                                draftTargets[index].provider = nextProvider
+                                draftTargets[index].freeMode = nextFreeMode
+                                // Preserve the typed/selected model across provider and free-mode
+                                // switches (matches web/src/pages/Routes.tsx:2627-2635). Only
+                                // prefill when empty and a specific provider has a single model.
+                                let curModel = draftTargets[index].model.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if curModel.isEmpty && !nextProvider.isEmpty {
+                                    let nextCandidates = candidateModels(provider: nextProvider, freeMode: nextFreeMode)
+                                    if nextCandidates.count == 1 {
+                                        draftTargets[index].model = nextCandidates[0]
+                                    }
                                 }
                             }
                         )) {
@@ -1436,12 +1664,22 @@ struct RoutesView: View {
                             ForEach(activeProviders, id: \.name) { p in
                                 Text(displayName(for: p.name)).tag(p.name)
                             }
+                            if !inactiveProviders.isEmpty {
+                                Divider()
+                                ForEach(inactiveProviders, id: \.name) { p in
+                                    Text("\(displayName(for: p.name)) (\(model.t("routes.provider_inactive_tag", fallback: "inactive")))").tag(p.name)
+                                }
+                            }
+                            if !target.provider.isEmpty && !providers.contains(where: { $0.name.lowercased() == target.provider.lowercased() }) {
+                                Divider()
+                                Text("\(target.provider) (\(model.t("routes.provider_inactive_tag", fallback: "inactive")))").tag(target.provider)
+                            }
                         }
                         .labelsHidden()
                         .frame(width: 210)
 
                         HStack(spacing: 4) {
-                            TextField(model.t("routes.ph_target_model", fallback: "Select or type target model ID"), text: Binding(
+                            TextField(model.t("routes.ph_target_model", fallback: "Model ID or wildcard (e.g. *deepseek*free*)"), text: Binding(
                                 get: { draftTargets[index].model },
                                 set: { draftTargets[index].model = $0 }
                             ))
@@ -1450,7 +1688,7 @@ struct RoutesView: View {
 
                             if !availableModels.isEmpty {
                                 Menu {
-                                    ForEach(availableModels.prefix(60), id: \.self) { mid in
+                                    ForEach(availableModels, id: \.self) { mid in
                                         Button(mid) { draftTargets[index].model = mid }
                                     }
                                 } label: {
@@ -1469,17 +1707,22 @@ struct RoutesView: View {
                         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(LapwingTheme.border(scheme), lineWidth: 0.9))
                     }
                 } else {
-                    Picker("", selection: Binding(
-                        get: { draftTargets[index].route },
-                        set: { draftTargets[index].route = $0 }
-                    )) {
-                        Text(model.t("routes.ph_target_route", fallback: "Select target route…")).tag("")
-                        ForEach(existingRouteIDsForPicker, id: \.self) { rid in
-                            Text(rid).tag(rid)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Picker("", selection: Binding(
+                            get: { draftTargets[index].route },
+                            set: { draftTargets[index].route = $0 }
+                        )) {
+                            Text(model.t("routes.ph_target_route", fallback: "Select target route…")).tag("")
+                            ForEach(existingRouteIDsForPicker, id: \.self) { rid in
+                                Text(rid).tag(rid)
+                            }
                         }
+                        .labelsHidden()
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        Text(model.t("routes.hint_route_target", fallback: "Expands to this route's target chain"))
+                            .font(.system(size: 10))
+                            .foregroundStyle(LapwingTheme.mutedText(scheme))
                     }
-                    .labelsHidden()
-                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
 
@@ -1489,6 +1732,11 @@ struct RoutesView: View {
                     set: { draftTargets[index].enabled = $0 }
                 ),
                 activeColor: LapwingTheme.emerald
+            )
+            .help(
+                draftTargets[index].enabled
+                    ? model.t("routes.tip_disable_target", fallback: "Pause target without removing it")
+                    : model.t("routes.tip_enable_target", fallback: "Enable target")
             )
 
             Button {
@@ -1504,6 +1752,7 @@ struct RoutesView: View {
                     .padding(5)
             }
             .buttonStyle(.plain)
+            .help(model.t("common.remove", fallback: "Remove target"))
         }
         .padding(11)
         .background(RoundedRectangle(cornerRadius: 12).fill(LapwingTheme.surface(scheme).opacity(0.85)))
@@ -1622,14 +1871,28 @@ struct RoutesView: View {
         }
     }
 
+    private func isModelReallyFree(provider p: ProviderRecord, modelID: String) -> Bool {
+        if let override = p.modelFree?[modelID] {
+            return override
+        }
+        if modelID.lowercased().contains("free") {
+            return true
+        }
+        if let price = p.modelPricing?[modelID] {
+            let vals = [price.inputPer1M, price.outputPer1M].compactMap { $0 }
+            if !vals.isEmpty {
+                return vals.allSatisfy { $0 == 0 }
+            }
+        }
+        return false
+    }
+
     private func candidateModels(provider: String, freeMode: String) -> [String] {
         var seen: Set<String> = []
         var list: [String] = []
         let targetProviders: [ProviderRecord]
         if !provider.isEmpty {
-            targetProviders = activeProviders.filter { $0.name.lowercased() == provider.lowercased() }
-        } else if freeMode == "provider" {
-            targetProviders = activeProviders.filter { $0.free == true }
+            targetProviders = providers.filter { $0.name.lowercased() == provider.lowercased() }
         } else {
             targetProviders = activeProviders
         }
@@ -1639,10 +1902,8 @@ struct RoutesView: View {
                 let trimmed = m.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty, !seen.contains(trimmed) else { continue }
                 if let st = p.modelStatus?[trimmed], (!st.available || st.disabled == true) { continue }
-                if freeMode == "model" {
-                    let isFree = p.modelFree?[trimmed] == true || p.free == true || trimmed.lowercased().contains(":free")
-                    if !isFree { continue }
-                }
+                if freeMode == "model" && !isModelReallyFree(provider: p, modelID: trimmed) { continue }
+                if freeMode == "provider" && p.free != true && !isModelReallyFree(provider: p, modelID: trimmed) { continue }
                 seen.insert(trimmed)
                 list.append(trimmed)
             }
@@ -1792,7 +2053,12 @@ struct RoutesView: View {
 
         drawerSaving = true
         drawerError = nil
-        let err = await model.saveRoutes(list)
+        let err: String?
+        if let orig = editingOriginalID {
+            err = await model.updateRoute(originalID: orig, route: candidate)
+        } else {
+            err = await model.createRoute(candidate)
+        }
         drawerSaving = false
         if let err {
             drawerError = err
@@ -1834,18 +2100,16 @@ struct RoutesView: View {
     }
 
     private func toggleRoute(_ id: String, enabled: Bool) async {
-        var list = model.config?.config.routes ?? []
-        guard let idx = list.firstIndex(where: { $0.id == id }) else { return }
-        list[idx].enabled = enabled
-        if let err = await model.saveRoutes(list) {
+        guard var target = (model.config?.config.routes ?? []).first(where: { $0.id == id }) else { return }
+        target.enabled = enabled
+        if let err = await model.updateRoute(originalID: id, route: target) {
             model.errorMessage = err
         }
     }
 
     private func confirmDelete(_ id: String) async {
         deletingBusy = true
-        let list = (model.config?.config.routes ?? []).filter { $0.id != id }
-        let err = await model.saveRoutes(list)
+        let err = await model.deleteRoute(id: id)
         deletingBusy = false
         if let err {
             model.errorMessage = err

@@ -33,6 +33,23 @@ struct ProvidersView: View {
     @State private var showDiscardConfirm = false
     @State private var pendingDiscardAction: (() -> Void)? = nil
     @State private var drawerDirty = false
+    @StateObject private var columnStore = TableColumnStore(tableID: "providers")
+
+    private var providerColumns: [TableColumnSpec] {
+        [
+            TableColumnSpec(id: "select", title: "Select", defaultWidth: 22, minWidth: 22, maxWidth: 32, hideable: false),
+            TableColumnSpec(id: "name", title: model.t("providers.col_name", fallback: "Name"), defaultWidth: 240, minWidth: 140, maxWidth: 620, hideable: false),
+            TableColumnSpec(id: "type", title: model.t("providers.col_type", fallback: "Type"), defaultWidth: 210, minWidth: 100, maxWidth: 420),
+            TableColumnSpec(id: "enabled", title: model.t("providers.col_enabled", fallback: "Enabled"), defaultWidth: 118, minWidth: 70, maxWidth: 260),
+            TableColumnSpec(id: "tested", title: model.t("providers.col_usable_models", fallback: "Tested"), defaultWidth: 86, minWidth: 60, maxWidth: 200),
+            TableColumnSpec(id: "status", title: model.t("providers.col_connection", fallback: "Status"), defaultWidth: 140, minWidth: 80, maxWidth: 320),
+            TableColumnSpec(id: "actions", title: model.t("providers.col_actions", fallback: "Actions"), defaultWidth: 60, minWidth: 48, maxWidth: 140, hideable: false),
+        ]
+    }
+
+    private func pCol(_ id: String, in cols: [TableColumnSpec]) -> TableColumnSpec {
+        cols.first(where: { $0.id == id }) ?? cols[0]
+    }
 
     fileprivate enum DetailTab: String, CaseIterable { case overview, logs }
 
@@ -446,72 +463,113 @@ struct ProvidersView: View {
         let rows = filteredProviders
         let allVisibleSelected = !rows.isEmpty && rows.allSatisfy { selectedNames.contains($0.name) }
         let someSelected = !rows.isEmpty && rows.contains { selectedNames.contains($0.name) } && !allVisibleSelected
+        let cols = providerColumns
+        let spacing: CGFloat = 12
+        let hPad: CGFloat = 16
+        let contentWidth = columnStore.totalWidth(for: cols, spacing: spacing, horizontalPadding: hPad)
+        let selectSpec = pCol("select", in: cols)
+        let nameSpec = pCol("name", in: cols)
+        let typeSpec = pCol("type", in: cols)
+        let enabledSpec = pCol("enabled", in: cols)
+        let testedSpec = pCol("tested", in: cols)
+        let statusSpec = pCol("status", in: cols)
+        let actionsSpec = pCol("actions", in: cols)
 
         return LapwingCard(padding: 0, cornerRadius: 16) {
-            VStack(spacing: 0) {
-                // Header
-                HStack(spacing: 12) {
-                    LapwingCheckbox(
-                        checked: Binding(
-                            get: { allVisibleSelected },
-                            set: { on in
-                                if on {
-                                    for r in rows { selectedNames.insert(r.name) }
-                                } else {
-                                    for r in rows { selectedNames.remove(r.name) }
+            GeometryReader { geo in
+                let tableWidth = max(geo.size.width, contentWidth)
+                let extra = max(0, tableWidth - contentWidth)
+                ScrollView(.horizontal, showsIndicators: contentWidth > geo.size.width) {
+                    VStack(spacing: 0) {
+                        // Header
+                        HStack(spacing: spacing) {
+                            LapwingCheckbox(
+                                checked: Binding(
+                                    get: { allVisibleSelected },
+                                    set: { on in
+                                        if on {
+                                            for r in rows { selectedNames.insert(r.name) }
+                                        } else {
+                                            for r in rows { selectedNames.remove(r.name) }
+                                        }
+                                    }
+                                ),
+                                indeterminate: someSelected
+                            )
+                            .frame(width: columnStore.width(for: selectSpec))
+
+                            ResizableColumnHeaderCell(store: columnStore, spec: nameSpec, alignment: .leading) {
+                                Text(nameSpec.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            if extra > 0 { Spacer().frame(width: extra) }
+
+                            if columnStore.isVisible(typeSpec) {
+                                ResizableColumnHeaderCell(store: columnStore, spec: typeSpec, alignment: .leading) {
+                                    Text(typeSpec.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
                                 }
                             }
-                        ),
-                        indeterminate: someSelected
-                    )
-                    .frame(width: 22)
-
-                    Text(model.t("providers.col_name", fallback: "Name")).frame(maxWidth: .infinity, alignment: .leading)
-                    Text(model.t("providers.col_type", fallback: "Type")).frame(width: 210, alignment: .leading)
-                    Text(model.t("providers.col_enabled", fallback: "Enabled")).frame(width: 112, alignment: .leading)
-                    Text(model.t("providers.col_usable_models", fallback: "Tested")).frame(width: 78, alignment: .trailing)
-                    Text(model.t("providers.col_connection", fallback: "Status")).frame(width: 132, alignment: .leading)
-                    Text(model.t("providers.col_actions", fallback: "Actions")).frame(width: 58, alignment: .trailing)
-                }
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(LapwingTheme.text500(scheme))
-                .padding(.horizontal, 16)
-                .padding(.vertical, 11)
-                .background(LapwingTheme.surface(scheme).opacity(0.65))
-
-                Divider().background(LapwingTheme.border(scheme))
-
-                if rows.isEmpty {
-                    VStack(spacing: 10) {
-                        Image(systemName: "square.stack.3d.up")
-                            .font(.system(size: 28))
-                            .foregroundStyle(LapwingTheme.text400(scheme))
-                        Text(allProviders.isEmpty ? model.t("providers.empty_providers", fallback: "No upstream providers configured yet.") : model.t("providers.empty_filtered", fallback: "No providers match this filter."))
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(LapwingTheme.text500(scheme))
-                        if allProviders.isEmpty {
-                            Button("+ \(model.t("providers.add_upstream", fallback: "Add Upstream"))") { openAddDrawer() }
-                                .buttonStyle(PrimaryVioletButtonStyle())
+                            if columnStore.isVisible(enabledSpec) {
+                                ResizableColumnHeaderCell(store: columnStore, spec: enabledSpec, alignment: .leading) {
+                                    Text(enabledSpec.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                            }
+                            if columnStore.isVisible(testedSpec) {
+                                ResizableColumnHeaderCell(store: columnStore, spec: testedSpec, alignment: .trailing) {
+                                    Text(testedSpec.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .trailing)
+                                }
+                            }
+                            if columnStore.isVisible(statusSpec) {
+                                ResizableColumnHeaderCell(store: columnStore, spec: statusSpec, alignment: .leading) {
+                                    Text(statusSpec.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                            }
+                            ResizableColumnHeaderCell(store: columnStore, spec: actionsSpec, alignment: .trailing) {
+                                Text(actionsSpec.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .trailing)
+                            }
                         }
-                    }
-                    .frame(maxWidth: .infinity, minHeight: 220)
-                    .padding(24)
-                } else {
-                    ScrollView {
-                        LazyVStack(spacing: 0) {
-                            ForEach(rows) { p in
-                                providerTableRow(p)
-                                Divider().background(LapwingTheme.borderSubtle(scheme))
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(LapwingTheme.text500(scheme))
+                        .padding(.horizontal, hPad)
+                        .padding(.vertical, 11)
+                        .background(LapwingTheme.surface(scheme).opacity(0.65))
+                        .columnVisibilityMenu(store: columnStore, columns: cols.filter { $0.id != "select" })
+
+                        Divider().background(LapwingTheme.border(scheme))
+
+                        if rows.isEmpty {
+                            VStack(spacing: 10) {
+                                Image(systemName: "square.stack.3d.up")
+                                    .font(.system(size: 28))
+                                    .foregroundStyle(LapwingTheme.text400(scheme))
+                                Text(allProviders.isEmpty ? model.t("providers.empty_providers", fallback: "No upstream providers configured yet.") : model.t("providers.empty_filtered", fallback: "No providers match this filter."))
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(LapwingTheme.text500(scheme))
+                                if allProviders.isEmpty {
+                                    Button("+ \(model.t("providers.add_upstream", fallback: "Add Upstream"))") { openAddDrawer() }
+                                        .buttonStyle(PrimaryVioletButtonStyle())
+                                }
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 220)
+                            .padding(24)
+                        } else {
+                            ScrollView(.vertical) {
+                                LazyVStack(spacing: 0) {
+                                    ForEach(rows) { p in
+                                        providerTableRow(p, cols: cols, extraNameWidth: extra)
+                                        Divider().background(LapwingTheme.borderSubtle(scheme))
+                                    }
+                                }
                             }
                         }
                     }
+                    .frame(width: tableWidth, alignment: .leading)
                 }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
-    private func providerTableRow(_ p: ProviderRecord) -> some View {
+    private func providerTableRow(_ p: ProviderRecord, cols: [TableColumnSpec], extraNameWidth: CGFloat) -> some View {
         let enabled = isActive(p)
         let frozen = model.frozenProviders.first { $0.provider == p.name }
         let totalModels = p.models?.count ?? 0
@@ -521,6 +579,13 @@ struct ProvidersView: View {
         let isLocal = isLocalEndpoint(p.baseURL)
         let displayName = (p.label?.isEmpty == false) ? "\(p.name) · \(p.label!)" : p.name
         let latestCheckedUnix = statuses.compactMap(\.updatedAt).max() ?? p.modelsFetchedAt
+        let selectSpec = pCol("select", in: cols)
+        let nameSpec = pCol("name", in: cols)
+        let typeSpec = pCol("type", in: cols)
+        let enabledSpec = pCol("enabled", in: cols)
+        let testedSpec = pCol("tested", in: cols)
+        let statusSpec = pCol("status", in: cols)
+        let actionsSpec = pCol("actions", in: cols)
 
         return HStack(spacing: 12) {
             LapwingCheckbox(
@@ -531,7 +596,7 @@ struct ProvidersView: View {
                     }
                 )
             )
-            .frame(width: 22)
+            .frame(width: columnStore.width(for: selectSpec))
 
             // Col 2: Name
             HStack(spacing: 10) {
@@ -571,106 +636,119 @@ struct ProvidersView: View {
                     }
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(width: columnStore.width(for: nameSpec) + extraNameWidth, alignment: .leading)
+            .clipped()
 
             // Col 3: Type
-            HStack(spacing: 5) {
-                StatusPill(text: LapwingTheme.protocolDisplayName(p.type), color: LapwingTheme.sky)
-                let srcLabel = isLocal
-                    ? model.t("providers.source_local", fallback: "Local")
-                    : ((p.source?.lowercased() == "imported") ? model.t("providers.source_imported", fallback: "Imported") : "Manual")
-                Text(srcLabel)
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(LapwingTheme.text500(scheme))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2.5)
-                    .background(Capsule().fill(LapwingTheme.slate100(scheme)))
-                    .overlay(Capsule().strokeBorder(LapwingTheme.borderSubtle(scheme), lineWidth: 0.75))
-                    .fixedSize()
-                if isVertexType(p.type), let loc = p.location, !loc.isEmpty {
-                    Text(loc)
-                        .font(.system(size: 9.5, design: .monospaced))
-                        .foregroundStyle(LapwingTheme.text400(scheme))
-                        .lineLimit(1)
+            if columnStore.isVisible(typeSpec) {
+                HStack(spacing: 5) {
+                    StatusPill(text: LapwingTheme.protocolDisplayName(p.type), color: LapwingTheme.sky)
+                    let srcLabel = isLocal
+                        ? model.t("providers.source_local", fallback: "Local")
+                        : ((p.source?.lowercased() == "imported") ? model.t("providers.source_imported", fallback: "Imported") : "Manual")
+                    Text(srcLabel)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(LapwingTheme.text500(scheme))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(Capsule().fill(LapwingTheme.slate100(scheme)))
+                        .overlay(Capsule().strokeBorder(LapwingTheme.borderSubtle(scheme), lineWidth: 0.75))
+                        .fixedSize()
+                    if isVertexType(p.type), let loc = p.location, !loc.isEmpty {
+                        Text(loc)
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .foregroundStyle(LapwingTheme.text400(scheme))
+                            .lineLimit(1)
+                    }
                 }
+                .frame(width: columnStore.width(for: typeSpec), alignment: .leading)
+                .clipped()
             }
-            .frame(width: 210, alignment: .leading)
 
             // Col 4: Enabled + Missing key + Frozen chip
-            HStack(spacing: 6) {
-                LapwingSwitch(
-                    isOn: Binding(
-                        get: { enabled },
-                        set: { newVal in Task { await toggleProvider(p.name, enabled: newVal) } }
-                    ),
-                    activeColor: LapwingTheme.emerald
-                )
-                if missingKey {
-                    Button(model.t("providers.btn_add_api_key", fallback: "Add key")) {
-                        detailInitialTab = .overview
-                        detailStartInEdit = true
-                        detailProviderName = p.name
-                    }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.amber, scheme))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(RoundedRectangle(cornerRadius: 5).fill(LapwingTheme.tint50(LapwingTheme.amber, scheme)))
-                    .fixedSize()
-                } else if let frozen {
-                    Button {
-                        unfreezingOne = p.name
-                        Task {
-                            await model.unfreeze(p.name)
-                            unfreezingOne = nil
+            if columnStore.isVisible(enabledSpec) {
+                HStack(spacing: 6) {
+                    LapwingSwitch(
+                        isOn: Binding(
+                            get: { enabled },
+                            set: { newVal in Task { await toggleProvider(p.name, enabled: newVal) } }
+                        ),
+                        activeColor: LapwingTheme.emerald
+                    )
+                    if missingKey {
+                        Button(model.t("providers.btn_add_api_key", fallback: "Add key")) {
+                            detailInitialTab = .overview
+                            detailStartInEdit = true
+                            detailProviderName = p.name
                         }
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: "snowflake").font(.system(size: 9))
-                            Text(unfreezingOne == p.name ? "…" : LapwingTheme.formatDuration(max(1000, frozen.remainingMS)))
-                                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.amber, scheme))
                         .padding(.horizontal, 6)
-                        .padding(.vertical, 2.5)
-                        .background(Capsule().fill(LapwingTheme.tint50(LapwingTheme.amber, scheme)))
-                        .overlay(Capsule().strokeBorder(LapwingTheme.tint200(LapwingTheme.amber, scheme), lineWidth: 0.75))
+                        .padding(.vertical, 2)
+                        .background(RoundedRectangle(cornerRadius: 5).fill(LapwingTheme.tint50(LapwingTheme.amber, scheme)))
+                        .fixedSize()
+                    } else if let frozen {
+                        Button {
+                            unfreezingOne = p.name
+                            Task {
+                                await model.unfreeze(p.name)
+                                unfreezingOne = nil
+                            }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "snowflake").font(.system(size: 9))
+                                Text(unfreezingOne == p.name ? "…" : LapwingTheme.formatDuration(max(1000, frozen.remainingMS)))
+                                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            }
+                            .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.amber, scheme))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2.5)
+                            .background(Capsule().fill(LapwingTheme.tint50(LapwingTheme.amber, scheme)))
+                            .overlay(Capsule().strokeBorder(LapwingTheme.tint200(LapwingTheme.amber, scheme), lineWidth: 0.75))
+                        }
+                        .buttonStyle(.plain)
+                        .help(model.t("frozen.btn_unfreeze_now", fallback: "Click to unfreeze"))
+                        .fixedSize()
                     }
-                    .buttonStyle(.plain)
-                    .help(model.t("frozen.btn_unfreeze_now", fallback: "Click to unfreeze"))
-                    .fixedSize()
                 }
+                .frame(width: columnStore.width(for: enabledSpec), alignment: .leading)
+                .clipped()
             }
-            .frame(width: 112, alignment: .leading)
 
             // Col 5: Tested
-            HStack(spacing: 5) {
-                Text(totalModels == 0 ? "0" : "\(verifiedCount)")
-                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(LapwingTheme.text900(scheme))
-                if totalModels > verifiedCount && totalModels > 0 {
-                    Text("/\(totalModels)")
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(LapwingTheme.text400(scheme))
+            if columnStore.isVisible(testedSpec) {
+                HStack(spacing: 5) {
+                    Text(totalModels == 0 ? "0" : "\(verifiedCount)")
+                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(LapwingTheme.text900(scheme))
+                    if totalModels > verifiedCount && totalModels > 0 {
+                        Text("/\(totalModels)")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(LapwingTheme.text400(scheme))
+                    }
+                    Button {
+                        Task { await testSingle(p.name) }
+                    } label: {
+                        Image(systemName: testingOne == p.name ? "hourglass" : "bolt.fill")
+                            .font(.system(size: 10))
+                            .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.violet500, scheme))
+                            .padding(4)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Quick connectivity test")
+                    .disabled(testingOne != nil)
                 }
-                Button {
-                    Task { await testSingle(p.name) }
-                } label: {
-                    Image(systemName: testingOne == p.name ? "hourglass" : "bolt.fill")
-                        .font(.system(size: 10))
-                        .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.violet500, scheme))
-                        .padding(4)
-                }
-                .buttonStyle(.plain)
-                .help("Quick connectivity test")
-                .disabled(testingOne != nil)
+                .frame(width: columnStore.width(for: testedSpec), alignment: .trailing)
+                .clipped()
             }
-            .frame(width: 78, alignment: .trailing)
 
             // Col 6: Status
-            statusCell(p, totalModels: totalModels, latestCheckedUnix: latestCheckedUnix)
-                .frame(width: 132, alignment: .leading)
+            if columnStore.isVisible(statusSpec) {
+                statusCell(p, totalModels: totalModels, latestCheckedUnix: latestCheckedUnix)
+                    .frame(width: columnStore.width(for: statusSpec), alignment: .leading)
+                    .clipped()
+            }
 
             // Col 7: Actions Menu
             Menu {
@@ -743,7 +821,7 @@ struct ProvidersView: View {
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
-            .frame(width: 58, alignment: .trailing)
+            .frame(width: columnStore.width(for: actionsSpec), alignment: .trailing)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -1077,6 +1155,7 @@ private struct AddProviderDrawerContent: View {
     @State private var modelStatus: [String: ModelHealth] = [:]
     @State private var modelSearch = ""
     @State private var newModelInput = ""
+    @State private var showAllDraftModels = false
     @State private var textViewMode = false
     @State private var modelsText = ""
     @State private var fetchingModels = false
@@ -1734,8 +1813,9 @@ private struct AddProviderDrawerContent: View {
                 .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(LapwingTheme.surface(scheme).opacity(0.35)))
                 .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(LapwingTheme.border(scheme), style: StrokeStyle(lineWidth: 1, dash: [4])))
             } else {
+                let shown = showAllDraftModels ? filtered : Array(filtered.prefix(60))
                 VStack(spacing: 0) {
-                    ForEach(filtered.prefix(60), id: \.self) { m in
+                    ForEach(shown, id: \.self) { m in
                         HStack(spacing: 8) {
                             Text(m)
                                 .font(.system(size: 11.5, weight: .medium, design: .monospaced))
@@ -1763,6 +1843,23 @@ private struct AddProviderDrawerContent: View {
                         }
                         .padding(.horizontal, 11)
                         .padding(.vertical, 7)
+                        Divider().background(LapwingTheme.borderSubtle(scheme))
+                    }
+
+                    if !showAllDraftModels && filtered.count > 60 {
+                        Button {
+                            showAllDraftModels = true
+                        } label: {
+                            Text(
+                                model.t("providers.btn_show_all_models", fallback: "Show all ({{count}})")
+                                    .replacingOccurrences(of: "{{count}}", with: "\(filtered.count)")
+                            )
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.violet500, scheme))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 7)
+                        }
+                        .buttonStyle(.plain)
                         Divider().background(LapwingTheme.borderSubtle(scheme))
                     }
 
@@ -1832,11 +1929,37 @@ private struct AddProviderDrawerContent: View {
     }
 
     private func testAllDraftModels() async {
+        let trimmedSlug = slug.trimmingCharacters(in: .whitespaces)
+        let exists = (model.config?.config.providers ?? []).contains { $0.name.lowercased() == trimmedSlug.lowercased() }
+        guard exists else {
+            errorText = nil
+            testProgressText = model.t("providers.save_before_test_models", fallback: "Save this provider first to test its models.")
+            return
+        }
         testingModels = true
-        testProgressText = "Save provider first to test models"
-        try? await Task.sleep(nanoseconds: 1_500_000_000)
-        testProgressText = ""
-        testingModels = false
+        defer { testingModels = false }
+        let targets = models
+        var done = 0
+        var okCount = 0
+        for m in targets {
+            testProgressText = "Testing \(done + 1)/\(targets.count)…"
+            if let res = try? await model.admin.testModel(provider: trimmedSlug, model: m) {
+                let ok = res.status == "healthy" && (res.error ?? "").isEmpty
+                if ok { okCount += 1 }
+                modelStatus[m] = ModelHealth(
+                    available: ok,
+                    disabled: modelStatus[m]?.disabled,
+                    latencyMS: res.latencyMS,
+                    error: res.error,
+                    updatedAt: res.updatedAt
+                )
+            }
+            done += 1
+        }
+        testProgressText = "Tested \(done)/\(targets.count) (\(okCount) OK)"
+        onDirtyChange(true)
+        await model.fetchConfig()
+        await model.fetchRoutes()
     }
 
     private func commitSave() async {
@@ -1926,6 +2049,7 @@ private struct ProviderDetailDrawerContent: View {
     @State private var modelStatus: [String: ModelHealth]
     @State private var modelSearch = ""
     @State private var modelFilter: ModelFilter = .all
+    @State private var showAllDetailModels = false
     @State private var newModelInput = ""
     @State private var expandedErrorModel: String? = nil
     @State private var fetchingModels = false
@@ -1937,6 +2061,22 @@ private struct ProviderDetailDrawerContent: View {
     // Logs state
     @State private var providerLogs: [RequestMetric] = []
     @State private var loadingLogs = false
+    @StateObject private var logsColumnStore = TableColumnStore(tableID: "provider_logs")
+
+    private var logColumns: [TableColumnSpec] {
+        [
+            TableColumnSpec(id: "time", title: model.t("providers.logs_th_time", fallback: "Time"), defaultWidth: 68, minWidth: 50, maxWidth: 160),
+            TableColumnSpec(id: "model", title: model.t("providers.logs_th_model", fallback: "Model"), defaultWidth: 190, minWidth: 110, maxWidth: 520, hideable: false),
+            TableColumnSpec(id: "status", title: model.t("providers.logs_th_status", fallback: "Status"), defaultWidth: 64, minWidth: 50, maxWidth: 140),
+            TableColumnSpec(id: "tokens", title: model.t("providers.logs_th_tokens", fallback: "Tokens"), defaultWidth: 68, minWidth: 52, maxWidth: 160),
+            TableColumnSpec(id: "latency", title: model.t("providers.logs_th_latency", fallback: "Latency"), defaultWidth: 68, minWidth: 52, maxWidth: 160),
+            TableColumnSpec(id: "error", title: model.t("common.error", fallback: "Error"), defaultWidth: 130, minWidth: 64, maxWidth: 420),
+        ]
+    }
+
+    private func plCol(_ id: String, in cols: [TableColumnSpec]) -> TableColumnSpec {
+        cols.first(where: { $0.id == id }) ?? cols[0]
+    }
 
     init(
         provider: ProviderRecord,
@@ -2455,10 +2595,26 @@ private struct ProviderDetailDrawerContent: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 24)
                 } else {
+                    let shown = showAllDetailModels ? visible : Array(visible.prefix(120))
                     LazyVStack(spacing: 0) {
-                        ForEach(visible.prefix(120), id: \.self) { m in
+                        ForEach(shown, id: \.self) { m in
                             modelRow(m)
                             Divider().background(LapwingTheme.borderSubtle(scheme).opacity(0.6))
+                        }
+                        if !showAllDetailModels && visible.count > 120 {
+                            Button {
+                                showAllDetailModels = true
+                            } label: {
+                                Text(
+                                    model.t("providers.btn_show_all_models", fallback: "Show all ({{count}})")
+                                        .replacingOccurrences(of: "{{count}}", with: "\(visible.count)")
+                                )
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.violet500, scheme))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
                 }
@@ -2579,62 +2735,125 @@ private struct ProviderDetailDrawerContent: View {
 
             Divider().background(LapwingTheme.borderSubtle(scheme))
 
-            HStack(spacing: 8) {
-                Text(model.t("providers.logs_th_time", fallback: "Time")).frame(width: 66, alignment: .leading)
-                Text(model.t("providers.logs_th_model", fallback: "Model")).frame(maxWidth: .infinity, alignment: .leading)
-                Text(model.t("providers.logs_th_status", fallback: "Status")).frame(width: 60, alignment: .center)
-                Text(model.t("providers.logs_th_tokens", fallback: "Tokens")).frame(width: 64, alignment: .trailing)
-                Text(model.t("providers.logs_th_latency", fallback: "Latency")).frame(width: 64, alignment: .trailing)
-                Text(model.t("common.error", fallback: "Error")).frame(width: 110, alignment: .leading)
-            }
-            .font(.system(size: 10.5, weight: .semibold))
-            .foregroundStyle(LapwingTheme.text400(scheme))
-            .padding(.horizontal, 20).padding(.vertical, 8)
-            .background(LapwingTheme.surface(scheme).opacity(0.5))
+            let cols = logColumns
+            let spacing: CGFloat = 8
+            let hPad: CGFloat = 20
+            let contentWidth = logsColumnStore.totalWidth(for: cols, spacing: spacing, horizontalPadding: hPad)
+            let timeSpec = plCol("time", in: cols)
+            let modelSpec = plCol("model", in: cols)
+            let statusSpec = plCol("status", in: cols)
+            let tokensSpec = plCol("tokens", in: cols)
+            let latSpec = plCol("latency", in: cols)
+            let errSpec = plCol("error", in: cols)
 
-            Divider().background(LapwingTheme.borderSubtle(scheme))
-
-            if loadingLogs {
-                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if providerLogs.isEmpty {
-                Text(model.t("providers.logs_empty_title", fallback: "No logs recorded for this provider yet."))
-                    .font(.system(size: 12))
-                    .foregroundStyle(LapwingTheme.text400(scheme))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(providerLogs) { log in
-                            HStack(spacing: 8) {
-                                Text(LapwingTheme.shortTime(log.timestamp))
-                                    .font(.system(size: 10.5, design: .monospaced))
-                                    .foregroundStyle(LapwingTheme.text500(scheme))
-                                    .frame(width: 66, alignment: .leading)
-                                Text(log.model ?? log.requestedModel ?? "—")
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .lineLimit(1)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                StatusPill(
-                                    text: "\(log.statusCode ?? ((log.success ?? true) ? 200 : 500))",
-                                    color: (log.success ?? true) ? LapwingTheme.emerald : LapwingTheme.rose
-                                )
-                                .frame(width: 60, alignment: .center)
-                                Text(LapwingTheme.formatCompact(log.totalTokens ?? 0))
-                                    .font(.system(size: 10.5, design: .monospaced))
-                                    .frame(width: 64, alignment: .trailing)
-                                Text(LapwingTheme.formatLatency(log.durationMS))
-                                    .font(.system(size: 10.5, design: .monospaced))
-                                    .frame(width: 64, alignment: .trailing)
-                                Text(log.errorMsg ?? "")
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.rose, scheme))
-                                    .lineLimit(1)
-                                    .frame(width: 110, alignment: .leading)
+            GeometryReader { geo in
+                let tableWidth = max(geo.size.width, contentWidth)
+                let extra = max(0, tableWidth - contentWidth)
+                ScrollView(.horizontal, showsIndicators: contentWidth > geo.size.width) {
+                    VStack(spacing: 0) {
+                        HStack(spacing: spacing) {
+                            if logsColumnStore.isVisible(timeSpec) {
+                                ResizableColumnHeaderCell(store: logsColumnStore, spec: timeSpec, alignment: .leading) {
+                                    Text(timeSpec.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                                }
                             }
-                            .padding(.horizontal, 20).padding(.vertical, 8)
-                            Divider().background(LapwingTheme.borderSubtle(scheme).opacity(0.6))
+                            ResizableColumnHeaderCell(store: logsColumnStore, spec: modelSpec, alignment: .leading) {
+                                Text(modelSpec.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            if extra > 0 { Spacer().frame(width: extra) }
+                            if logsColumnStore.isVisible(statusSpec) {
+                                ResizableColumnHeaderCell(store: logsColumnStore, spec: statusSpec, alignment: .center) {
+                                    Text(statusSpec.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .center)
+                                }
+                            }
+                            if logsColumnStore.isVisible(tokensSpec) {
+                                ResizableColumnHeaderCell(store: logsColumnStore, spec: tokensSpec, alignment: .trailing) {
+                                    Text(tokensSpec.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .trailing)
+                                }
+                            }
+                            if logsColumnStore.isVisible(latSpec) {
+                                ResizableColumnHeaderCell(store: logsColumnStore, spec: latSpec, alignment: .trailing) {
+                                    Text(latSpec.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .trailing)
+                                }
+                            }
+                            if logsColumnStore.isVisible(errSpec) {
+                                ResizableColumnHeaderCell(store: logsColumnStore, spec: errSpec, alignment: .leading) {
+                                    Text(errSpec.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                            }
+                        }
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(LapwingTheme.text400(scheme))
+                        .padding(.horizontal, hPad).padding(.vertical, 8)
+                        .background(LapwingTheme.surface(scheme).opacity(0.5))
+                        .columnVisibilityMenu(store: logsColumnStore, columns: cols)
+
+                        Divider().background(LapwingTheme.borderSubtle(scheme))
+
+                        if loadingLogs {
+                            ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else if providerLogs.isEmpty {
+                            Text(model.t("providers.logs_empty_title", fallback: "No logs recorded for this provider yet."))
+                                .font(.system(size: 12))
+                                .foregroundStyle(LapwingTheme.text400(scheme))
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else {
+                            ScrollView(.vertical) {
+                                LazyVStack(spacing: 0) {
+                                    ForEach(providerLogs) { log in
+                                        HStack(spacing: spacing) {
+                                            if logsColumnStore.isVisible(timeSpec) {
+                                                Text(LapwingTheme.shortTime(log.timestamp))
+                                                    .font(.system(size: 10.5, design: .monospaced))
+                                                    .foregroundStyle(LapwingTheme.text500(scheme))
+                                                    .lineLimit(1)
+                                                    .frame(width: logsColumnStore.width(for: timeSpec), alignment: .leading)
+                                                    .clipped()
+                                            }
+                                            Text(log.model ?? log.requestedModel ?? "—")
+                                                .font(.system(size: 11, design: .monospaced))
+                                                .lineLimit(1)
+                                                .frame(width: logsColumnStore.width(for: modelSpec) + extra, alignment: .leading)
+                                                .clipped()
+                                            if logsColumnStore.isVisible(statusSpec) {
+                                                StatusPill(
+                                                    text: "\(log.statusCode ?? ((log.success ?? true) ? 200 : 500))",
+                                                    color: (log.success ?? true) ? LapwingTheme.emerald : LapwingTheme.rose
+                                                )
+                                                .frame(width: logsColumnStore.width(for: statusSpec), alignment: .center)
+                                                .clipped()
+                                            }
+                                            if logsColumnStore.isVisible(tokensSpec) {
+                                                Text(LapwingTheme.formatCompact(log.totalTokens ?? 0))
+                                                    .font(.system(size: 10.5, design: .monospaced))
+                                                    .lineLimit(1)
+                                                    .frame(width: logsColumnStore.width(for: tokensSpec), alignment: .trailing)
+                                                    .clipped()
+                                            }
+                                            if logsColumnStore.isVisible(latSpec) {
+                                                Text(LapwingTheme.formatLatency(log.durationMS))
+                                                    .font(.system(size: 10.5, design: .monospaced))
+                                                    .lineLimit(1)
+                                                    .frame(width: logsColumnStore.width(for: latSpec), alignment: .trailing)
+                                                    .clipped()
+                                            }
+                                            if logsColumnStore.isVisible(errSpec) {
+                                                Text(log.errorMsg ?? "")
+                                                    .font(.system(size: 10))
+                                                    .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.rose, scheme))
+                                                    .lineLimit(1)
+                                                    .frame(width: logsColumnStore.width(for: errSpec), alignment: .leading)
+                                                    .clipped()
+                                            }
+                                        }
+                                        .padding(.horizontal, hPad).padding(.vertical, 8)
+                                        Divider().background(LapwingTheme.borderSubtle(scheme).opacity(0.6))
+                                    }
+                                }
+                            }
                         }
                     }
+                    .frame(width: tableWidth, alignment: .leading)
                 }
             }
         }

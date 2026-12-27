@@ -16,6 +16,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var l10n: L10n?
     private var daemonProcess: Process?
+    private var uiProcess: Process?
+    private var uiExecutablePath: String?
+    private var isShuttingDown = false
     private let control = ControlClient()
     private var running = false
     private var currentPort: UInt16 = LapwingPaths.port()
@@ -23,6 +26,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(handleAppTerminated(_:)),
+            name: NSWorkspace.didTerminateApplicationNotification,
+            object: nil
+        )
         loadL10n()
         buildStatusItem()
         buildMenu()
@@ -30,8 +39,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        shutdownAll()
+    }
+
+    private func terminateUI() {
+        if let ui = uiProcess {
+            ui.terminationHandler = nil
+            if ui.isRunning {
+                ui.terminate()
+            }
+            uiProcess = nil
+        }
+        if let targetPath = uiExecutablePath {
+            for app in NSWorkspace.shared.runningApplications where app.executableURL?.standardizedFileURL.path == targetPath {
+                app.terminate()
+            }
+        }
+    }
+
+    private func shutdownAll() {
+        guard !isShuttingDown else { return }
+        isShuttingDown = true
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        terminateUI()
         // Give the daemon no more work; it shuts down gracefully.
         _ = try? control.send(.shutdown)
+    }
+
+    @objc private func handleAppTerminated(_ notification: Notification) {
+        guard !isShuttingDown,
+              let targetPath = uiExecutablePath,
+              let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+              app.executableURL?.standardizedFileURL.path == targetPath
+        else { return }
+        shutdownAndTerminateTray()
+    }
+
+    private func shutdownAndTerminateTray() {
+        guard !isShuttingDown else { return }
+        isShuttingDown = true
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        terminateUI()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            _ = try? self?.control.send(.shutdown)
+            DispatchQueue.main.async {
+                NSApp.terminate(nil)
+            }
+        }
     }
 
     // MARK: - Status item + menu
@@ -293,6 +347,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         let targetPath = URL(fileURLWithPath: path).standardizedFileURL.path
+        uiExecutablePath = targetPath
         if let runningUI = NSWorkspace.shared.runningApplications.first(where: {
             $0.executableURL?.standardizedFileURL.path == targetPath
         }) {
@@ -301,9 +356,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: path)
-        process.environment = ProcessInfo.processInfo.environment
+        var env = ProcessInfo.processInfo.environment
+        env["LAPWING_TRAY_PID"] = String(ProcessInfo.processInfo.processIdentifier)
+        process.environment = env
+        process.terminationHandler = { [weak self] _ in
+            DispatchQueue.main.async {
+                self?.shutdownAndTerminateTray()
+            }
+        }
         do {
             try process.run()
+            uiProcess = process
         } catch {
             let alert = NSAlert()
             alert.messageText = t("startup_error_title", fallback: "OpenLapwing Startup Failed")
@@ -360,12 +423,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func quitApp(_ sender: Any?) {
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            _ = try? self?.control.send(.shutdown)
-            DispatchQueue.main.async {
-                NSApp.terminate(nil)
-            }
-        }
+        shutdownAndTerminateTray()
     }
 
     // MARK: - Status item visibility (macOS 26/27 Tahoe Control Center)
