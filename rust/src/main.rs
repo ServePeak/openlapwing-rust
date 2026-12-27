@@ -162,11 +162,13 @@ fn main() {
         Ok(d) => d,
         Err(e) => fatal("load device config", &e),
     };
+    let listen_allow_lan = device_cfg.cfg_allow_lan();
     let device = Arc::new(std::sync::RwLock::new(device_cfg));
     let master_key = Arc::new(std::sync::RwLock::new(lapwingd::api::load_master_key(&pool)));
     let catalog = Arc::new(ArcSwap::new(snapshot));
     let client = reclaim::build_upstream_client();
-    let addr: std::net::SocketAddr = match format!("127.0.0.1:{port}").parse() {
+    let bind_host = if listen_allow_lan { "0.0.0.0" } else { "127.0.0.1" };
+    let addr: std::net::SocketAddr = match format!("{bind_host}:{port}").parse() {
         Ok(a) => a,
         Err(e) => fatal("parse listen addr", &e),
     };
@@ -239,6 +241,7 @@ fn main() {
         let state = lapwingd::api::ApiState {
             version: version.clone(),
             port,
+            listen_allow_lan,
             catalog: Arc::clone(&catalog),
             admin_token: admin_token.clone(),
             master_key: Arc::clone(&master_key),

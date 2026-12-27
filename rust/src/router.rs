@@ -1535,6 +1535,49 @@ fn provider_matches(
     provider_supports_model(snap, p, target_model)
 }
 
+fn provider_matching_models(
+    snap: &CatalogSnapshot,
+    p: &ProviderEntry,
+    target_model: &str,
+) -> Vec<String> {
+    let target = target_model.trim();
+    if !crate::routes::has_wildcard(target) {
+        return provider_supports_model(snap, p, target).into_iter().collect();
+    }
+    snap.models_for_provider(snap.provider_name(p))
+        .iter()
+        .map(|m| snap.model_id(m))
+        .filter(|id| crate::routes::model_pattern_matches(target, id))
+        .map(|id| id.to_string())
+        .collect()
+}
+
+/// Look up an enabled route matching `requested_model`.
+/// Exact case-insensitive match wins; otherwise the most specific matching
+/// wildcard route ID (non-`auto`) is returned.
+fn find_matching_route<'a>(snap: &'a CatalogSnapshot, requested_model: &str) -> Option<&'a RouteData> {
+    let needle = requested_model.trim();
+    if let Some(exact) = snap
+        .routes()
+        .iter()
+        .find(|r| r.id.trim().eq_ignore_ascii_case(needle) && r.enabled)
+    {
+        return Some(exact);
+    }
+    if needle.is_empty() || needle.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    snap.routes()
+        .iter()
+        .filter(|r| {
+            r.enabled
+                && !crate::routes::is_auto_id(&r.id)
+                && crate::routes::has_wildcard(&r.id)
+                && crate::routes::wildcard_matches(r.id.trim(), needle)
+        })
+        .max_by_key(|r| (crate::routes::wildcard_specificity(&r.id), r.id.trim().len()))
+}
+
 /// Go `findCandidatesForModel`: active providers in active_providers order.
 pub fn find_candidates_for_model(
     snap: &CatalogSnapshot,
@@ -1674,8 +1717,32 @@ fn candidate_from_provider(
     }
 }
 
-/// Go `filterCandidatesByFreeMode`: narrows an "any provider" route target
-/// by `free_mode` ("model" = actually free model, "provider" = provider free toggle).
+/// Check whether a model is really free on a provider:
+/// explicit per-model override -> "free" substring in model ID -> $0/$0 pricing.
+fn model_really_free_on_provider(snap: &CatalogSnapshot, p: &ProviderEntry, model_id: &str) -> bool {
+    if let Some(m) = crate::api::find_entry_in_provider(snap, p, model_id) {
+        if let Some(explicit) = m.model_free {
+            return explicit;
+        }
+        if model_id.to_ascii_lowercase().contains("free") {
+            return true;
+        }
+        if m.has_price {
+            let inp = m.input_per_1m.unwrap_or(0.0);
+            let out = m.output_per_1m.unwrap_or(0.0);
+            return m.input_per_1m.is_some()
+                && m.output_per_1m.is_some()
+                && inp == 0.0
+                && out == 0.0;
+        }
+        return false;
+    }
+    model_id.to_ascii_lowercase().contains("free")
+}
+
+/// Narrows an "any provider" route target by `free_mode`:
+/// - `"model"` = model is really free on the provider
+/// - `"provider"` = provider is toggled free OR model is really free on the provider
 fn filter_candidates_by_free_mode(
     snap: &CatalogSnapshot,
     cands: Vec<Candidate>,
@@ -1692,32 +1759,10 @@ fn filter_candidates_by_free_mode(
                 return false;
             };
             match fm.as_str() {
-                crate::routes::FREE_MODE_PROVIDER => p.free == Some(true),
-                crate::routes::FREE_MODE_MODEL => {
-                    // Check explicit per-model override first (case-insensitive)
-                    let models = &snap.models()[p.model_range.clone()];
-                    if let Some(m) = models
-                        .iter()
-                        .find(|m| snap.model_id(m).eq_ignore_ascii_case(&c.model))
-                    {
-                        if let Some(explicit) = m.model_free {
-                            return explicit;
-                        }
-                        if c.model.to_ascii_lowercase().contains("free") {
-                            return true;
-                        }
-                        if m.has_price {
-                            let inp = m.input_per_1m.unwrap_or(0.0);
-                            let out = m.output_per_1m.unwrap_or(0.0);
-                            return m.input_per_1m.is_some()
-                                && m.output_per_1m.is_some()
-                                && inp == 0.0
-                                && out == 0.0;
-                        }
-                        return false;
-                    }
-                    c.model.to_ascii_lowercase().contains("free")
+                crate::routes::FREE_MODE_PROVIDER => {
+                    p.free == Some(true) || model_really_free_on_provider(snap, p, &c.model)
                 }
+                crate::routes::FREE_MODE_MODEL => model_really_free_on_provider(snap, p, &c.model),
                 _ => true,
             }
         })
@@ -1815,6 +1860,18 @@ fn expand_route(
                 if !provider_active(snap, p) {
                     continue;
                 }
+                if crate::routes::has_wildcard(target_model) {
+                    for exact in provider_matching_models(snap, p, target_model) {
+                        if !no_fallback && model_disabled_on_provider(snap, p, &exact, target_model) {
+                            continue;
+                        }
+                        let key = (snap.provider_name(p).to_lowercase(), exact.to_lowercase());
+                        if seg_seen.insert(key) {
+                            out.push(candidate_from_provider(snap, p, &exact));
+                        }
+                    }
+                    continue;
+                }
                 let exact = match_model_on_provider(snap, p, target_model);
                 if !no_fallback && model_disabled_on_provider(snap, p, &exact, target_model) {
                     continue;
@@ -1825,7 +1882,24 @@ fn expand_route(
                 }
                 continue;
             }
-            let mut cands = find_candidates_for_model(snap, target_model, no_fallback);
+            let mut cands = if crate::routes::has_wildcard(target_model) {
+                let mut matched = Vec::new();
+                for name in snap.active_provider_names() {
+                    let Some(p) = snap.provider_by_name(name) else { continue };
+                    if !p.enabled || is_media_only_provider_type(snap.arena_str(p.provider_type)) {
+                        continue;
+                    }
+                    for exact in provider_matching_models(snap, p, target_model) {
+                        if !no_fallback && model_disabled_on_provider(snap, p, &exact, target_model) {
+                            continue;
+                        }
+                        matched.push(candidate_from_provider(snap, p, &exact));
+                    }
+                }
+                matched
+            } else {
+                find_candidates_for_model(snap, target_model, no_fallback)
+            };
             if !cands.is_empty() {
                 cands = filter_candidates_by_free_mode(snap, cands, &t.free_mode);
             }
@@ -1977,12 +2051,9 @@ pub fn resolve_candidates(
         }
     }
 
-    // Route ID match (custom routes; built-in auto handled below).
-    let has_route = snap
-        .routes()
-        .iter()
-        .any(|r| r.id.eq_ignore_ascii_case(model.trim()) && r.enabled);
-    if !has_route {
+    // Route ID match (custom routes incl. wildcards; built-in auto handled below).
+    let matched_route = find_matching_route(snap, model.trim());
+    if matched_route.is_none() {
         if let Some((prov, rest)) = split_explicit_provider_model(snap, &model) {
             let Some(p) = snap
                 .providers()
@@ -2007,11 +2078,7 @@ pub fn resolve_candidates(
         }
     }
 
-    if let Some(route) = snap
-        .routes()
-        .iter()
-        .find(|r| r.id.eq_ignore_ascii_case(model.trim()) && r.enabled)
-    {
+    if let Some(route) = matched_route {
         if !(route.id.eq_ignore_ascii_case("auto")
             && route.strategy.eq_ignore_ascii_case("auto_pool"))
         {
@@ -2877,7 +2944,7 @@ mod tests {
         for (free_mode, want) in [
             ("", vec!["anyonly", "providerfree", "modelfree", "paid"]),
             ("model", vec!["modelfree"]),
-            ("provider", vec!["providerfree", "paid"]),
+            ("provider", vec!["providerfree", "modelfree", "paid"]),
         ] {
             let route = RouteData {
                 id: format!("r-{free_mode}"),
@@ -2905,6 +2972,87 @@ mod tests {
                 .collect();
             assert_eq!(got, want, "free_mode={free_mode:?}");
         }
+    }
+
+    #[test]
+    fn wildcard_route_id_and_targets() {
+        let mut p_orc = provider("orcarouter", &["deepseek/deepseek-v4.1-flash-1214-free", "openai/gpt-5"]);
+        let mut p_th = provider("tokenharbor", &["deepseek-v4.1-flash:free", "deepseek-v4.1-flash"]);
+        let mut p_free = provider("sail", &["deepseek-ai/DeepSeek-V4.1-Flash-1214"]);
+        p_free.settings.free = Some(true);
+        p_orc.settings.free = None;
+        p_th.settings.free = None;
+
+        let base_cfg = DeviceConfig {
+            host: "127.0.0.1".into(),
+            port: "18499".into(),
+            proxy_url: String::new(),
+            db_path: String::new(),
+            api_key: String::new(),
+            default_model: "auto".into(),
+            fallback_model: String::new(),
+            active_providers: Some(vec!["orcarouter".into(), "tokenharbor".into(), "sail".into()]),
+            affinity_policy: "priority".into(),
+            allow_lan: false,
+            auto_fallback: Some(true),
+            log_retention_days: Some(365),
+            verbose_logging: false,
+            launch_at_login: None,
+            minimize_to_tray: None,
+            setup_completed: true,
+            routes: Vec::new(),
+        };
+
+        let r_wild = RouteData {
+            id: "deepseek-*".into(),
+            description: String::new(),
+            strategy: "priority".into(),
+            enabled: true,
+            targets: vec![RouteTargetData {
+                provider: String::new(),
+                model: "*deepseek-v4.1-flash*".into(),
+                free_mode: "provider".into(),
+                route: String::new(),
+                enabled: true,
+            }],
+        };
+        let r_specific = RouteData {
+            id: "deepseek-exact*".into(),
+            description: String::new(),
+            strategy: "priority".into(),
+            enabled: true,
+            targets: vec![RouteTargetData {
+                provider: "sail".into(),
+                model: "deepseek-ai/*".into(),
+                free_mode: String::new(),
+                route: String::new(),
+                enabled: true,
+            }],
+        };
+
+        let snap = CatalogSnapshot::build(
+            vec![p_orc, p_th, p_free],
+            vec!["orcarouter".into(), "tokenharbor".into(), "sail".into()],
+            vec![r_wild.clone(), r_specific.clone()],
+        );
+        let st = RouterState::new();
+
+        // Wildcard route target with free_mode="provider" expands matching free models + free providers, skipping paid deepseek-v4.1-flash.
+        let cands = resolve_candidates(&snap, &st, &base_cfg, "deepseek-fast", None, false, "").unwrap();
+        let pairs: Vec<(&str, &str)> = cands.iter().map(|c| (c.provider.as_str(), c.model.as_str())).collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("orcarouter", "deepseek/deepseek-v4.1-flash-1214-free"),
+                ("tokenharbor", "deepseek-v4.1-flash:free"),
+                ("sail", "deepseek-ai/DeepSeek-V4.1-Flash-1214"),
+            ]
+        );
+
+        // More specific wildcard route ID wins over broader one, and pinned wildcard expands on that provider.
+        let cands2 = resolve_candidates(&snap, &st, &base_cfg, "deepseek-exact-test", None, false, "").unwrap();
+        let pairs2: Vec<(&str, &str)> = cands2.iter().map(|c| (c.provider.as_str(), c.model.as_str())).collect();
+        assert_eq!(pairs2, vec![("sail", "deepseek-ai/DeepSeek-V4.1-Flash-1214")]);
     }
 
     #[test]

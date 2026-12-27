@@ -42,6 +42,7 @@ pub const CORS_EXPOSE_HEADERS: &str = "X-Provider, X-Gateway-Upstream, X-Gateway
 pub struct ApiState {
     pub version: String,
     pub port: u16,
+    pub listen_allow_lan: bool,
     pub catalog: Arc<ArcSwap<CatalogSnapshot>>,
     pub admin_token: String,
     /// Gateway master API key (authorization for catalog endpoints).
@@ -670,12 +671,12 @@ async fn health(State(state): State<ApiState>) -> Json<HealthResponse> {
     let snap = state.snapshot();
     let dev = state.device();
     let pending_restart = (!dev.port.is_empty() && dev.port != state.port_str())
-        || dev.cfg_allow_lan() != false;
+        || dev.cfg_allow_lan() != state.listen_allow_lan;
     Json(HealthResponse {
         status: "ok",
         port: state.port_str(),
         listen_port: state.port_str(),
-        listen_allow_lan: false,
+        listen_allow_lan: state.listen_allow_lan,
         pending_restart,
         host_os: go_os_name(),
         host_arch: go_arch_name(),
@@ -830,6 +831,19 @@ pub fn provider_offers_model(snap: &CatalogSnapshot, p: &ProviderEntry, target: 
     None
 }
 
+/// Returns all stored model IDs on `p` matching `target` (supporting `*`/`?` wildcards).
+pub fn provider_matching_models(snap: &CatalogSnapshot, p: &ProviderEntry, target: &str) -> Vec<String> {
+    if !route_cfg::has_wildcard(target) {
+        return provider_offers_model(snap, p, target).into_iter().collect();
+    }
+    snap.models()[p.model_range.clone()]
+        .iter()
+        .map(|m| snap.model_id(m))
+        .filter(|id| route_cfg::model_pattern_matches(target, id))
+        .map(|id| id.to_string())
+        .collect()
+}
+
 /// Find a model entry within one provider: exact, then case-insensitive,
 /// then normalized (mirrors Go LookupModelStatus candidate order).
 pub fn find_entry_in_provider<'a>(
@@ -862,6 +876,9 @@ pub fn is_provider_model_disabled(snap: &CatalogSnapshot, p: &ProviderEntry, mod
     let Some(entry) = find_entry_in_provider(snap, p, model) else {
         return false;
     };
+    if !entry.has_health {
+        return false;
+    }
     if is_supported_multimodal_model_name(model) {
         entry.disabled
     } else {
@@ -1167,6 +1184,22 @@ pub fn evaluate_routes_status(snap: &CatalogSnapshot) -> Vec<RouteStatusInternal
             by_lower.push((key, norm));
         }
     }
+    fn is_model_really_free(snap: &CatalogSnapshot, p: &ProviderEntry, model_id: &str) -> bool {
+        if let Some(m) = find_entry_in_provider(snap, p, model_id) {
+            if let Some(explicit) = m.model_free {
+                return explicit;
+            }
+            if model_id.to_ascii_lowercase().contains("free") {
+                return true;
+            }
+            if m.has_price {
+                return m.input_per_1m == Some(0.0) && m.output_per_1m == Some(0.0);
+            }
+            return false;
+        }
+        model_id.to_ascii_lowercase().contains("free")
+    }
+
     fn provider_matches_free_mode(
         snap: &CatalogSnapshot,
         p: &ProviderEntry,
@@ -1174,22 +1207,10 @@ pub fn evaluate_routes_status(snap: &CatalogSnapshot) -> Vec<RouteStatusInternal
         free_mode: &str,
     ) -> bool {
         match free_mode.trim().to_ascii_lowercase().as_str() {
-            route_cfg::FREE_MODE_PROVIDER => p.free == Some(true),
-            route_cfg::FREE_MODE_MODEL => {
-                if let Some(m) = exact_entry(snap, p, model_id) {
-                    if let Some(explicit) = m.model_free {
-                        return explicit;
-                    }
-                    if model_id.to_ascii_lowercase().contains("free") {
-                        return true;
-                    }
-                    if m.has_price {
-                        return m.input_per_1m == Some(0.0) && m.output_per_1m == Some(0.0);
-                    }
-                    return false;
-                }
-                model_id.to_ascii_lowercase().contains("free")
+            route_cfg::FREE_MODE_PROVIDER => {
+                p.free == Some(true) || is_model_really_free(snap, p, model_id)
             }
+            route_cfg::FREE_MODE_MODEL => is_model_really_free(snap, p, model_id),
             _ => true,
         }
     }
@@ -1259,6 +1280,7 @@ pub fn evaluate_routes_status(snap: &CatalogSnapshot) -> Vec<RouteStatusInternal
                         let leaves = collect_leaf_targets(&by_lower, t.route.trim(), &mut Vec::new(), 0);
                         ts.leaf_targets = leaves.clone();
                         let mut matched: Vec<String> = Vec::new();
+                        let mut has_disabled_match = false;
                         for leaf in &leaves {
                             let candidates: Vec<&ProviderEntry> = if !leaf.provider.trim().is_empty() {
                                 provider_by_lower(snap, &leaf.provider).into_iter().collect()
@@ -1270,12 +1292,15 @@ pub fn evaluate_routes_status(snap: &CatalogSnapshot) -> Vec<RouteStatusInternal
                                 if !snap.is_provider_active(pname) || !snap.provider_has_required_credentials(p) {
                                     continue;
                                 }
-                                if !provider_matches_free_mode(snap, p, &leaf.model, &leaf.free_mode) {
-                                    continue;
-                                }
-                                if let Some(exact) = provider_offers_model(snap, p, &leaf.model) {
+                                let matches = provider_matching_models(snap, p, &leaf.model);
+                                for exact in matches {
+                                    if !provider_matches_free_mode(snap, p, &exact, &leaf.free_mode) {
+                                        continue;
+                                    }
                                     if !is_provider_model_disabled(snap, p, &exact) {
-                                        matched.push(pname.to_string());
+                                        append_unique(&mut matched, pname);
+                                    } else {
+                                        has_disabled_match = true;
                                     }
                                 }
                             }
@@ -1286,6 +1311,8 @@ pub fn evaluate_routes_status(snap: &CatalogSnapshot) -> Vec<RouteStatusInternal
                             avail_count += 1;
                         } else if leaves.is_empty() {
                             ts.reason = "route_disabled";
+                        } else if has_disabled_match {
+                            ts.reason = "model_disabled";
                         } else {
                             ts.reason = "no_matching_provider";
                         }
@@ -1302,6 +1329,17 @@ pub fn evaluate_routes_status(snap: &CatalogSnapshot) -> Vec<RouteStatusInternal
                         let pname = snap.provider_name(p).to_string();
                         if !snap.is_provider_active(&pname) || !snap.provider_has_required_credentials(p) {
                             ts.reason = "provider_inactive";
+                        } else if route_cfg::has_wildcard(&t.model) {
+                            let matches = provider_matching_models(snap, p, &t.model);
+                            if matches.is_empty() {
+                                ts.reason = "no_matching_provider";
+                            } else if matches.iter().any(|exact| !is_provider_model_disabled(snap, p, exact)) {
+                                ts.available = true;
+                                ts.matched_providers = vec![pname];
+                                avail_count += 1;
+                            } else {
+                                ts.reason = "model_disabled";
+                            }
                         } else if is_provider_model_disabled(snap, p, &t.model) {
                             ts.reason = "model_disabled";
                         } else {
@@ -1313,17 +1351,21 @@ pub fn evaluate_routes_status(snap: &CatalogSnapshot) -> Vec<RouteStatusInternal
                 }
             } else {
                 let mut matched: Vec<String> = Vec::new();
+                let mut has_disabled_match = false;
                 for p in snap.providers() {
                     let pname = snap.provider_name(p);
                     if !snap.is_provider_active(pname) || !snap.provider_has_required_credentials(p) {
                         continue;
                     }
-                    if !provider_matches_free_mode(snap, p, &t.model, &t.free_mode) {
-                        continue;
-                    }
-                    if let Some(exact) = provider_offers_model(snap, p, &t.model) {
+                    let matches = provider_matching_models(snap, p, &t.model);
+                    for exact in matches {
+                        if !provider_matches_free_mode(snap, p, &exact, &t.free_mode) {
+                            continue;
+                        }
                         if !is_provider_model_disabled(snap, p, &exact) {
-                            matched.push(pname.to_string());
+                            append_unique(&mut matched, pname);
+                        } else {
+                            has_disabled_match = true;
                         }
                     }
                 }
@@ -1331,6 +1373,8 @@ pub fn evaluate_routes_status(snap: &CatalogSnapshot) -> Vec<RouteStatusInternal
                     ts.available = true;
                     ts.matched_providers = matched;
                     avail_count += 1;
+                } else if has_disabled_match {
+                    ts.reason = "model_disabled";
                 } else {
                     ts.reason = "no_matching_provider";
                 }
@@ -2057,6 +2101,14 @@ pub struct RouteTargetStatusJson {
     pub route: String,
     pub enabled: bool,
     pub available: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub frozen: bool,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub frozen_remaining_ms: i64,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub frozen_until_unix_ms: i64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub frozen_reason: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub matched_providers: Vec<String>,
     #[serde(skip_serializing_if = "str::is_empty")]
@@ -2134,6 +2186,10 @@ pub fn route_status_json(item: &RouteStatusInternal) -> RouteStatusJson {
                 route: t.route.clone(),
                 enabled: t.enabled,
                 available: t.available,
+                frozen: false,
+                frozen_remaining_ms: 0,
+                frozen_until_unix_ms: 0,
+                frozen_reason: String::new(),
                 matched_providers: t.matched_providers.clone(),
                 reason: t.reason.to_string(),
                 latency_ms: t.latency_ms,
@@ -2144,6 +2200,86 @@ pub fn route_status_json(item: &RouteStatusInternal) -> RouteStatusJson {
 
 fn routes_status_json(snap: &CatalogSnapshot) -> Vec<RouteStatusJson> {
     evaluate_routes_status(snap).iter().map(route_status_json).collect()
+}
+
+fn routes_status_json_with_frozen(state: &ApiState, snap: &CatalogSnapshot) -> Vec<RouteStatusJson> {
+    let frozen_list = state.router.frozen_provider_statuses(snap);
+    let mut frozen_map: HashMap<String, (i64, i64, String)> = HashMap::new();
+    for v in &frozen_list {
+        let name = v.get("provider").and_then(|x| x.as_str()).unwrap_or("").trim().to_ascii_lowercase();
+        if name.is_empty() {
+            continue;
+        }
+        let rem = v.get("remaining_ms").and_then(|x| x.as_i64()).unwrap_or(0);
+        let until = v.get("until_unix_ms").and_then(|x| x.as_i64()).unwrap_or(0);
+        let reason = v.get("reason").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        if rem > 0 {
+            frozen_map.insert(name, (rem, until, reason));
+        }
+    }
+    let mut routes = routes_status_json(snap);
+    if frozen_map.is_empty() {
+        return routes;
+    }
+    for r in &mut routes {
+        let mut enabled_count = 0usize;
+        let mut avail_count = 0usize;
+        let mut frozen_count = 0usize;
+        let mut min_rem = i64::MAX;
+        for t in &mut r.targets {
+            if !t.enabled {
+                continue;
+            }
+            enabled_count += 1;
+            let matched: Vec<String> = if !t.matched_providers.is_empty() {
+                t.matched_providers.clone()
+            } else if !t.provider.is_empty() {
+                vec![t.provider.clone()]
+            } else {
+                Vec::new()
+            };
+            if !matched.is_empty() {
+                let mut all_matched_frozen = true;
+                let mut t_min_rem = i64::MAX;
+                let mut t_until = 0i64;
+                let mut t_reason = String::new();
+                for mp in &matched {
+                    if let Some((rem, until, reason)) = frozen_map.get(&mp.trim().to_ascii_lowercase()) {
+                        if *rem < t_min_rem {
+                            t_min_rem = *rem;
+                            t_until = *until;
+                            t_reason = reason.clone();
+                        }
+                    } else {
+                        all_matched_frozen = false;
+                        break;
+                    }
+                }
+                if all_matched_frozen && t_min_rem != i64::MAX {
+                    t.available = false;
+                    t.frozen = true;
+                    t.frozen_remaining_ms = t_min_rem;
+                    t.frozen_until_unix_ms = t_until;
+                    t.frozen_reason = t_reason;
+                    t.reason = "frozen".to_string();
+                    frozen_count += 1;
+                    if t_min_rem < min_rem {
+                        min_rem = t_min_rem;
+                    }
+                }
+            }
+            if t.available {
+                avail_count += 1;
+            }
+        }
+        r.available_targets = avail_count;
+        r.available = avail_count > 0;
+        if enabled_count > 0 && frozen_count == enabled_count && min_rem != i64::MAX {
+            r.all_frozen = true;
+            r.frozen_remaining_ms = min_rem;
+        }
+    }
+    routes
 }
 
 #[derive(Serialize)]
@@ -2200,6 +2336,10 @@ fn media_pools_json(snap: &CatalogSnapshot, state: &ApiState) -> MediaPoolsJson 
                     route: String::new(),
                     enabled: true,
                     available: !is_frozen,
+                    frozen: is_frozen,
+                    frozen_remaining_ms: 0,
+                    frozen_until_unix_ms: 0,
+                    frozen_reason: if is_frozen { "frozen".to_string() } else { String::new() },
                     matched_providers: vec![pname.to_string()],
                     reason: if is_frozen { "frozen".to_string() } else { String::new() },
                     latency_ms: 0,
@@ -2239,6 +2379,10 @@ fn media_pools_json(snap: &CatalogSnapshot, state: &ApiState) -> MediaPoolsJson 
                         route: String::new(),
                         enabled: true,
                         available: !is_frozen,
+                        frozen: is_frozen,
+                        frozen_remaining_ms: 0,
+                        frozen_until_unix_ms: 0,
+                        frozen_reason: if is_frozen { "frozen".to_string() } else { String::new() },
                         matched_providers: vec![pname.to_string()],
                         reason: if is_frozen { "frozen".to_string() } else { String::new() },
                         latency_ms: 0,
@@ -2300,7 +2444,7 @@ async fn api_routes(
         Method::GET => {
             let snap = state.snapshot();
             Json(RoutesListBody {
-                routes: routes_status_json(&snap),
+                routes: routes_status_json_with_frozen(&state, &snap),
                 media_pools: media_pools_json(&snap, &state),
                 frozen_providers: state.router.frozen_provider_statuses(&snap),
             })
@@ -2336,7 +2480,7 @@ async fn api_routes(
             let snap = state.snapshot();
             let mut resp = Json(RoutesWriteBody {
                 status: "ok",
-                routes: routes_status_json(&snap),
+                routes: routes_status_json_with_frozen(&state, &snap),
             })
             .into_response();
             *resp.status_mut() = StatusCode::CREATED;
@@ -2402,7 +2546,7 @@ async fn api_routes(
             let snap = state.snapshot();
             Json(RoutesWriteBody {
                 status: "ok",
-                routes: routes_status_json(&snap),
+                routes: routes_status_json_with_frozen(&state, &snap),
             })
             .into_response()
         }
@@ -2436,7 +2580,7 @@ async fn api_routes(
             let snap = state.snapshot();
             Json(RoutesWriteBody {
                 status: "ok",
-                routes: routes_status_json(&snap),
+                routes: routes_status_json_with_frozen(&state, &snap),
             })
             .into_response()
         }
@@ -2563,7 +2707,8 @@ fn get_config_response(state: &ApiState) -> Response {
     }
     let cfg_allow_lan = dev.cfg_allow_lan();
     let listen_port = state.port_str();
-    let pending_restart = (!dev.port.is_empty() && dev.port != listen_port) || cfg_allow_lan != false;
+    let pending_restart = (!dev.port.is_empty() && dev.port != listen_port)
+        || cfg_allow_lan != state.listen_allow_lan;
     let local_ip = get_local_ip();
     let lan_url = if !local_ip.is_empty() {
         format!("http://{local_ip}:{listen_port}")
@@ -2592,14 +2737,14 @@ fn get_config_response(state: &ApiState) -> Response {
             routes: dev.routes.iter().map(route_to_json).collect(),
         },
         listen_port: listen_port.clone(),
-        listen_allow_lan: false,
+        listen_allow_lan: state.listen_allow_lan,
         pending_restart,
         host_os: go_os_name(),
         host_arch: go_arch_name(),
         version: state.version.clone(),
         lan: LanJson {
             allow_lan: cfg_allow_lan,
-            listen_allow_lan: false,
+            listen_allow_lan: state.listen_allow_lan,
             listen_port,
             pending_restart,
             local_ip,
@@ -2899,7 +3044,8 @@ fn post_config_response(state: &ApiState, body: &Bytes) -> Response {
     }
 
     let new_listen_lan = new_device.cfg_allow_lan();
-    let restart_required = new_device.port != state.port_str() || new_listen_lan != false;
+    let restart_required =
+        new_device.port != state.port_str() || new_listen_lan != state.listen_allow_lan;
     Json(ConfigPostBody {
         success: true,
         restart_required,
@@ -3316,7 +3462,11 @@ async fn handle_inference_with_opts(
             .map(|v| v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
     let affinity_key = affinity_key_from(&headers, &json_body);
-    let client = client_name_from(&headers);
+    let client = if is_playground {
+        "playground".to_string()
+    } else {
+        client_name_from(&headers)
+    };
 
     let candidates = match crate::router::resolve_candidates(
         &snap,
@@ -4027,5 +4177,162 @@ mod tests {
             crate::catalog::effective_auth_type_str("", "", ""),
             crate::catalog::has_required_credentials("openai_compatible", "x", "", "", ""),
         );
+    }
+
+    #[test]
+    fn evaluate_routes_free_mode_matches_go() {
+        let make_row = |name: &str, model: &str, prov_free: Option<bool>, model_free: Option<bool>, avail: bool, disabled: bool, inp: Option<f64>, outp: Option<f64>| {
+            let mut s = ProviderSettingsPayload {
+                base_url: "http://127.0.0.1:18500/v1".into(),
+                api_key: "sk-test-fake".into(),
+                models: vec![model.to_string()],
+                free: prov_free,
+                ..Default::default()
+            };
+            s.model_status.insert(
+                model.to_string(),
+                ModelHealth { available: avail, disabled, latency_ms: 10, updated_at: 1700000000, ..Default::default() },
+            );
+            if let Some(mf) = model_free {
+                s.model_free.insert(model.to_string(), mf);
+            }
+            if inp.is_some() || outp.is_some() {
+                s.model_pricing.insert(
+                    model.to_string(),
+                    ModelPrice { input_per_1m: inp, output_per_1m: outp, currency: "USD".into() },
+                );
+            }
+            ProviderRow { name: name.into(), provider_type: "openai_compatible".into(), enabled: true, settings: s }
+        };
+
+        let snap = CatalogSnapshot::build_with_active(
+            vec![
+                make_row("free-on", "m-shared", Some(true), None, true, false, Some(1.0), Some(2.0)),
+                make_row("free-unset", "m-shared", None, None, true, false, Some(1.0), Some(2.0)),
+                make_row("free-off", "m-shared", Some(false), None, true, false, Some(0.0), Some(0.0)),
+                make_row("free-unset-only", "m-only-unset", None, Some(true), true, false, None, None),
+                make_row("paid-only", "m-paid-only", None, None, true, false, Some(1.0), Some(2.0)),
+                make_row("free-suffix", "deepseek-v4.1-flash:free", None, None, true, false, None, None),
+                make_row("free-disabled", "m-disabled", Some(true), None, false, true, None, None),
+                make_row("case-free", "MyVendor/CaseModel", None, Some(true), true, false, None, None),
+            ],
+            Some(vec![
+                "free-on".into(),
+                "free-unset".into(),
+                "free-off".into(),
+                "free-unset-only".into(),
+                "paid-only".into(),
+                "free-suffix".into(),
+                "free-disabled".into(),
+                "case-free".into(),
+            ]),
+            vec![RouteData {
+                id: "r-free".into(),
+                description: String::new(),
+                strategy: "priority".into(),
+                enabled: true,
+                targets: vec![
+                    RouteTargetData { provider: String::new(), model: "m-shared".into(), free_mode: "provider".into(), route: String::new(), enabled: true },
+                    RouteTargetData { provider: String::new(), model: "m-only-unset".into(), free_mode: "provider".into(), route: String::new(), enabled: true },
+                    RouteTargetData { provider: String::new(), model: "m-paid-only".into(), free_mode: "provider".into(), route: String::new(), enabled: true },
+                    RouteTargetData { provider: String::new(), model: "deepseek-v4.1-flash:free".into(), free_mode: "provider".into(), route: String::new(), enabled: true },
+                    RouteTargetData { provider: String::new(), model: "m-disabled".into(), free_mode: "provider".into(), route: String::new(), enabled: true },
+                    RouteTargetData { provider: String::new(), model: "myvendor/casemodel".into(), free_mode: "model".into(), route: String::new(), enabled: true },
+                    RouteTargetData { provider: String::new(), model: "m-shared".into(), free_mode: "model".into(), route: String::new(), enabled: true },
+                ],
+            }],
+        );
+
+        let routes = evaluate_routes_status(&snap);
+        let r = routes.iter().find(|x| x.id == "r-free").expect("r-free route");
+
+        // 0: free_mode=provider matches provider.free==true (free-on) AND really-free models ($0/$0 on free-off).
+        assert!(r.targets[0].available);
+        assert_eq!(r.targets[0].matched_providers, vec!["free-on", "free-off"]);
+
+        // 1: model_free=true satisfies free_mode=provider even when provider.free is None.
+        assert!(r.targets[1].available);
+        assert_eq!(r.targets[1].matched_providers, vec!["free-unset-only"]);
+
+        // 2: neither provider nor model free -> no_matching_provider.
+        assert!(!r.targets[2].available);
+        assert_eq!(r.targets[2].reason, "no_matching_provider");
+
+        // 3: ":free" model on provider with free=None satisfies free_mode=provider.
+        assert!(r.targets[3].available);
+        assert_eq!(r.targets[3].matched_providers, vec!["free-suffix"]);
+
+        // 4: free provider with model disabled reports model_disabled.
+        assert!(!r.targets[4].available);
+        assert_eq!(r.targets[4].reason, "model_disabled");
+
+        // 5: free_mode=model matches model_free override case-insensitively.
+        assert!(r.targets[5].available);
+        assert_eq!(r.targets[5].matched_providers, vec!["case-free"]);
+
+        // 6: free_mode=model matches $0/$0 pricing on free-off only.
+        assert!(r.targets[6].available);
+        assert_eq!(r.targets[6].matched_providers, vec!["free-off"]);
+    }
+
+    #[test]
+    fn evaluate_routes_wildcard_targets() {
+        let mut s_orc = ProviderSettingsPayload {
+            base_url: "http://127.0.0.1:18500/v1".into(),
+            api_key: "sk-test-fake".into(),
+            models: vec![
+                "deepseek/deepseek-v4.1-flash-1214-free".into(),
+                "deepseek/deepseek-v4.1-flash-free".into(),
+                "openai/gpt-5".into(),
+            ],
+            ..Default::default()
+        };
+        s_orc.model_status.insert("deepseek/deepseek-v4.1-flash-1214-free".into(), ModelHealth { available: true, ..Default::default() });
+        s_orc.model_status.insert("deepseek/deepseek-v4.1-flash-free".into(), ModelHealth { available: true, ..Default::default() });
+        let mut s_paid = ProviderSettingsPayload {
+            base_url: "http://127.0.0.1:18500/v1".into(),
+            api_key: "sk-test-fake".into(),
+            models: vec!["deepseek/deepseek-v4.1-flash-1214".into()],
+            ..Default::default()
+        };
+        s_paid.model_status.insert("deepseek/deepseek-v4.1-flash-1214".into(), ModelHealth { available: true, ..Default::default() });
+        let mut s_pin = ProviderSettingsPayload {
+            base_url: "http://127.0.0.1:18500/v1".into(),
+            api_key: "sk-test-fake".into(),
+            models: vec!["deepseek/a".into()],
+            ..Default::default()
+        };
+        s_pin.model_status.insert("deepseek/a".into(), ModelHealth { available: false, disabled: true, ..Default::default() });
+
+        let snap = CatalogSnapshot::build_with_active(
+            vec![
+                ProviderRow { name: "orcarouter".into(), provider_type: "openai_compatible".into(), enabled: true, settings: s_orc },
+                ProviderRow { name: "paidprov".into(), provider_type: "openai_compatible".into(), enabled: true, settings: s_paid },
+                ProviderRow { name: "pinprov".into(), provider_type: "openai_compatible".into(), enabled: true, settings: s_pin },
+            ],
+            Some(vec!["orcarouter".into(), "paidprov".into(), "pinprov".into()]),
+            vec![RouteData {
+                id: "r-wild".into(),
+                description: String::new(),
+                strategy: "priority".into(),
+                enabled: true,
+                targets: vec![
+                    RouteTargetData { provider: String::new(), model: "*deepseek-v4.1-flash*".into(), free_mode: "provider".into(), route: String::new(), enabled: true },
+                    RouteTargetData { provider: "pinprov".into(), model: "deepseek/*".into(), free_mode: String::new(), route: String::new(), enabled: true },
+                    RouteTargetData { provider: "pinprov".into(), model: "missing/*".into(), free_mode: String::new(), route: String::new(), enabled: true },
+                ],
+            }],
+        );
+        let routes = evaluate_routes_status(&snap);
+        let r = routes.iter().find(|x| x.id == "r-wild").unwrap();
+        // Wildcard deduplicates matched_providers and checks free_mode against each real model ID.
+        assert!(r.targets[0].available);
+        assert_eq!(r.targets[0].matched_providers, vec!["orcarouter"]);
+        // Pinned wildcard where every matched model is disabled reports model_disabled.
+        assert!(!r.targets[1].available);
+        assert_eq!(r.targets[1].reason, "model_disabled");
+        // Pinned wildcard with zero matches reports no_matching_provider.
+        assert!(!r.targets[2].available);
+        assert_eq!(r.targets[2].reason, "no_matching_provider");
     }
 }

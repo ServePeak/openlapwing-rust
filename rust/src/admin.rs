@@ -89,10 +89,36 @@ struct StatsResponse {
 pub async fn api_stats(State(state): State<ApiState>) -> Response {
     let snap = state.snapshot();
     let dev = state.device();
-    let dashboard = metrics::get_dashboard_data(&state.pool, &snap, dev.setup_completed);
+    let mut dashboard = metrics::get_dashboard_data(&state.pool, &snap, dev.setup_completed);
     let (unique, pairs) = metrics::availability_counts(&snap);
     let quota_usage = state.router.quota_usage_snapshot(&snap);
     let frozen = state.router.frozen_provider_statuses(&snap);
+    if !frozen.is_empty() {
+        let mut frozen_map: HashMap<String, (i64, i64, String, i64)> = HashMap::new();
+        for f in &frozen {
+            let name = f.get("provider").and_then(|v| v.as_str()).unwrap_or("").trim().to_ascii_lowercase();
+            if !name.is_empty() {
+                frozen_map.insert(
+                    name,
+                    (
+                        f.get("remaining_ms").and_then(|v| v.as_i64()).unwrap_or(0),
+                        f.get("until_unix_ms").and_then(|v| v.as_i64()).unwrap_or(0),
+                        f.get("reason").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        f.get("level").and_then(|v| v.as_i64()).unwrap_or(0),
+                    ),
+                );
+            }
+        }
+        for p in &mut dashboard.providers {
+            if let Some((rem, until, reason, level)) = frozen_map.get(&p.name.trim().to_ascii_lowercase()) {
+                p.frozen = true;
+                p.frozen_remaining_ms = *rem;
+                p.frozen_until_unix_ms = *until;
+                p.frozen_reason = reason.clone();
+                p.frozen_level = *level;
+            }
+        }
+    }
     Json(StatsResponse {
         avg_duration_ms: dashboard.avg_latency_ms,
         avg_latency_ms: dashboard.avg_latency_ms,
@@ -252,7 +278,7 @@ pub async fn api_gateway_reload(State(state): State<ApiState>, method: Method) -
         let _ = device_config::save_secrets_and_providers(&state.pool, &dev, &providers, false);
     }
     let restart_required =
-        dev.port != state.port_str() || dev.cfg_allow_lan() != false;
+        dev.port != state.port_str() || dev.cfg_allow_lan() != state.listen_allow_lan;
     state.set_device(dev.clone());
     state.set_master_key(crate::api::load_master_key(&state.pool));
     state.catalog.store(snap);
@@ -626,20 +652,59 @@ pub async fn api_model_scores(
     .into_response()
 }
 
+fn strip_inference_endpoint_suffix(raw: &str) -> String {
+    let mut b = raw.trim().trim_end_matches('/').to_string();
+    for suffix in ["/chat/completions", "/responses", "/messages"] {
+        if let Some(stripped) = b.strip_suffix(suffix) {
+            b = stripped.trim_end_matches('/').to_string();
+            break;
+        }
+    }
+    b
+}
+
 fn provider_fetch_url(kind: &str, base_url: &str, api_key: &str) -> String {
-    let base = base_url.trim().trim_end_matches('/');
-    let base = if base.is_empty() { "https://api.openai.com/v1" } else { base };
-    match kind.to_lowercase().as_str() {
-        "google_ai_studio" | "gemini" => {
-            let root = if base.ends_with("/v1beta") { base.to_string() } else { format!("{base}/v1beta") };
-            format!("{root}/models?key={api_key}")
+    let cleaned = strip_inference_endpoint_suffix(base_url);
+    let lower_kind = kind.to_lowercase();
+    match lower_kind.as_str() {
+        "google_ai_studio" | "gemini" | "ai_studio" => {
+            let base = if cleaned.is_empty() {
+                "https://generativelanguage.googleapis.com"
+            } else {
+                cleaned.as_str()
+            };
+            if base.contains("/models") {
+                format!("{base}?key={api_key}")
+            } else if base.ends_with("/v1beta") || base.ends_with("/v1") {
+                format!("{base}/models?key={api_key}")
+            } else {
+                format!("{base}/v1beta/models?key={api_key}")
+            }
         }
         "anthropic" => {
+            let base = if cleaned.is_empty() {
+                "https://api.anthropic.com/v1"
+            } else {
+                cleaned.as_str()
+            };
             let root = if base.ends_with("/v1") { base.to_string() } else { format!("{base}/v1") };
             format!("{root}/models")
         }
         _ => {
-            let root = if base.ends_with("/v1") { base.to_string() } else { format!("{base}/v1") };
+            let base = if cleaned.is_empty() {
+                match lower_kind.as_str() {
+                    "openrouter" => "https://openrouter.ai/api/v1",
+                    "nvidia" => "https://integrate.api.nvidia.com/v1",
+                    _ => "https://api.openai.com/v1",
+                }
+            } else {
+                cleaned.as_str()
+            };
+            let root = if base.ends_with("/v1") || base.ends_with("/v1beta") || base.ends_with("/api/v1") {
+                base.to_string()
+            } else {
+                format!("{base}/v1")
+            };
             format!("{root}/models")
         }
     }
@@ -1264,6 +1329,18 @@ pub async fn api_provider_models_status(
             let entry = p.model_status.get_or_insert_with(BTreeMap::new);
             for (k, v) in m { entry.insert(k, v); }
         }
+    } else if let Some(model_id) = req.get("model").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(disabled) = req.get("disabled").and_then(|v| v.as_bool()) {
+            let entry = p.model_status.get_or_insert_with(BTreeMap::new);
+            let st = entry.entry(model_id.to_string()).or_default();
+            st.available = !disabled;
+            st.updated_at = metrics::now_epoch();
+            if disabled && st.error.is_empty() {
+                st.error = "disabled".to_string();
+            } else if !disabled {
+                st.error.clear();
+            }
+        }
     }
     if let Some(ts) = req.get("models_fetched_at").and_then(|v| v.as_i64()) {
         if ts > 0 { p.models_fetched_at = ts; }
@@ -1858,6 +1935,15 @@ pub async fn api_backup_export(
     }
     let providers_full = device_config::snapshot_to_full_providers(&snap);
     let provider_count = providers_full.len();
+    let exported_mcp = crate::mcp::list_mcp_servers(&state.pool).unwrap_or_default();
+    let mcp_server_count = exported_mcp.len();
+    let mcp_servers_raw = if exported_mcp.is_empty() {
+        None
+    } else {
+        serde_json::to_string(&exported_mcp)
+            .ok()
+            .and_then(|s| serde_json::value::RawValue::from_string(s).ok())
+    };
     let mut payload = BackupPayload {
         host: device.host.clone(),
         port: device.port.clone(),
@@ -1883,7 +1969,7 @@ pub async fn api_backup_export(
             .map(|p| full_to_backup(p, req.include_secrets))
             .collect(),
         routes: routes_to_backup(&crate::routes::normalize_routes(&device.routes)),
-        mcp_servers: None,
+        mcp_servers: mcp_servers_raw,
         setup_completed: device.setup_completed,
     };
     if !req.include_secrets {
@@ -1908,7 +1994,7 @@ pub async fn api_backup_export(
         encrypted: !req.passphrase.trim().is_empty(),
         include_secrets: req.include_secrets,
         provider_count,
-        mcp_server_count: 0,
+        mcp_server_count,
     })
     .into_response()
 }
@@ -2093,8 +2179,16 @@ pub async fn api_backup_import(
         return json_error(500, &format!("Failed to save device config: {e}"));
     }
 
+    if let Some(raw_mcp) = &payload.mcp_servers {
+        if let Ok(mut servers) = serde_json::from_str::<Vec<crate::mcp::MCPServer>>(raw_mcp.get()) {
+            for s in &mut servers {
+                let _ = crate::mcp::upsert_mcp_server(&state.pool, s);
+            }
+        }
+    }
+
     let restart_required =
-        new_device.port != state.port_str() || new_device.cfg_allow_lan() != false;
+        new_device.port != state.port_str() || new_device.cfg_allow_lan() != state.listen_allow_lan;
     let provider_count = new_providers.len();
     state.set_device(new_device);
     if let Err(e) = state.reload_all() {
@@ -2112,4 +2206,33 @@ pub async fn api_backup_import(
         },
     })
     .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_fetch_url_strips_endpoint_suffixes() {
+        assert_eq!(
+            provider_fetch_url("openai", "https://api.example.com/v1/chat/completions", "k"),
+            "https://api.example.com/v1/models"
+        );
+        assert_eq!(
+            provider_fetch_url("openai", "https://api.example.com/v1/responses/", "k"),
+            "https://api.example.com/v1/models"
+        );
+        assert_eq!(
+            provider_fetch_url("anthropic", "https://api.anthropic.com/v1/messages", "k"),
+            "https://api.anthropic.com/v1/models"
+        );
+        assert_eq!(
+            provider_fetch_url("google_ai_studio", "https://generativelanguage.googleapis.com", "k"),
+            "https://generativelanguage.googleapis.com/v1beta/models?key=k"
+        );
+        assert_eq!(
+            provider_fetch_url("google_ai_studio", "https://generativelanguage.googleapis.com/v1beta/models", "k"),
+            "https://generativelanguage.googleapis.com/v1beta/models?key=k"
+        );
+    }
 }

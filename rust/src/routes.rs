@@ -16,6 +16,64 @@ pub fn is_auto_id(id: &str) -> bool {
     id.trim().eq_ignore_ascii_case("auto")
 }
 
+/// Returns true if a route ID or target model pattern contains glob wildcards (`*` or `?`).
+pub fn has_wildcard(s: &str) -> bool {
+    s.contains('*') || s.contains('?')
+}
+
+/// ASCII case-insensitive glob match where `*` matches zero or more characters
+/// and `?` matches any single character.
+pub fn wildcard_matches(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let t: Vec<char> = text.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti: usize = 0;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Matches a target model pattern against a candidate model ID, checking both raw
+/// and `google/`/`models/`-normalized forms (case-insensitive).
+pub fn model_pattern_matches(pattern: &str, candidate: &str) -> bool {
+    let pat = pattern.trim();
+    let cand = candidate.trim();
+    if pat.is_empty() || cand.is_empty() {
+        return false;
+    }
+    if wildcard_matches(pat, cand) {
+        return true;
+    }
+    let norm_pat = crate::modality::normalize_model_id(pat);
+    let norm_cand = crate::modality::normalize_model_id(cand);
+    wildcard_matches(&norm_pat, &norm_cand)
+}
+
+/// Number of literal (non-wildcard) characters in a pattern, used to prefer
+/// more specific wildcard route IDs over broader ones.
+pub fn wildcard_specificity(pattern: &str) -> usize {
+    pattern.trim().chars().filter(|&c| c != '*' && c != '?').count()
+}
+
 /// Go `RouteConfig.IsEnabled`: auto is always enabled.
 pub fn route_is_enabled(r: &RouteData) -> bool {
     is_auto_id(&r.id) || r.enabled
@@ -428,5 +486,28 @@ mod tests {
         assert_eq!(effective_strategy("auto", ""), "auto_pool");
         assert_eq!(effective_strategy("auto", "round_robin"), "round_robin");
         assert_eq!(effective_strategy("r", "auto_pool"), "priority");
+    }
+
+    #[test]
+    fn wildcard_matching_and_specificity() {
+        assert!(has_wildcard("deepseek-*"));
+        assert!(has_wildcard("claude-?"));
+        assert!(!has_wildcard("deepseek-v4.1-flash"));
+
+        assert!(wildcard_matches("*", "anything/at:all"));
+        assert!(wildcard_matches("deepseek-v4.1-flash*", "DeepSeek-V4.1-Flash-1214"));
+        assert!(wildcard_matches("*deepseek-v4.1-flash*free*", "utim/deepseek-v4.1-flash-1017-free"));
+        assert!(wildcard_matches("*deepseek-v4.1-flash*free*", "deepseek-v4.1-flash:free"));
+        assert!(wildcard_matches("claude-sonnet-4-?", "claude-sonnet-4-6"));
+        assert!(!wildcard_matches("claude-sonnet-4-?", "claude-sonnet-4-10"));
+        assert!(!wildcard_matches("deepseek/*free", "deepseek/deepseek-v4.1-flash-1214"));
+        assert!(wildcard_matches("a**b", "ab"));
+        assert!(wildcard_matches("a**b", "axxxb"));
+        assert!(!wildcard_matches("a*b", "axxxc"));
+        assert!(wildcard_matches("日本語-*", "日本語-v1"));
+
+        assert!(model_pattern_matches("google/gemini-*", "models/gemini-2.5-flash"));
+        assert!(!model_pattern_matches("", "gemini-2.5-flash"));
+        assert!(wildcard_specificity("claude-sonnet-*") > wildcard_specificity("claude-*"));
     }
 }
