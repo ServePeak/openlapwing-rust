@@ -3696,8 +3696,10 @@ async fn handle_inference_with_opts(
         let mut rb = state
             .upstream_client
             .post(&prepared.url)
-            .body(body_bytes)
-            .timeout(std::time::Duration::from_secs(120));
+            .body(body_bytes);
+        if !prepared.stream {
+            rb = rb.timeout(std::time::Duration::from_secs(120));
+        }
         rb = match adapter::apply_headers(rb, &prepared.headers) {
             Ok(b) => b,
             Err(e) => {
@@ -3708,14 +3710,21 @@ async fn handle_inference_with_opts(
         let _in_flight_guard = state.router.acquire_in_flight(&cand.provider, &cand.model);
         let prov_type = snap.arena_str(provider.provider_type).to_string();
         let prov_base_url = snap.arena_str(provider.base_url).to_string();
-        let resp = match rb.send().await {
+        let send_res = if prepared.stream {
+            match tokio::time::timeout(std::time::Duration::from_secs(120), rb.send()).await {
+                Ok(r) => r.map_err(|e| format!("upstream request failed: {e}")),
+                Err(_) => Err("upstream request timed out waiting for response headers".to_string()),
+            }
+        } else {
+            rb.send()
+                .await
+                .map_err(|e| format!("upstream request failed: {e}"))
+        };
+        let resp = match send_res {
             Ok(r) => r,
-            Err(e) => {
+            Err(raw_msg) => {
                 let dur = attempt_start.elapsed().as_millis() as i64;
-                let msg = adapter::redact_query_secret(
-                    &format!("upstream request failed: {e}"),
-                    &provider_secret,
-                );
+                let msg = adapter::redact_query_secret(&raw_msg, &provider_secret);
                 state.router.record_exec_failure(
                     &cand.provider,
                     &prov_type,
@@ -3843,8 +3852,25 @@ async fn handle_inference_with_opts(
                 let mut stream = resp.bytes_stream();
                 let mut acc: Vec<u8> = Vec::new();
                 let mut ttft_ms: i64 = 0;
-                while let Some(item) = stream.next().await {
-                    match item {
+                let mut stream_err: Option<String> = None;
+                let chunk_idle_timeout = std::time::Duration::from_secs(180);
+                loop {
+                    let next_item = match tokio::time::timeout(chunk_idle_timeout, stream.next()).await {
+                        Ok(Some(item)) => item,
+                        Ok(None) => break,
+                        Err(_) => {
+                            let err_msg = "upstream stream idle timeout after 180s".to_string();
+                            stream_err = Some(err_msg.clone());
+                            let _ = tx
+                                .send(Err(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    err_msg,
+                                )))
+                                .await;
+                            break;
+                        }
+                    };
+                    match next_item {
                         Ok(chunk) => {
                             if ttft_ms == 0 {
                                 ttft_ms = start_task.elapsed().as_millis() as i64;
@@ -3862,24 +3888,51 @@ async fn handle_inference_with_opts(
                             }
                         }
                         Err(e) => {
+                            let err_msg = e.to_string();
+                            stream_err = Some(err_msg.clone());
                             let _ = tx
                                 .send(Err(std::io::Error::new(
                                     std::io::ErrorKind::Other,
-                                    e.to_string(),
+                                    err_msg,
                                 )))
                                 .await;
                             break;
                         }
                     }
                 }
-                if let Some(tr) = translator.as_mut() {
-                    let tail = tr.finish();
-                    if !tail.is_empty() {
-                        let _ = tx.send(Ok(Bytes::from(tail))).await;
+                if stream_err.is_none() {
+                    if let Some(tr) = translator.as_mut() {
+                        let tail = tr.finish();
+                        if !tail.is_empty() {
+                            let _ = tx.send(Ok(Bytes::from(tail))).await;
+                        }
                     }
                 }
                 let usage = adapter::extract_stream_usage(kind, &acc);
                 let duration_total = start_task.elapsed().as_millis() as i64;
+                if let Some(ref err_msg) = stream_err {
+                    metrics.record(NewRequestRecord {
+                        timestamp_epoch: crate::metrics::now_epoch(),
+                        client: client_task,
+                        requested_model: requested_task,
+                        provider: provider_task,
+                        model: model_task,
+                        prompt_tokens: usage.prompt_tokens,
+                        completion_tokens: usage.completion_tokens,
+                        cached_tokens: usage.cached_tokens,
+                        reasoning_tokens: usage.reasoning_tokens,
+                        duration_ms: duration_total,
+                        ttft_ms,
+                        status_code: 502,
+                        success: false,
+                        error_msg: err_msg.clone(),
+                        attempts: attempts_task,
+                        modality: "chat".to_string(),
+                        media_count: 0,
+                        task_id: String::new(),
+                    });
+                    return;
+                }
                 router.record_affinity(&affinity_task, &provider_task, &model_task);
                 router.record_success(&provider_task, &model_task);
                 router.record_tokens(

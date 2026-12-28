@@ -2048,6 +2048,28 @@ pub fn is_daily_quota_exhausted(msg: &str) -> bool {
         || lower.contains("reached")
 }
 
+/// True when a daily quota 429 explicitly scopes itself to free / 0-cost
+/// models (e.g. `free_model_daily_limit_exceeded`, "Daily free-model limit
+/// reached ... applies only to 0-cost free models"), so only the model should
+/// cool down until daily reset instead of freezing the entire provider.
+pub fn is_free_model_daily_quota_error(msg: &str) -> bool {
+    if is_non_retryable_client_error(msg) {
+        return false;
+    }
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("free_model_daily_limit")
+        || lower.contains("free-model daily limit")
+        || lower.contains("daily free-model limit")
+        || lower.contains("daily free model limit")
+    {
+        return true;
+    }
+    is_daily_quota_exhausted(msg)
+        && (lower.contains("only to 0-cost free models")
+            || lower.contains("only to free models")
+            || lower.contains("applies only to free"))
+}
+
 /// Parse an HTTP `Retry-After` header value (integer seconds, clamped to 24h).
 pub fn parse_retry_after_header(raw: &str) -> Option<std::time::Duration> {
     let trimmed = raw.trim();
@@ -2536,6 +2558,12 @@ mod tests {
         assert!(is_daily_quota_exhausted("requestsPerDay limit reached"));
         assert!(!is_daily_quota_exhausted("rate limit per minute exceeded"));
         assert!(!is_daily_quota_exhausted("context_length exceeded today"));
+        assert!(is_free_model_daily_quota_error(
+            r#"upstream HTTP 429: {"error":{"code":"free_model_daily_limit_exceeded","message":"Daily free-model limit reached (676 requests/day per user). This cap applies only to 0-cost free models and resets at 00:00 UTC."}}"#
+        ));
+        assert!(is_free_model_daily_quota_error("daily quota exhausted; applies only to free models"));
+        assert!(!is_free_model_daily_quota_error("exceeded your daily quota limit"));
+        assert!(!is_free_model_daily_quota_error("free_model_daily_limit_exceeded context_length exceeded"));
         assert_eq!(parse_retry_after_header("120"), Some(std::time::Duration::from_secs(120)));
         assert_eq!(parse_retry_after_header("999999"), Some(std::time::Duration::from_secs(86_400)));
         assert_eq!(parse_retry_after_header("0"), None);

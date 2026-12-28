@@ -673,7 +673,7 @@ impl RouterState {
         let now_ms = now_unix_ms();
         let until = now + dur;
         let until_ms = now_ms + dur.as_millis() as i64;
-        let (level, hits) = {
+        let (until_ms_to_persist, level, hits, reason_to_persist) = {
             let mut guard = self.freezes.lock().unwrap_or_else(|e| e.into_inner());
             let entry = guard.entry(key.clone()).or_insert_with(|| FrozenEntry {
                 until: now,
@@ -681,16 +681,17 @@ impl RouterState {
                 level: 1,
                 reason: reason.to_string(),
             });
-            if until > entry.until {
-                entry.until = until;
-                entry.reason = reason.to_string();
-                if entry.level == 0 {
-                    entry.level = 1;
-                }
+            if until <= entry.until {
+                return;
             }
-            (entry.level, entry.hits_ms.clone())
+            entry.until = until;
+            entry.reason = reason.to_string();
+            if entry.level == 0 {
+                entry.level = 1;
+            }
+            (until_ms, entry.level, entry.hits_ms.clone(), entry.reason.clone())
         };
-        self.persist_freeze_row(&key, until_ms, level, &hits, reason);
+        self.persist_freeze_row(&key, until_ms_to_persist, level, &hits, &reason_to_persist);
     }
 
     /// Provider-wide cooldown for non-429 account/auth failures (402 insufficient
@@ -764,6 +765,14 @@ impl RouterState {
             || lower.contains("unsupported endpoint")
         {
             (COOLDOWN_MODEL_INCOMPATIBLE, false)
+        } else if crate::adapter::is_free_model_daily_quota_error(err_msg) {
+            let mut d = next_daily_quota_reset_duration(provider_type, now_unix_ms() / 1000);
+            if let Some(ra) = retry_after {
+                if ra > d {
+                    d = ra;
+                }
+            }
+            (d.min(FREEZE_AFTER_429), false)
         } else if crate::adapter::is_quota_exhausted(status, err_msg) {
             (COOLDOWN_AFTER_429, false)
         } else if matches!(status, 405 | 500 | 502 | 503 | 504 | 529)
@@ -830,7 +839,11 @@ impl RouterState {
                 self.record_direct_freeze(provider, PAYMENT_REQUIRED_FREEZE_DUR, FREEZE_REASON_PAYMENT_REQUIRED);
             }
         } else if crate::adapter::is_quota_exhausted(status, err_msg) && counted_429.insert(prov_key) {
-            if crate::adapter::is_daily_quota_exhausted(err_msg) {
+            if crate::adapter::is_free_model_daily_quota_error(err_msg) {
+                // Free-model-only daily cap: cooldown was already scoped to
+                // the failed model above so non-free sibling models on the
+                // same provider remain routable.
+            } else if crate::adapter::is_daily_quota_exhausted(err_msg) {
                 let d = next_daily_quota_reset_duration(provider_type, now_unix_ms() / 1000);
                 self.record_direct_freeze(provider, d, FREEZE_REASON_DAILY_QUOTA);
             } else if let Some(ra) = retry_after.filter(|d| *d >= RATE_LIMIT_DIRECT_RETRY_MIN) {
@@ -863,6 +876,14 @@ impl RouterState {
             COOLDOWN_AUTH_PROVIDER
         } else if status == 410 {
             COOLDOWN_RETIRED_MODEL
+        } else if crate::adapter::is_free_model_daily_quota_error(err_msg) {
+            let mut d = next_daily_quota_reset_duration("", now_unix_ms() / 1000);
+            if let Some(ra) = retry_after {
+                if ra > d {
+                    d = ra;
+                }
+            }
+            d.min(FREEZE_AFTER_429)
         } else if crate::adapter::is_quota_exhausted(status, err_msg) {
             COOLDOWN_AFTER_429
         } else if matches!(status, 405 | 500 | 502 | 503 | 504 | 529) {
@@ -1690,7 +1711,7 @@ fn cooldown_sort(state: &RouterState, candidates: &mut Vec<Candidate>) {
     let mut healthy = Vec::new();
     let mut cooled = Vec::new();
     for c in candidates.drain(..) {
-        if state.cooldown_remaining(&c.provider, &c.model).is_zero() {
+        if !state.is_frozen(&c.provider) && state.cooldown_remaining(&c.provider, &c.model).is_zero() {
             healthy.push(c);
         } else {
             cooled.push(c);
@@ -3255,5 +3276,71 @@ mod tests {
         // Tool-related 400 does NOT immediately enter generic bad_request_4xx cooldown
         st.record_exec_failure("p1", "openai_compatible", "https://api.example.com/v1", "m-tool", 400, "HTTP 400: invalid tool schema", None, &mut c);
         assert_eq!(st.cooldown_remaining("p1", "m-tool"), Duration::ZERO);
+    }
+
+    #[test]
+    fn free_model_daily_limit_cools_model_not_provider_and_moves_to_sibling() {
+        let (_, cfg, _) = fixture();
+        let snap = CatalogSnapshot::build(
+            vec![
+                provider("util", &["utim/deepseek-v4.1-flash-free", "utim/deepseek-v4.1-flash-paid"]),
+                provider("other", &["deepseek-v4.1-flash"]),
+            ],
+            vec!["util".into(), "other".into()],
+            vec![RouteData {
+                id: "wc-single".into(),
+                description: String::new(),
+                strategy: "priority".into(),
+                enabled: true,
+                min_context: 0,
+                targets: vec![RouteTargetData {
+                    provider: "util".into(),
+                    model: "*deepseek-v4.1-flash*".into(),
+                    route: String::new(),
+                    free_mode: String::new(),
+                    enabled: true,
+                    exceptions: Vec::new(),
+                }],
+            }],
+        );
+        let st = RouterState::new();
+        let mut counted = HashSet::new();
+        let err_msg = r#"upstream HTTP 429: {"error":{"code":"free_model_daily_limit_exceeded","message":"Daily free-model limit reached (676 requests/day per user, incl. 426 admin-granted bonus requests). This cap applies only to 0-cost free models and resets at 00:00 UTC."}}"#;
+        st.record_exec_failure(
+            "util",
+            "openai_compatible",
+            "https://util.example.com/v1",
+            "utim/deepseek-v4.1-flash-free",
+            429,
+            err_msg,
+            None,
+            &mut counted,
+        );
+        assert!(!st.is_frozen("util"), "free-model-only daily cap must not freeze the entire provider");
+        assert!(
+            st.cooldown_remaining("util", "utim/deepseek-v4.1-flash-free") >= MIN_DAILY_QUOTA_RESET_DUR,
+            "exhausted free model must cool down until daily reset"
+        );
+        assert_eq!(
+            st.cooldown_remaining("util", "utim/deepseek-v4.1-flash-paid"),
+            Duration::ZERO,
+            "non-free sibling model must remain immediately healthy"
+        );
+
+        let cands = resolve_candidates(&snap, &st, &cfg, "wc-single", None, false, "").unwrap();
+        assert_eq!(cands.len(), 2);
+        assert_eq!(cands[0].model, "utim/deepseek-v4.1-flash-paid");
+        assert_eq!(cands[1].model, "utim/deepseek-v4.1-flash-free");
+
+        // Also ensure frozen providers sort behind unfrozen providers even when
+        // model cooldown is zero.
+        let mut cands_sort = vec![
+            Candidate { provider_idx: 0, provider: "frozen-p".into(), model: "m".into() },
+            Candidate { provider_idx: 1, provider: "healthy-p".into(), model: "m".into() },
+        ];
+        st.record_direct_freeze("frozen-p", Duration::from_secs(600), FREEZE_REASON_PAYMENT_REQUIRED);
+        cooldown_sort(&st, &mut cands_sort);
+        assert_eq!(cands_sort[0].provider, "healthy-p");
+        assert_eq!(cands_sort[1].provider, "frozen-p");
     }
 }
