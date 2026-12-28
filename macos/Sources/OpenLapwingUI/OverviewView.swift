@@ -20,6 +20,7 @@ struct OverviewView: View {
     @State private var quickVerifying = false
     @State private var isReloading = false
     @StateObject private var recentColumnStore = TableColumnStore(tableID: "overview_recent")
+    @StateObject private var recentRowStreamer = TableRowStreamer(viewportCap: 20, stepDelayMs: 14)
 
     private var recentColumns: [TableColumnSpec] {
         [
@@ -1697,13 +1698,14 @@ struct OverviewView: View {
                                     .padding(.vertical, 22)
                             } else {
                                 ScrollView(.vertical) {
-                                    VStack(spacing: 0) {
-                                        ForEach(Array(visibleRows.enumerated()), id: \.element.id) { idx, log in
+                                    LazyVStack(spacing: 0) {
+                                        ForEach(Array(recentRowStreamer.slice(visibleRows).enumerated()), id: \.element.id) { idx, log in
                                             if idx > 0 { Divider().background(LapwingTheme.borderSubtle(scheme).opacity(0.6)) }
                                             recentRequestRow(log, cols: cols, extraModelWidth: extra)
                                         }
                                     }
                                 }
+                                .streamRows(recentRowStreamer, count: visibleRows.count, signature: "overview-recent")
                             }
                         }
                         .frame(width: tableWidth, alignment: .leading)

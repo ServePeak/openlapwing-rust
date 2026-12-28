@@ -220,4 +220,106 @@ extension View {
             }
         }
     }
+
+    /// Streams rows progressively into a `LazyVStack` on initial load (or when
+    /// `signature` changes) and cancels pending stream work on disappear.
+    func streamRows(
+        _ streamer: TableRowStreamer,
+        count: Int,
+        signature: String = ""
+    ) -> some View {
+        self
+            .onAppear { streamer.sync(count: count, signature: signature) }
+            .onChange(of: count) { _, newCount in
+                streamer.sync(count: newCount, signature: signature)
+            }
+            .onChange(of: signature) { _, newSig in
+                streamer.sync(count: count, signature: newSig)
+            }
+            .onDisappear { streamer.cancel(for: signature) }
+    }
+}
+
+/// Progressively reveals table rows one-by-one when a table first populates
+/// from empty (keeping first paint fast and avoiding eager whole-table layout),
+/// then hands the remaining tail immediately to `LazyVStack` virtualization.
+/// In-place refreshes, sorting, filtering, and searching update immediately
+/// with zero flicker once a table has already streamed for the same signature.
+@MainActor
+final class TableRowStreamer: ObservableObject {
+    @Published private(set) var visibleCount: Int = 0
+    private var streamTask: Task<Void, Never>?
+    private var hasStreamedOnce = false
+    private var lastSignature: String = ""
+    private var latestCount: Int = 0
+
+    private let viewportCap: Int
+    private let stepDelayNs: UInt64
+
+    init(viewportCap: Int = 24, stepDelayMs: UInt64 = 12) {
+        self.viewportCap = viewportCap
+        self.stepDelayNs = stepDelayMs * 1_000_000
+    }
+
+    func sync(count: Int, signature: String = "") {
+        latestCount = count
+        if count == 0 {
+            streamTask?.cancel()
+            streamTask = nil
+            visibleCount = 0
+            hasStreamedOnce = false
+            lastSignature = signature
+            return
+        }
+
+        if hasStreamedOnce && signature == lastSignature {
+            if streamTask == nil && visibleCount != count {
+                visibleCount = count
+            }
+            return
+        }
+
+        streamTask?.cancel()
+        lastSignature = signature
+        hasStreamedOnce = true
+
+        if count == 1 {
+            visibleCount = 1
+            streamTask = nil
+            return
+        }
+
+        let targetStream = min(count, viewportCap)
+        visibleCount = 1
+        streamTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            var next = 2
+            while next <= targetStream {
+                try? await Task.sleep(nanoseconds: self.stepDelayNs)
+                if Task.isCancelled { return }
+                self.visibleCount = next
+                next += 1
+            }
+            if !Task.isCancelled {
+                self.visibleCount = self.latestCount
+                self.streamTask = nil
+            }
+        }
+    }
+
+    func cancel(for signature: String? = nil) {
+        if let signature, signature != lastSignature {
+            return
+        }
+        streamTask?.cancel()
+        streamTask = nil
+    }
+
+    func slice<T>(_ items: [T]) -> ArraySlice<T> {
+        if !hasStreamedOnce {
+            return items.prefix(min(1, items.count))
+        }
+        guard visibleCount < items.count else { return items[...] }
+        return items.prefix(max(0, visibleCount))
+    }
 }

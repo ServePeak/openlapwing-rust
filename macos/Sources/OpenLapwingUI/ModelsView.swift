@@ -25,14 +25,17 @@ struct ModelsView: View {
     @State private var fullCatalog: [ModelEntry] = []
     @State private var catalogLoaded = false
     @State private var catalogLoading = false
+    @State private var catalogTask: Task<Void, Never>? = nil
     @State private var cachedRows: [EnrichedRow] = []
     @State private var snap = FilterSnapshot()
+    @StateObject private var rowStreamer = TableRowStreamer(viewportCap: 28, stepDelayMs: 12)
 
     // UI popovers & expanders
     @State private var moreProvidersOpen = false
     @State private var providerPickerQuery = ""
     @State private var expandedRowIDs: Set<String> = []
     @State private var capabilityPopoverID: String? = nil
+    @State private var contextPopoverID: String? = nil
     @State private var pulsingAuto = false
     @StateObject private var columnStore = TableColumnStore(tableID: "models")
 
@@ -207,12 +210,12 @@ struct ModelsView: View {
     }
 
     private var sourceEntries: [ModelEntry] {
-        let raw = catalogLoaded && !fullCatalog.isEmpty ? fullCatalog : model.models
+        let raw = !fullCatalog.isEmpty ? fullCatalog : model.models
         return raw.filter { $0.isAuto != true && $0.id != "auto" }
     }
 
     private var autoEntry: ModelEntry? {
-        let raw = catalogLoaded && !fullCatalog.isEmpty ? fullCatalog : model.models
+        let raw = !fullCatalog.isEmpty ? fullCatalog : model.models
         return raw.first(where: { $0.isAuto == true || $0.id == "auto" })
     }
 
@@ -555,7 +558,10 @@ struct ModelsView: View {
 
     private var dataTriggerKey: String {
         let activeCount = model.config?.config.activeProviders?.count ?? -1
-        return "\(fullCatalog.count)|\(model.models.count)|\(model.config?.config.providers?.count ?? 0)|\(activeCount)|\(model.modelScores.count)|\(catalogLoaded ? 1 : 0)|\(routesTriggerKey)"
+        let ctxSum = (model.config?.config.providers ?? []).reduce(0) { acc, p in
+            acc + (p.modelContext?.count ?? 0) + (p.modelContext?.values.reduce(0, +) ?? 0)
+        }
+        return "\(fullCatalog.count)|\(model.models.count)|\(model.config?.config.providers?.count ?? 0)|\(activeCount)|\(model.modelScores.count)|\(catalogLoaded ? 1 : 0)|\(ctxSum)|\(routesTriggerKey)"
     }
 
     private func handleSearchChanged(_ newValue: String) {
@@ -599,11 +605,17 @@ struct ModelsView: View {
                 pulsingAuto = true
             }
             if !catalogLoaded && !catalogLoading {
-                Task { @MainActor in
+                catalogTask?.cancel()
+                catalogTask = Task { @MainActor in
                     recomputeCachedRows()
                     await loadFullCatalog()
                 }
             }
+        }
+        .onDisappear {
+            catalogTask?.cancel()
+            catalogTask = nil
+            rowStreamer.cancel()
         }
         .onChange(of: searchText) { _, newValue in
             handleSearchChanged(newValue)
@@ -614,12 +626,14 @@ struct ModelsView: View {
         .onChange(of: dataTriggerKey) { _, _ in
             recomputeCachedRows()
             if !catalogLoaded && !catalogLoading && !model.models.isEmpty {
-                Task { await loadFullCatalog() }
+                catalogTask?.cancel()
+                catalogTask = Task { await loadFullCatalog() }
             }
         }
         .onChange(of: routesTriggerKey) { _, _ in
             if catalogLoaded && !catalogLoading {
-                Task { await loadFullCatalog() }
+                catalogTask?.cancel()
+                catalogTask = Task { await loadFullCatalog() }
             }
         }
     }
@@ -1042,7 +1056,7 @@ struct ModelsView: View {
                                         pinnedAutoRow(cols: cols, extraModelWidth: extra)
                                         Divider().background(LapwingTheme.tint200(LapwingTheme.violet500, scheme))
                                     }
-                                    ForEach(displayedRows) { row in
+                                    ForEach(rowStreamer.slice(displayedRows)) { row in
                                         modelRow(row, cols: cols, extraModelWidth: extra)
                                         if expandedRowIDs.contains(row.id) {
                                             expandedProvidersDrawer(row)
@@ -1051,6 +1065,11 @@ struct ModelsView: View {
                                     }
                                 }
                             }
+                            .streamRows(
+                                rowStreamer,
+                                count: displayedRows.count,
+                                signature: paginationMode == .paged ? "page-\(currentPage)" : "load"
+                            )
                         }
                     }
                     .frame(width: tableWidth, alignment: .leading)
@@ -1367,15 +1386,58 @@ struct ModelsView: View {
 
             // Context
             if columnStore.isVisible(ctxSpec) {
-                Text(row.contextWindow.map { LapwingTheme.formatContext($0) } ?? "-")
-                    .font(.system(size: 11.5, design: .monospaced))
-                    .foregroundStyle(LapwingTheme.mutedText(scheme))
-                    .lineLimit(1)
-                    .frame(width: columnStore.width(for: ctxSpec), alignment: .leading)
-                    .clipped()
-                    .help(
-                        row.contextWindow.flatMap { $0 > 0 ? model.t("models.tip_context_tokens", fallback: "{{tokens}} tokens").replacingOccurrences(of: "{{tokens}}", with: "\($0.formatted())") : nil } ?? ""
-                    )
+                Group {
+                    if row.isRoute {
+                        Text(row.contextWindow.map { LapwingTheme.formatContext($0) } ?? "-")
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(LapwingTheme.mutedText(scheme))
+                            .lineLimit(1)
+                    } else {
+                        Button {
+                            contextPopoverID = contextPopoverID == row.id ? nil : row.id
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text(row.contextWindow.map { LapwingTheme.formatContext($0) } ?? "-")
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .foregroundStyle(row.contextWindow != nil ? LapwingTheme.text700(scheme) : LapwingTheme.mutedText(scheme))
+                                    .lineLimit(1)
+                                Image(systemName: "pencil")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                                    .foregroundStyle(LapwingTheme.mutedText(scheme).opacity(0.65))
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .popover(isPresented: Binding(
+                            get: { contextPopoverID == row.id },
+                            set: { if !$0 { contextPopoverID = nil } }
+                        ), arrowEdge: .bottom) {
+                            ModelContextEditorPopover(
+                                modelID: row.id,
+                                providers: row.providers,
+                                initialContext: row.contextWindow,
+                                onSave: { provID, ctx in
+                                    do {
+                                        _ = try await model.admin.setModelContext(provider: provID, model: row.id, context: ctx)
+                                        await model.fetchConfig()
+                                        await model.fetchRoutes()
+                                        recomputeCachedRows()
+                                        return nil
+                                    } catch {
+                                        return error.localizedDescription
+                                    }
+                                },
+                                onClose: { contextPopoverID = nil }
+                            )
+                        }
+                    }
+                }
+                .frame(width: columnStore.width(for: ctxSpec), alignment: .leading)
+                .clipped()
+                .help(
+                    row.contextWindow.flatMap { $0 > 0 ? model.t("models.tip_context_tokens", fallback: "{{tokens}} tokens").replacingOccurrences(of: "{{tokens}}", with: "\($0.formatted())") : nil }
+                        ?? (row.isRoute ? "" : "Click to set context window")
+                )
             }
 
             // Capability w/ +N popover
@@ -1759,23 +1821,47 @@ struct ModelsView: View {
         guard !catalogLoading else { return }
         catalogLoading = true
         defer { catalogLoading = false }
+
+        let streamIncrementally = fullCatalog.isEmpty
         var collected: [ModelEntry] = []
         var offset = 0
-        let batch = 1000
-        for _ in 0..<8 {
+        var completed = false
+        // Fetch a small first batch so initial rows stream in right away,
+        // then fetch larger chunks in the background.
+        for chunkIdx in 0..<16 {
+            if Task.isCancelled { return }
+            let batch = (streamIncrementally && chunkIdx == 0) ? 100 : 500
             do {
                 let page = try await model.admin.models(offset: offset, limit: batch, all: true)
+                if Task.isCancelled { return }
+                if page.data.isEmpty {
+                    completed = true
+                    break
+                }
                 collected.append(contentsOf: page.data)
-                if !page.hasMore || page.data.isEmpty { break }
+                if streamIncrementally {
+                    fullCatalog = collected
+                    recomputeCachedRows()
+                    await Task.yield()
+                }
+                if !page.hasMore {
+                    completed = true
+                    break
+                }
                 offset += page.data.count
             } catch {
                 break
             }
         }
+        if Task.isCancelled { return }
         if !collected.isEmpty {
-            fullCatalog = collected
-            catalogLoaded = true
-            recomputeCachedRows()
+            if !streamIncrementally {
+                fullCatalog = collected
+                recomputeCachedRows()
+            }
+            if completed {
+                catalogLoaded = true
+            }
         }
     }
 }

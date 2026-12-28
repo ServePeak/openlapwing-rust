@@ -64,6 +64,8 @@ struct UsageLogsView: View {
     @State private var modelSortDesc = true
     @StateObject private var logColumnStore = TableColumnStore(tableID: "usage_logs")
     @StateObject private var statsColumnStore = TableColumnStore(tableID: "usage_stats")
+    @StateObject private var logRowStreamer = TableRowStreamer(viewportCap: 24, stepDelayMs: 12)
+    @StateObject private var statsRowStreamer = TableRowStreamer(viewportCap: 24, stepDelayMs: 12)
 
     private var logColumns: [TableColumnSpec] {
         [
@@ -983,7 +985,7 @@ struct UsageLogsView: View {
                     } else {
                         ScrollView(.vertical) {
                             LazyVStack(spacing: 0) {
-                                ForEach(displayedLogs) { r in
+                                ForEach(logRowStreamer.slice(displayedLogs)) { r in
                                     let uncached = r.uncachedInputTokens ?? max(0, (r.promptTokens ?? 0) - (r.cachedTokens ?? 0))
                                     let ok = r.success != false
                                     Button {
@@ -1095,6 +1097,7 @@ struct UsageLogsView: View {
                                 }
                             }
                         }
+                        .streamRows(logRowStreamer, count: displayedLogs.count, signature: "logs-\(model.logsPage)")
                     }
                 }
                 .frame(width: w, alignment: .leading)
@@ -1222,7 +1225,7 @@ struct UsageLogsView: View {
                     } else {
                         ScrollView(.vertical) {
                             LazyVStack(spacing: 0) {
-                                ForEach(sortedClients) { c in
+                                ForEach(statsRowStreamer.slice(sortedClients)) { c in
                                     Button {
                                         selectedClient = c.client
                                         listTab = .logs
@@ -1261,6 +1264,7 @@ struct UsageLogsView: View {
                                 }
                             }
                         }
+                        .streamRows(statsRowStreamer, count: sortedClients.count, signature: "clients")
                     }
                 }
                 .frame(width: w, alignment: .leading)
@@ -1301,7 +1305,7 @@ struct UsageLogsView: View {
                     } else {
                         ScrollView(.vertical) {
                             LazyVStack(spacing: 0) {
-                                ForEach(sortedProviders) { p in
+                                ForEach(statsRowStreamer.slice(sortedProviders)) { p in
                                     Button {
                                         selectedProvider = p.provider
                                         listTab = .logs
@@ -1336,6 +1340,7 @@ struct UsageLogsView: View {
                                 }
                             }
                         }
+                        .streamRows(statsRowStreamer, count: sortedProviders.count, signature: "providers")
                     }
                 }
                 .frame(width: w, alignment: .leading)
@@ -1364,7 +1369,7 @@ struct UsageLogsView: View {
                     } else {
                         ScrollView(.vertical) {
                             LazyVStack(spacing: 0) {
-                                ForEach(sortedModels) { m in
+                                ForEach(statsRowStreamer.slice(sortedModels)) { m in
                                     Button {
                                         selectedModel = m.model
                                         listTab = .logs
@@ -1396,6 +1401,7 @@ struct UsageLogsView: View {
                                 }
                             }
                         }
+                        .streamRows(statsRowStreamer, count: sortedModels.count, signature: "models")
                     }
                 }
                 .frame(width: w, alignment: .leading)

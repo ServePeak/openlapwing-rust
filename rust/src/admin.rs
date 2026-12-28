@@ -1351,10 +1351,21 @@ pub async fn api_provider_models_status(
             for (k, val) in v { entry.insert(k, val); }
         }
     }
-    if let Some(m) = req.get("model_context") {
-        if let Ok(v) = serde_json::from_value::<BTreeMap<String, i64>>(m.clone()) {
-            let entry = p.model_context.get_or_insert_with(BTreeMap::new);
-            for (k, val) in v { entry.insert(k, val); }
+    if let Some(m) = req.get("model_context").and_then(|v| v.as_object()) {
+        let entry = p.model_context.get_or_insert_with(BTreeMap::new);
+        for (k, val) in m {
+            if val.is_null() {
+                entry.remove(k);
+            } else if let Some(n) = val.as_i64() {
+                if n <= 0 {
+                    entry.remove(k);
+                } else {
+                    entry.insert(k.clone(), n);
+                }
+            }
+        }
+        if entry.is_empty() {
+            p.model_context = None;
         }
     }
     if let Some(m) = req.get("model_free") {

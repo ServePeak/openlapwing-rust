@@ -238,6 +238,16 @@ public struct AdminClient: Sendable {
         return try await send(method: "POST", path: "/api/providers/models/status", body: body)
     }
 
+    public func setModelContext(provider: String, model: String, context: Int?) async throws -> GatewayWriteResponse {
+        let ctxValue: Any = (context ?? 0) > 0 ? (context ?? 0) : NSNull()
+        let body = try JSONSerialization.data(withJSONObject: [
+            "provider": provider,
+            "model": model,
+            "model_context": [model: ctxValue]
+        ])
+        return try await send(method: "POST", path: "/api/providers/models/status", body: body)
+    }
+
     // MARK: - Logs & Analytics
 
     public func logs(

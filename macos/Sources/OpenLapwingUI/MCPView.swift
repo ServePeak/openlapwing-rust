@@ -159,6 +159,7 @@ struct MCPView: View {
     @State private var toolsRich: [MCPToolRich] = []
     @State private var showConfigPaths = false
     @StateObject private var columnStore = TableColumnStore(tableID: "mcp_matrix")
+    @StateObject private var rowStreamer = TableRowStreamer(viewportCap: 20, stepDelayMs: 14)
 
     private var matrixColumns: [TableColumnSpec] {
         var cols: [TableColumnSpec] = [
@@ -464,7 +465,7 @@ struct MCPView: View {
 
                         // User Server Rows or Empty State
                         ScrollView(.vertical) {
-                            VStack(spacing: 0) {
+                            LazyVStack(spacing: 0) {
                                 // Pinned Built-in row
                                 builtinMatrixRow(cols: cols, extraServerWidth: extra)
 
@@ -484,13 +485,14 @@ struct MCPView: View {
                                     .padding(.horizontal, 18)
                                     .padding(.vertical, 16)
                                 } else {
-                                    ForEach(rows) { row in
+                                    ForEach(rowStreamer.slice(rows)) { row in
                                         userServerRow(row, cols: cols, extraServerWidth: extra)
                                         Divider().background(LapwingTheme.borderSubtle(scheme))
                                     }
                                 }
                             }
                         }
+                        .streamRows(rowStreamer, count: rows.count, signature: "mcp-matrix")
                     }
                     .frame(width: tableWidth, alignment: .leading)
                 }

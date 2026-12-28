@@ -156,6 +156,7 @@ struct SkillsView: View {
     @State private var unlinkConfirmTarget: (name: String, agentID: String)?
     @State private var relinkConfirmTarget: (name: String, agentID: String)?
     @StateObject private var columnStore = TableColumnStore(tableID: "skills_matrix")
+    @StateObject private var rowStreamer = TableRowStreamer(viewportCap: 20, stepDelayMs: 14)
 
     private var matrixColumns: [TableColumnSpec] {
         var cols: [TableColumnSpec] = [
@@ -472,13 +473,14 @@ struct SkillsView: View {
                             .frame(maxWidth: .infinity)
                         } else {
                             ScrollView(.vertical) {
-                                VStack(spacing: 0) {
-                                    ForEach(filteredSkills) { skill in
+                                LazyVStack(spacing: 0) {
+                                    ForEach(rowStreamer.slice(filteredSkills)) { skill in
                                         skillRow(skill, cols: cols, extraSkillWidth: extra)
                                         Divider().background(LapwingTheme.borderSubtle(scheme))
                                     }
                                 }
                             }
+                            .streamRows(rowStreamer, count: filteredSkills.count, signature: "skills-matrix")
                         }
                     }
                     .frame(width: tableWidth, alignment: .leading)

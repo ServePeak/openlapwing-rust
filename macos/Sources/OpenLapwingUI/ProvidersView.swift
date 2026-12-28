@@ -34,6 +34,7 @@ struct ProvidersView: View {
     @State private var pendingDiscardAction: (() -> Void)? = nil
     @State private var drawerDirty = false
     @StateObject private var columnStore = TableColumnStore(tableID: "providers")
+    @StateObject private var rowStreamer = TableRowStreamer(viewportCap: 24, stepDelayMs: 12)
 
     private var providerColumns: [TableColumnSpec] {
         [
@@ -553,12 +554,13 @@ struct ProvidersView: View {
                         } else {
                             ScrollView(.vertical) {
                                 LazyVStack(spacing: 0) {
-                                    ForEach(rows) { p in
+                                    ForEach(rowStreamer.slice(rows)) { p in
                                         providerTableRow(p, cols: cols, extraNameWidth: extra)
                                         Divider().background(LapwingTheme.borderSubtle(scheme))
                                     }
                                 }
                             }
+                            .streamRows(rowStreamer, count: rows.count, signature: "providers")
                         }
                     }
                     .frame(width: tableWidth, alignment: .leading)
@@ -2046,6 +2048,8 @@ private struct ProviderDetailDrawerContent: View {
 
     @State private var models: [String]
     @State private var modelStatus: [String: ModelHealth]
+    @State private var modelContext: [String: Int]
+    @State private var editingContextModel: String? = nil
     @State private var modelSearch = ""
     @State private var modelFilter: ModelFilter = .all
     @State private var showAllDetailModels = false
@@ -2061,6 +2065,8 @@ private struct ProviderDetailDrawerContent: View {
     @State private var providerLogs: [RequestMetric] = []
     @State private var loadingLogs = false
     @StateObject private var logsColumnStore = TableColumnStore(tableID: "provider_logs")
+    @StateObject private var logsRowStreamer = TableRowStreamer(viewportCap: 24, stepDelayMs: 12)
+    @StateObject private var modelsRowStreamer = TableRowStreamer(viewportCap: 28, stepDelayMs: 10)
 
     private var logColumns: [TableColumnSpec] {
         [
@@ -2119,6 +2125,7 @@ private struct ProviderDetailDrawerContent: View {
         _bodyText = State(initialValue: formatBodyLines(provider.customBody))
         _models = State(initialValue: provider.models ?? [])
         _modelStatus = State(initialValue: provider.modelStatus ?? [:])
+        _modelContext = State(initialValue: provider.modelContext ?? [:])
     }
 
     var body: some View {
@@ -2596,7 +2603,7 @@ private struct ProviderDetailDrawerContent: View {
                 } else {
                     let shown = showAllDetailModels ? visible : Array(visible.prefix(120))
                     LazyVStack(spacing: 0) {
-                        ForEach(shown, id: \.self) { m in
+                        ForEach(Array(modelsRowStreamer.slice(shown)), id: \.self) { m in
                             modelRow(m)
                             Divider().background(LapwingTheme.borderSubtle(scheme).opacity(0.6))
                         }
@@ -2616,6 +2623,7 @@ private struct ProviderDetailDrawerContent: View {
                             .buttonStyle(.plain)
                         }
                     }
+                    .streamRows(modelsRowStreamer, count: shown.count, signature: provider.name)
                 }
             }
         }
@@ -2655,6 +2663,51 @@ private struct ProviderDetailDrawerContent: View {
                     ModelScoreBadgeView(entry: score)
                 }
                 Spacer(minLength: 4)
+
+                Button {
+                    editingContextModel = editingContextModel == m ? nil : m
+                } label: {
+                    let ctxVal = modelContext[m]
+                    HStack(spacing: 3) {
+                        Text(ctxVal.flatMap { $0 > 0 ? LapwingTheme.formatContext($0) : nil } ?? "Ctx")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        Image(systemName: "pencil")
+                            .font(.system(size: 8))
+                    }
+                    .foregroundStyle(ctxVal.map { $0 > 0 } == true ? LapwingTheme.text700(scheme) : LapwingTheme.text400(scheme))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2.5)
+                    .background(RoundedRectangle(cornerRadius: 5).fill(LapwingTheme.surface(scheme)))
+                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(LapwingTheme.border(scheme), lineWidth: 0.75))
+                }
+                .buttonStyle(.plain)
+                .help("Edit context window")
+                .popover(isPresented: Binding(
+                    get: { editingContextModel == m },
+                    set: { if !$0 { editingContextModel = nil } }
+                ), arrowEdge: .bottom) {
+                    ModelContextEditorPopover(
+                        modelID: m,
+                        providers: [(id: provider.name, name: (provider.label?.isEmpty == false) ? "\(provider.name) · \(provider.label!)" : provider.name)],
+                        initialContext: modelContext[m],
+                        onSave: { provID, ctx in
+                            do {
+                                _ = try await model.admin.setModelContext(provider: provID, model: m, context: ctx)
+                                if let ctx, ctx > 0 {
+                                    modelContext[m] = ctx
+                                } else {
+                                    modelContext.removeValue(forKey: m)
+                                }
+                                await model.fetchConfig()
+                                await model.fetchRoutes()
+                                return nil
+                            } catch {
+                                return error.localizedDescription
+                            }
+                        },
+                        onClose: { editingContextModel = nil }
+                    )
+                }
 
                 if let st {
                     if st.disabled == true {
@@ -2798,7 +2851,7 @@ private struct ProviderDetailDrawerContent: View {
                         } else {
                             ScrollView(.vertical) {
                                 LazyVStack(spacing: 0) {
-                                    ForEach(providerLogs) { log in
+                                    ForEach(logsRowStreamer.slice(providerLogs)) { log in
                                         HStack(spacing: spacing) {
                                             if logsColumnStore.isVisible(timeSpec) {
                                                 Text(LapwingTheme.shortTime(log.timestamp))
@@ -2849,6 +2902,7 @@ private struct ProviderDetailDrawerContent: View {
                                     }
                                 }
                             }
+                            .streamRows(logsRowStreamer, count: providerLogs.count, signature: provider.name)
                         }
                     }
                     .frame(width: tableWidth, alignment: .leading)

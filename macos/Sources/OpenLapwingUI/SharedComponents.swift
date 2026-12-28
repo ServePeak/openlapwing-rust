@@ -426,3 +426,167 @@ struct ProviderPreset: Identifiable {
         .init(id: "custom", label: "Custom", protocolType: "openai_compatible", baseURL: "", defaultSlug: "custom", docsURL: nil),
     ]
 }
+
+// MARK: - Model Context Editor Popover
+
+func parseContextTokens(_ raw: String) -> Int? {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        .lowercased()
+        .replacingOccurrences(of: ",", with: "")
+        .replacingOccurrences(of: "_", with: "")
+    guard !trimmed.isEmpty else { return 0 }
+    let multiplier: Double
+    let numStr: String
+    if trimmed.hasSuffix("m") {
+        multiplier = 1_000_000
+        numStr = String(trimmed.dropLast())
+    } else if trimmed.hasSuffix("k") {
+        multiplier = 1_000
+        numStr = String(trimmed.dropLast())
+    } else {
+        multiplier = 1
+        numStr = trimmed
+    }
+    guard let v = Double(numStr), v >= 0 else { return nil }
+    return Int((v * multiplier).rounded())
+}
+
+struct ModelContextEditorPopover: View {
+    let modelID: String
+    let providers: [(id: String, name: String)]
+    let initialContext: Int?
+    let onSave: (String, Int?) async -> String?
+    let onClose: () -> Void
+
+    @Environment(\.colorScheme) private var scheme
+    @State private var selectedProviderID: String
+    @State private var inputText: String
+    @State private var saving = false
+    @State private var errorText: String? = nil
+
+    private let presets: [(label: String, value: Int?)] = [
+        ("Clear", nil),
+        ("32K", 32_000),
+        ("64K", 64_000),
+        ("128K", 128_000),
+        ("200K", 200_000),
+        ("256K", 256_000),
+        ("1M", 1_000_000),
+    ]
+
+    init(
+        modelID: String,
+        providers: [(id: String, name: String)],
+        initialContext: Int?,
+        onSave: @escaping (String, Int?) async -> String?,
+        onClose: @escaping () -> Void
+    ) {
+        self.modelID = modelID
+        self.providers = providers
+        self.initialContext = initialContext
+        self.onSave = onSave
+        self.onClose = onClose
+        _selectedProviderID = State(initialValue: providers.first?.id ?? "")
+        _inputText = State(initialValue: (initialContext ?? 0) > 0 ? "\(initialContext!)" : "")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Edit Context Window")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(LapwingTheme.text900(scheme))
+                Text(modelID)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(LapwingTheme.mutedText(scheme))
+                    .lineLimit(1)
+            }
+
+            if providers.count > 1 {
+                Picker("Provider", selection: $selectedProviderID) {
+                    ForEach(providers, id: \.id) { p in
+                        Text(p.name).tag(p.id)
+                    }
+                }
+                .pickerStyle(.menu)
+                .font(.system(size: 11.5))
+            } else if let only = providers.first {
+                Text(only.name)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(LapwingTheme.text700(scheme))
+            }
+
+            TextField("e.g. 128000, 128k, 1m", text: $inputText)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12, design: .monospaced))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 7)
+                        .fill(LapwingTheme.surface(scheme))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7)
+                        .strokeBorder(LapwingTheme.border(scheme), lineWidth: 1)
+                )
+                .onSubmit { save() }
+
+            HStack(spacing: 4) {
+                ForEach(presets, id: \.label) { p in
+                    Button {
+                        inputText = p.value.map(String.init) ?? ""
+                        errorText = nil
+                    } label: {
+                        Text(p.label)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(LapwingTheme.text700(scheme))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(RoundedRectangle(cornerRadius: 5).fill(LapwingTheme.slate100(scheme)))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if let errorText, !errorText.isEmpty {
+                Text(errorText)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(LapwingTheme.labelColor(LapwingTheme.rose, scheme))
+            }
+
+            HStack(spacing: 8) {
+                Button("Cancel") { onClose() }
+                    .buttonStyle(SecondaryGhostButtonStyle())
+                    .disabled(saving)
+                Spacer()
+                Button(saving ? "Saving…" : "Save") { save() }
+                    .buttonStyle(PrimaryVioletButtonStyle())
+                    .disabled(saving || selectedProviderID.isEmpty)
+            }
+        }
+        .padding(12)
+        .frame(width: 280)
+        .background(LapwingTheme.panel(scheme))
+    }
+
+    private func save() {
+        guard !saving else { return }
+        guard let parsed = parseContextTokens(inputText) else {
+            errorText = "Enter a number like 128000, 128k, or 1m."
+            return
+        }
+        errorText = nil
+        saving = true
+        let targetProvider = selectedProviderID
+        let ctxValue: Int? = parsed > 0 ? parsed : nil
+        Task { @MainActor in
+            let err = await onSave(targetProvider, ctxValue)
+            saving = false
+            if let err, !err.isEmpty {
+                errorText = err
+            } else {
+                onClose()
+            }
+        }
+    }
+}
